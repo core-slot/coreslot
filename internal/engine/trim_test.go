@@ -118,7 +118,7 @@ func TestTrimPublishesForLiveHold(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := map[string]bool{deadID.String(): true, holdID(t, g).String(): true}
+	want := map[string]store.TrimEntry{deadID.String(): {}, holdID(t, g).String(): {}}
 	if !maps.Equal(got, want) {
 		t.Errorf("trim.json holds %v; want %v", got, want)
 	}

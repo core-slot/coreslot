@@ -56,7 +56,7 @@ func (e *Engine) TrimContext(ctx context.Context, id wire.ID) error {
 		return ErrCommandExited
 	}
 	// Writing trim.json does not bump gen: no admission reads it.
-	return sec.RequestTrim(id, listed)
+	return sec.RequestTrim(id, listed, 0)
 }
 
 // TrimRequested reports whether trim.json asks to trim this grant's own hold, read outside the
@@ -68,5 +68,6 @@ func (g *Grant) TrimRequested() bool {
 		return false
 	}
 	reqs, err := g.e.st.ReadTrim()
-	return err == nil && reqs[id.String()]
+	_, found := reqs[id.String()]
+	return err == nil && found
 }
