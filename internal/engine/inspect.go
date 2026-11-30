@@ -4,6 +4,8 @@ package engine
 
 import (
 	"cmp"
+	"context"
+	"fmt"
 	"slices"
 	"time"
 
@@ -15,7 +17,7 @@ import (
 	"github.com/core-slot/coreslot/internal/wire"
 )
 
-// listProcs reads the process table for Snapshot's owner check; tests replace it.
+// listProcs reads the process table for Snapshot's and StopContext's owner checks; tests replace it.
 var listProcs = memsample.Listing
 
 // Snapshot reads the state directory outside the section, so that it works while another
@@ -268,4 +270,40 @@ func (e *Engine) sectionHolder() (wire.AdmitLock, bool) {
 	}
 	a, err := wire.DecodeAdmitLock(body)
 	return a, err == nil
+}
+
+// StopContext returns the pid of the live hold id's run, read as Snapshot reads, for its caller to
+// send SIGTERM at once, or the error of the first check below that fails; ctx is not waited on.
+func (e *Engine) StopContext(ctx context.Context, id wire.ID) (int, error) {
+	if n, present, err := e.st.ReadFormat(); err != nil || present && !store.Understood(n) {
+		return 0, cmp.Or(err, refuseFormat(n, ""))
+	}
+	live, _, _, err := holdListing(e.st, 1)
+	if err != nil {
+		return 0, err
+	}
+	i := slices.IndexFunc(live, func(h liveHold) bool { hid, _ := wire.ParseName(h.name); return hid == id })
+	if i < 0 {
+		return 0, ErrNoHold
+	}
+	// Conveniences, as status's stoppable (a torn body is no victim).
+	h := live[i].body
+	if !h.Victim || h.ChildExited {
+		return 0, ErrNotStoppable
+	}
+	// The control, against pid reuse. Its adversary is a process at the hold's pid that is not the
+	// run, which took the number after the run ended while a descendant holds the hold's lock. Its
+	// anchor is this host's kernel: the start time of the process at pid, read here by the process
+	// that signals next, which a process started after the run cannot show at or before start_ns
+	// plus 1 s. Its residual: a process that took the pid within that second, while a descendant
+	// keeps the lock, passes. The window from the read to the kill is the kernel's. An unreadable
+	// table fails closed.
+	procs, ok := listProcs()
+	if !ok {
+		return 0, fmt.Errorf("%w: the process table cannot be read", ErrNotOwner)
+	}
+	if h.PID < 2 || !memsample.Alive(procs, h.PID, h.StartNS) {
+		return 0, fmt.Errorf("%w: pid %d is gone or started after the hold", ErrNotOwner, h.PID)
+	}
+	return h.PID, nil
 }

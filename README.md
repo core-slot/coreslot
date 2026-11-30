@@ -382,6 +382,7 @@ coreslot quiet <id>           # while this job runs, no other job starts; --off 
 coreslot no-stop <id>         # the watchdog never stops this job; --off removes the mark
 coreslot move <ticket-id> --first   # or --last, --before <id>, --after <id>; changes its place, keeps its run
 coreslot trim <hold-id>       # or: coreslot trim --label L; a running job reserves what it uses
+coreslot stop <hold-id>       # SIGTERM to a running job's run once its pid checks out; not restarted
 ```
 
 **`--restart=yes|no` is required** wherever coreslot could stop the command: when memory runs

@@ -97,6 +97,7 @@ change in any release; parse `status --json` instead.
 | `cancel` | `<ticket-id>`, `--label LABEL` |
 | `start` | `<ticket-id>`, `--label LABEL`, `--no-wait` |
 | `trim` | `<hold-id>`, `--label LABEL` |
+| `stop` | `<hold-id>` |
 | `watch` | `observe`, `enforce` (with `--for DURATION`), `config` |
 | `doctor` | `--clear`, `--reset` |
 | `stats` | `--label LABEL`, `--json` |

@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/core-slot/coreslot/internal/engine"
@@ -184,4 +185,46 @@ func commandFailed(verb string, err error, io IO) int {
 // start with, for a caller that prints its own prefix.
 func refusalText(err error) string {
 	return strings.TrimPrefix(err.Error(), engine.ErrRefused.Error()+": ")
+}
+
+var killProc = syscall.Kill // tests replace it
+
+// stopCommand is `coreslot stop`: SIGTERM to the run of a live hold, by the id `status` shows, as
+// soon as the engine has found its pid to be that run's (StopContext). It writes nothing; a refusal
+// sends nothing (exit 75).
+func stopCommand(args []string, io IO) int {
+	fs := newFlagSet("coreslot stop")
+	err := fs.Parse(args)
+	if errors.Is(err, flag.ErrHelp) {
+		fmt.Fprintln(io.Stdout, stopUsage)
+		return 0
+	}
+	id, ok := wire.ParseName(fs.Arg(0))
+	if err != nil || fs.NArg() != 1 || !ok {
+		fmt.Fprintf(io.Stderr, "coreslot: stop takes one hold id (the id coreslot status shows on a hold's line)\n%s\n", stopUsage)
+		return exitUsage
+	}
+	e, err := openEngine(locate(), true)
+	if err != nil {
+		return commandFailed("stop", err, io)
+	}
+	if !e.Store().Exists() { // nothing has run, so nothing holds; do not create the directory for it
+		fmt.Fprintln(io.Stderr, "coreslot: stop: no state directory yet (nothing has run), so no hold is live")
+		return exitRefusal
+	}
+	pid, err := e.StopContext(context.Background(), id)
+	if err == nil {
+		err = killProc(pid, syscall.SIGTERM)
+	}
+	switch {
+	case err == nil:
+		fmt.Fprintf(io.Stdout, "coreslot: sent SIGTERM to pid %d, the run of hold %s\n", pid, id)
+		return 0
+	case errors.Is(err, engine.ErrNoHold), errors.Is(err, engine.ErrNotStoppable), errors.Is(err, engine.ErrNotOwner),
+		errors.Is(err, syscall.ESRCH), errors.Is(err, syscall.EPERM):
+		fmt.Fprintf(io.Stderr, "coreslot: stop refused: hold %s: %s; nothing was sent\n", id, strings.TrimPrefix(err.Error(), "coreslot: "))
+		return exitRefusal
+	default:
+		return commandFailed("stop", err, io)
+	}
 }

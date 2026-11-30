@@ -514,6 +514,12 @@ func signalNonTerminal(t *testing.T, sig syscall.Signal) {
 	if got := exitStatus(cmd.ProcessState); got != 128+int(sig) {
 		t.Errorf("coreslot exited %d, want %d (stderr %q)", got, 128+int(sig), errb.String())
 	}
+	// SIGTERM to the run's pid is what coreslot stop sends: the command is not restarted. Mutation:
+	// counting a command ended by SIGTERM as stopped for memory restarts it, and the run, whose new
+	// attempt sleeps again, misses the 30 s bound above with the restart line in its stderr.
+	if strings.Contains(errb.String(), "memory stop") {
+		t.Errorf("the run restarted its command after %v: %q", sig, errb.String())
+	}
 	waitFor(t, 10*time.Second, "the command's exit", gone(t, child))
 	budgetFree(t, dir)
 }
