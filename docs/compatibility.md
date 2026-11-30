@@ -96,7 +96,7 @@ change in any release; parse `status --json` instead.
 | `status` | `--json`, `--docker`, `--observe DURATION` |
 | `cancel` | `<ticket-id>`, `--label LABEL` |
 | `start` | `<ticket-id>`, `--label LABEL`, `--no-wait` |
-| `trim` | `<hold-id>`, `--label LABEL` |
+| `trim` | `<hold-id>`, `--label LABEL`, `--to SIZE` |
 | `watch` | `observe`, `enforce` (with `--for DURATION`), `config` |
 | `doctor` | `--clear`, `--reset` |
 | `stats` | `--label LABEL`, `--json` |
@@ -121,7 +121,7 @@ never removed, renamed or given another meaning; a consumer MUST ignore fields i
 Removing or changing a field raises the number, and that release prints the new one. Labels are
 carried exactly, JSON-encoded. Under schema 1, `config_warnings` (an array, always present) and
 `docker` (an object, present only with `status --docker`) are keys added after the first release,
-as are each hold's `docker_footprint_mib`, `docker_note`, `docker_need_mib` and `docker_growth_mib` and
+as are each hold's `docker_footprint_mib`, `docker_note`, `docker_need_mib`, `docker_growth_mib` and `target_mib` and
 each ticket's `docker_need_mib` and `vm_wait`, present only when they have something to say.
 [status-json.md](status-json.md) describes every key of the document.
 
