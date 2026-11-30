@@ -54,11 +54,11 @@ func answerTrim(t *testing.T, g *engine.Grant, f func(h *wire.Hold)) {
 	go func() {
 		defer close(done)
 		for ctx.Err() == nil {
-			if g.TrimRequested() && f == nil {
+			if trimRequested(g) && f == nil {
 				g.Close()
 				return
 			}
-			if g.TrimRequested() {
+			if trimRequested(g) {
 				if err := g.UpdateHold(f); err != nil {
 					t.Errorf("answering the trim: %v", err)
 				}
@@ -68,6 +68,9 @@ func answerTrim(t *testing.T, g *engine.Grant, f func(h *wire.Hold)) {
 		}
 	}()
 }
+
+// trimRequested is whether trim.json asks to trim g's hold.
+func trimRequested(g *engine.Grant) bool { found, _ := g.TrimRequest(); return found }
 
 func trimFileExists(dir string) bool {
 	_, err := os.Lstat(filepath.Join(dir, store.TrimFile))
@@ -228,10 +231,10 @@ func TestTrimByLabelAmbiguous(t *testing.T) {
 	if code, _, stderr := trimIn(t, dir, "--label", "solo"); code != 0 {
 		t.Fatalf("--label solo: exit %d (stderr %q)", code, stderr)
 	}
-	if !solo.TrimRequested() {
+	if !trimRequested(solo) {
 		t.Error("--label solo wrote no request for solo's hold")
 	}
-	if a.TrimRequested() {
+	if trimRequested(a) {
 		t.Error("--label solo asked a twin to trim")
 	}
 }
@@ -318,9 +321,10 @@ func TestStatusShowsHoldIDAskedTrimmed(t *testing.T) {
 	}
 	var doc struct {
 		Holds []struct {
-			ID       string `json:"id"`
-			AskedMiB *int64 `json:"asked_mib"`
-			Trimmed  *bool  `json:"trimmed"`
+			ID        string `json:"id"`
+			AskedMiB  *int64 `json:"asked_mib"`
+			Trimmed   *bool  `json:"trimmed"`
+			TargetMiB *int64 `json:"target_mib"`
 		} `json:"holds"`
 	}
 	if err := json.Unmarshal([]byte(statusJSON(t, rep)), &doc); err != nil {
@@ -338,6 +342,13 @@ func TestStatusShowsHoldIDAskedTrimmed(t *testing.T) {
 		if got.ID != want.id || got.AskedMiB == nil || *got.AskedMiB != want.asked || got.Trimmed == nil || *got.Trimmed != want.trimmed {
 			t.Errorf("hold %d: %s; want id %q asked_mib %d trimmed %v", i, statusJSON(t, rep), want.id, want.asked, want.trimmed)
 		}
+	}
+	// target_mib is present while a target is set, absent otherwise. Mutation: leave it out of
+	// the document's hold → absent for a, red; drop omitempty → present for b, red.
+	rep.Holds[0].TargetMiB = 3072
+	doc.Holds = nil
+	if err := json.Unmarshal([]byte(statusJSON(t, rep)), &doc); err != nil || doc.Holds[0].TargetMiB == nil || *doc.Holds[0].TargetMiB != 3072 || doc.Holds[1].TargetMiB != nil {
+		t.Errorf("status --json: %s, %v; want target_mib 3072 on a alone", statusJSON(t, rep), err)
 	}
 }
 

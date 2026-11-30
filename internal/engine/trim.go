@@ -59,15 +59,15 @@ func (e *Engine) TrimContext(ctx context.Context, id wire.ID) error {
 	return sec.RequestTrim(id, listed, 0)
 }
 
-// TrimRequested reports whether trim.json asks to trim this grant's own hold, read outside the
-// section. A grant without a hold, a missing or unreadable file and a file without an entry for
-// the hold all report no request.
-func (g *Grant) TrimRequested() bool {
+// TrimRequest reports whether trim.json asks to trim this grant's own hold, read outside the
+// section, and the request's target, 0 for none. A grant without a hold, a missing or unreadable
+// file and a file without an entry for the hold all report no request.
+func (g *Grant) TrimRequest() (found bool, target int64) {
 	id, ok := wire.ParseName(g.holdName)
 	if !ok {
-		return false
+		return false, 0
 	}
 	reqs, err := g.e.st.ReadTrim()
-	_, found := reqs[id.String()]
-	return err == nil && found
+	req, found := reqs[id.String()]
+	return err == nil && found, req.Target
 }

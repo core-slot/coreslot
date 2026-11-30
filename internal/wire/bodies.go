@@ -56,6 +56,7 @@ type Hold struct {
 	DockerFootprintMiB           *int64  // optional: the growth of the run's containers since its first touch, 0 included; nil when not counted
 	AskedMiB                     int64   // optional: the need the hold was admitted with, 0 when NeedMiB is it
 	Trimmed                      bool    // optional: the holder acted on a request to trim it (trim.json)
+	TargetMiB                    int64   // optional: the target the holder applies, 1..MaxNeedMiB when present
 	DockerNeedMiB                int64   // optional: the gated run's Docker need, 1..MaxNeedMiB when present
 	DockerGrowthMiB              int64   // optional: the VM growth the hold reserves on the host
 	DockerSampledNS              int64   // optional: when the run last read its containers' memory
@@ -111,6 +112,7 @@ type holdJSON struct {
 	DockerFootprintMiB *int64  `json:"docker_footprint_mib,omitempty"`
 	AskedMiB           int64   `json:"asked_mib,omitempty"`
 	Trimmed            bool    `json:"trimmed,omitempty"`
+	TargetMiB          int64   `json:"target_mib,omitempty"`
 	DockerNeedMiB      int64   `json:"docker_need_mib,omitempty"`
 	DockerGrowthMiB    int64   `json:"docker_growth_mib,omitempty"`
 	DockerSampledNS    int64   `json:"docker_sampled_ns,omitempty"`
@@ -227,9 +229,9 @@ func (h Hold) validate() error {
 		min(h.StartNS, h.ArrivalNS, h.TypicalS, h.DUserNS, h.DSysNS, h.DPageWaitNS, h.SampledNS, h.CPUNS, h.NoCPUS, h.DockerSampledNS) < 0 {
 		return malformed("pid, stops and every time are at least 0")
 	}
-	if min(h.NeedMiB, h.FootprintMiB, h.AskedMiB, h.DockerNeedMiB, h.DockerGrowthMiB) < 0 ||
-		max(h.NeedMiB, h.FootprintMiB, h.AskedMiB, h.DockerNeedMiB, h.DockerGrowthMiB) > spec.MaxNeedMiB {
-		return malformed("need_mib, footprint_mib, asked_mib, docker_need_mib and docker_growth_mib are in [0, %d]", spec.MaxNeedMiB)
+	if min(h.NeedMiB, h.FootprintMiB, h.AskedMiB, h.TargetMiB, h.DockerNeedMiB, h.DockerGrowthMiB) < 0 ||
+		max(h.NeedMiB, h.FootprintMiB, h.AskedMiB, h.TargetMiB, h.DockerNeedMiB, h.DockerGrowthMiB) > spec.MaxNeedMiB {
+		return malformed("need_mib, footprint_mib, asked_mib, target_mib, docker_need_mib and docker_growth_mib are in [0, %d]", spec.MaxNeedMiB)
 	}
 	if !(h.NormalShare >= 0 && h.NormalShare <= 1) || !(h.StallEWMA >= 0 && h.StallEWMA <= 1) {
 		return malformed("normal_share and stall_ewma are in [0, 1]")
@@ -270,7 +272,7 @@ func DecodeTicket(body []byte) (Ticket, error) {
 	if t.Restart, err = optional(o, "restart", o.boolean); err != nil {
 		return Ticket{}, err
 	}
-	if t.DockerNeedMiB, err = dockerNeed(o); err != nil {
+	if t.DockerNeedMiB, err = positive(o, "docker_need_mib"); err != nil {
 		return Ticket{}, err
 	}
 	if t.TypicalS, err = optional(o, "typical_s", o.int64); err != nil {
@@ -325,7 +327,10 @@ func DecodeHold(body []byte) (Hold, error) {
 	if h.AskedMiB, err = optional(o, "asked_mib", o.int64); err != nil {
 		return Hold{}, err
 	}
-	if h.DockerNeedMiB, err = dockerNeed(o); err != nil {
+	if h.TargetMiB, err = positive(o, "target_mib"); err != nil {
+		return Hold{}, err
+	}
+	if h.DockerNeedMiB, err = positive(o, "docker_need_mib"); err != nil {
 		return Hold{}, err
 	}
 	if h.DockerGrowthMiB, err = optional(o, "docker_growth_mib", o.int64); err != nil {
@@ -374,15 +379,15 @@ func DecodeHold(body []byte) (Hold, error) {
 	return h, nil
 }
 
-// dockerNeed reads the optional docker_need_mib of a ticket or hold: absent is 0, and a present
-// value is at least 1, so that a present 0 is malformed rather than read as no need.
-func dockerNeed(o object) (int64, error) {
-	if _, ok := o["docker_need_mib"]; !ok {
+// positive reads an optional integer key that is at least 1 when present, such as docker_need_mib
+// or target_mib: absent is 0, and a present 0 is malformed rather than read as absent.
+func positive(o object, key string) (int64, error) {
+	if _, ok := o[key]; !ok {
 		return 0, nil
 	}
-	n, err := o.int64("docker_need_mib")
+	n, err := o.int64(key)
 	if err == nil && n < 1 {
-		return 0, malformed("docker_need_mib is at least 1 when present")
+		return 0, malformed("%s is at least 1 when present", key)
 	}
 	return n, err
 }

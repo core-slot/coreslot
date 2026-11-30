@@ -157,8 +157,9 @@ The watchdog, from the newest shared sample.
 | `held_for_s` | number | how long it has been held |
 | `arrival_ns` | int | when its run first arrived in the queue |
 | `need_mib` | int | what the hold reserves: the `need_mib` its run last wrote while the run measures it, and at least `asked_mib` once it does not (its command exited, or no sample for 6 s); 0 for a run outside the budget |
-| `asked_mib` | int | the need the hold was admitted with; equal to `need_mib` unless the hold follows what its run uses or was trimmed |
+| `asked_mib` | int | the need the hold was admitted with; equal to `need_mib` unless the hold follows what its run uses or was trimmed, with or without a target (`target_mib`) |
 | `trimmed` | bool | its run acted on a `coreslot trim` request: `need_mib` follows what the command uses, up to `asked_mib` |
+| `target_mib` | int | present while its run applies a target set with `coreslot trim --to`: `need_mib` is at least this, and rises above it with what the command uses, up to `asked_mib` |
 | `forced` | bool | its run started at once on a `coreslot start` request, whatever the room: `need_mib` is still its full need, so `mem.room_mib` may be below 0 |
 | `quiet` | bool | marked with `coreslot quiet`: while it runs no other job is admitted, and every waiting ticket waits for it to end |
 | `no_stop` | bool | marked with `coreslot no-stop`: no stop round lists it |

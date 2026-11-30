@@ -27,6 +27,9 @@ func holdID(t *testing.T, g *Grant) wire.ID {
 
 func trimPath(dir string) string { return filepath.Join(dir, store.TrimFile) }
 
+// trimRequested is whether trim.json asks to trim g's hold.
+func trimRequested(g *Grant) bool { found, _ := g.TrimRequest(); return found }
+
 // Each refusal names a request that could do nothing, and none writes trim.json; none is a state
 // error. Mutations: publishing before the checks writes the file in every case; leaving the new
 // sentinels out of StateReason makes each a state error.
@@ -153,22 +156,22 @@ func TestGrantTrimRequested(t *testing.T) {
 	e := newEngine(t, dir, newFakeClock())
 	g := hold(t, e, needLabel(256, "same"))
 	other := hold(t, e, needLabel(256, "same"))
-	if g.TrimRequested() {
+	if trimRequested(g) {
 		t.Fatal("a request found before any trim")
 	}
 	if err := e.TrimContext(context.Background(), holdID(t, g)); err != nil {
 		t.Fatal(err)
 	}
-	if !g.TrimRequested() {
-		t.Error("TrimRequested = false; want the request just written")
+	if !trimRequested(g) {
+		t.Error("TrimRequest = false; want the request just written")
 	}
-	if other.TrimRequested() {
+	if trimRequested(other) {
 		t.Error("the other hold found a request; want none")
 	}
 	if err := os.WriteFile(trimPath(dir), []byte(`not json`), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if g.TrimRequested() {
+	if trimRequested(g) {
 		t.Error("a request found in a malformed trim.json")
 	}
 }

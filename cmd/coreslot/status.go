@@ -627,6 +627,7 @@ type jsonHold struct {
 	NeedMiB      int64   `json:"need_mib"`  // 0 for a run outside the budget
 	AskedMiB     int64   `json:"asked_mib"` // the need asked: need_mib unless the hold was trimmed
 	Trimmed      bool    `json:"trimmed"`
+	TargetMiB    int64   `json:"target_mib,omitempty"`
 	Forced       bool    `json:"forced"`  // admitted at once on a start request, whatever the room
 	Quiet        bool    `json:"quiet"`   // marked quiet: no other job is admitted while it is live
 	NoStop       bool    `json:"no_stop"` // marked do-not-stop: no stop round lists it
@@ -710,7 +711,7 @@ func (v statusView) document() jsonStatus {
 		d.Ignored[dir] = r.Ignored[dir]
 	}
 	for _, h := range r.Holds {
-		jh := jsonHold{Name: h.Name, ID: h.ID, AskedMiB: askedMiB(h), Trimmed: h.Trimmed, Forced: h.Forced, Quiet: h.Quiet, NoStop: h.NoStop, Label: h.Label, PID: h.PID, StartNS: h.StartNS,
+		jh := jsonHold{Name: h.Name, ID: h.ID, AskedMiB: askedMiB(h), Trimmed: h.Trimmed, TargetMiB: h.TargetMiB, Forced: h.Forced, Quiet: h.Quiet, NoStop: h.NoStop, Label: h.Label, PID: h.PID, StartNS: h.StartNS,
 			HeldForS: time.Duration(max(v.nowNS-h.StartNS, 0)).Seconds(), ArrivalNS: h.ArrivalNS,
 			NeedMiB: h.NeedMiB, FootprintMiB: h.FootprintMiB, Stops: h.Stops, OwnerExited: h.OwnerExited,
 			Container: h.Container, NoCPUS: holdNoCPUS(h), TypicalS: h.TypicalS, Stoppable: h.Stoppable,
