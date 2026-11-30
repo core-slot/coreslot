@@ -36,7 +36,7 @@ func noStopCommand(args []string, io IO) int {
 }
 
 func trimCommand(args []string, io IO) int {
-	fs, _ := trimFlags()
+	fs, _, _ := trimFlags()
 	return noBudget("trim", trimUsage, fs, args, io)
 }
 

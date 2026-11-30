@@ -38,7 +38,7 @@ func requestTrim(t *testing.T, c *engine.Engine, g *engine.Grant) {
 	if !ok {
 		t.Fatalf("hold name %q", g.HoldName())
 	}
-	if err := c.TrimContext(context.Background(), id); err != nil {
+	if err := c.TrimContext(context.Background(), id, 0); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -126,7 +126,7 @@ func TestRunUsesConfiguredTrimWindow(t *testing.T) {
 		t.Fatalf("holds %q, want the run's one", names)
 	}
 	id, _ := wire.ParseName(names[0])
-	if err := openLib(t, dir).TrimContext(context.Background(), id); err != nil {
+	if err := openLib(t, dir).TrimContext(context.Background(), id, 0); err != nil {
 		t.Fatal(err)
 	}
 	var h wire.Hold
@@ -405,6 +405,28 @@ func TestRunTargetReplaced(t *testing.T) {
 		if strings.Count(s, want) != 1 {
 			t.Errorf("stderr %q; want once %q", s, want)
 		}
+	}
+}
+
+// trim <id> --to the need asked gives a trimmed hold its whole need back: after a plain trim at
+// 1843, --to 8192M reserves 8192 at the next tick. Mutation: refuse a --to equal to the need asked
+// (>= in the bound) → exit 64 and 1843 stays, red.
+func TestRunTargetAtAskedNeed(t *testing.T) {
+	shortTrimWait(t, 100*time.Millisecond)
+	c, g, st := trimHold(t, 8192)
+	each := func(n int) {
+		switch n {
+		case 1:
+			requestTrim(t, c, g)
+		case 3:
+			if code, _, stderr := trimIn(t, st.Dir(), holdIDOf(t, g), "--to", "8192M"); code != 0 {
+				t.Errorf("trim --to 8192M: exit %d, stderr %q", code, stderr)
+			}
+		}
+	}
+	bodies, _ := trimWatch(t, trimRun(t, 2), g, st, []int64{1024, 1024, 1024, 1024}, each)
+	if need, _, _ := trimOf(bodies); !slices.Equal(need, []int64{1843, 8192}) || bodies[1].TargetMiB != 8192 {
+		t.Errorf("need %v, target %d; want 1843 8192, target 8192", need, bodies[1].TargetMiB)
 	}
 }
 

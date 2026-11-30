@@ -67,7 +67,7 @@ func TestTrimRefusals(t *testing.T) {
 			dir := newStateDir(t, "")
 			e := newEngine(t, dir, newFakeClock())
 			id := c.setup(t, dir, e)
-			err := e.TrimContext(context.Background(), id)
+			err := e.TrimContext(context.Background(), id, 0)
 			if !errors.Is(err, c.want) {
 				t.Fatalf("TrimContext = %v; want %v", err, c.want)
 			}
@@ -89,7 +89,7 @@ func TestTrimForeignFormatWritesNothing(t *testing.T) {
 	g := hold(t, e, need(256))
 	writeFormat(t, dir, foreignFormat)
 	before := listing(t, dir)
-	err := e.TrimContext(context.Background(), holdID(t, g))
+	err := e.TrimContext(context.Background(), holdID(t, g), 0)
 	var fe *store.FormatError
 	if !errors.Is(err, ErrRefused) || !errors.As(err, &fe) || fe.N != store.Format+1 {
 		t.Fatalf("TrimContext = %v; want a refusal naming format %d", err, store.Format+1)
@@ -114,7 +114,7 @@ func TestTrimPublishesForLiveHold(t *testing.T) {
 		t.Fatal(err)
 	}
 	gen := readGen(t, e)
-	if err := e.TrimContext(context.Background(), holdID(t, g)); err != nil {
+	if err := e.TrimContext(context.Background(), holdID(t, g), 0); err != nil {
 		t.Fatal(err)
 	}
 	got, err := e.st.ReadTrim()
@@ -140,7 +140,7 @@ func TestTrimTornBodyByID(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, store.HoldsDir, g.HoldName()), []byte(`{"label":`), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := e.TrimContext(context.Background(), holdID(t, g)); err != nil {
+	if err := e.TrimContext(context.Background(), holdID(t, g), 0); err != nil {
 		t.Fatalf("TrimContext of a torn body = %v; want the request written", err)
 	}
 	if got, _ := e.st.ReadTrim(); len(got) != 1 {
@@ -159,7 +159,7 @@ func TestGrantTrimRequested(t *testing.T) {
 	if trimRequested(g) {
 		t.Fatal("a request found before any trim")
 	}
-	if err := e.TrimContext(context.Background(), holdID(t, g)); err != nil {
+	if err := e.TrimContext(context.Background(), holdID(t, g), 0); err != nil {
 		t.Fatal(err)
 	}
 	if !trimRequested(g) {
