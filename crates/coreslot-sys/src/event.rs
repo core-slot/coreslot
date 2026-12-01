@@ -63,26 +63,6 @@ impl EventLoop {
     }
 }
 
-/// Sleeps for `deadline`, measured from now, on one timer (`nanosleep`) and no loop: a signal
-/// caught by a handler ends it early with `ErrorKind::Interrupted`, for the waiter to look at.
-pub fn sleep_until(deadline: Duration) -> io::Result<()> {
-    let ts = timespec(deadline);
-    // SAFETY: `ts` is a valid timespec; a null remainder is allowed.
-    if unsafe { libc::nanosleep(&ts, std::ptr::null_mut()) } != 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(())
-}
-
-/// `d` as a timespec, the longest one for a duration beyond its range.
-fn timespec(d: Duration) -> libc::timespec {
-    // SAFETY: a zeroed timespec is a valid value (integers, and padding on some systems).
-    let mut ts: libc::timespec = unsafe { std::mem::zeroed() };
-    ts.tv_sec = d.as_secs().try_into().unwrap_or(i64::MAX);
-    ts.tv_nsec = d.subsec_nanos().into();
-    ts
-}
-
 #[cfg(target_os = "macos")]
 mod imp {
     use std::io;
@@ -110,6 +90,15 @@ mod imp {
             data,
             udata,
         }
+    }
+
+    /// `d` as a timespec, the longest one for a duration beyond its range.
+    fn timespec(d: Duration) -> libc::timespec {
+        // SAFETY: a zeroed timespec is a valid value (integers, and padding on some systems).
+        let mut ts: libc::timespec = unsafe { std::mem::zeroed() };
+        ts.tv_sec = d.as_secs().try_into().unwrap_or(i64::MAX);
+        ts.tv_nsec = d.subsec_nanos().into();
+        ts
     }
 
     fn out_of_range<E>(_: E) -> io::Error {
@@ -166,7 +155,7 @@ mod imp {
             if std::mem::take(&mut self.child_gone) {
                 return Ok(Some(Event::ChildExited));
             }
-            let ts = left.map(super::timespec);
+            let ts = left.map(timespec);
             let ts = ts.as_ref().map_or(ptr::null(), ptr::from_ref);
             let mut got = kevent(0, 0, 0, 0, 0);
             // SAFETY: no changes, room for one event in `got`, and `ts` is a valid timespec or

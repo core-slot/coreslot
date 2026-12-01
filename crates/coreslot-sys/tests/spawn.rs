@@ -7,6 +7,7 @@ use std::fs::File;
 use std::io::Read;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd};
 use std::os::unix::fs::MetadataExt;
+use std::os::unix::process::CommandExt;
 use std::process::Command;
 use std::time::{Duration, Instant};
 
@@ -40,6 +41,7 @@ fn helper() {
         Some("lookup") => lookup(),
         Some("shield") => shield(),
         Some("burn") => burn(),
+        Some("reap") => reap(),
         _ => panic!("unknown helper mode {mode:?}"),
     }
 }
@@ -135,6 +137,24 @@ fn lookup() {
         Err(e) => format!("{e:?}"),
     };
     println!("helper: {got}");
+}
+
+/// Started with SIGCHLD ignored, reports whether it still is, then starts a shell that exits 3
+/// and reaps it. macOS clears the no-zombie flag on exec, so only Linux would reap such a child
+/// itself.
+fn reap() {
+    // SAFETY: a zeroed sigaction is a valid value; a null new action only reads the current one.
+    let ignored = unsafe {
+        let mut old: libc::sigaction = std::mem::zeroed();
+        libc::sigaction(libc::SIGCHLD, std::ptr::null(), &mut old);
+        old.sa_sigaction == libc::SIG_IGN
+    };
+    println!("helper: sigchld ignored {ignored}");
+    let args = os(&["-c", "exit 3"]);
+    let child = Child::spawn(&spec("sh", &args, &system_env(), &[])).unwrap();
+    let (exit, usage) = wait_usage(&child);
+    let rss = usage.max_rss_kib.is_some_and(|kib| kib > 0);
+    println!("helper: {exit:?} rss {rss}");
 }
 
 /// Touches 64 MiB and spins for 200 ms of CPU.
@@ -295,7 +315,11 @@ fn through_shell(mode: &str, traps: &str, dir: Option<&std::path::Path>) -> Vec<
     if let Some(dir) = dir {
         sh.current_dir(dir);
     }
-    let out = sh.output().unwrap();
+    helper_lines(sh.output().unwrap())
+}
+
+/// The lines after "helper: " of a helper that exited successfully.
+fn helper_lines(out: std::process::Output) -> Vec<String> {
     let text = String::from_utf8(out.stdout).unwrap();
     assert!(
         out.status.success(),
@@ -309,6 +333,25 @@ fn through_shell(mode: &str, traps: &str, dir: Option<&std::path::Path>) -> Vec<
 #[test]
 fn the_descriptor_table_is_pass_and_0_to_2_or_the_callers_others() {
     assert_eq!(through_shell("table", "", None), ["table checked"]);
+}
+
+/// A parent that ignores SIGCHLD would have the kernel reap coreslot's child itself, with its
+/// exit status and usage, unless coreslot sets SIGCHLD back to default.
+#[test]
+fn a_child_is_reaped_with_its_usage_when_coreslot_inherited_sigchld_ignored() {
+    let mut cmd = Command::new(std::env::current_exe().unwrap());
+    cmd.args(HARNESS).env(MODE, "reap");
+    // SAFETY: between fork and exec the closure makes one async-signal-safe call.
+    unsafe {
+        cmd.pre_exec(|| {
+            libc::signal(libc::SIGCHLD, libc::SIG_IGN);
+            Ok(())
+        })
+    };
+    assert_eq!(
+        helper_lines(cmd.output().unwrap()),
+        ["sigchld ignored false", "Code(3) rss true"]
+    );
 }
 
 #[test]
