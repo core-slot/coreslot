@@ -134,9 +134,9 @@ mod imp {
         }
 
         fn change(&self, change: libc::kevent) -> io::Result<()> {
+            let (kq, none) = (self.kq.as_raw_fd(), ptr::null_mut());
             // SAFETY: one valid change and no room for events, so kevent applies it, returns at
             // once, and reports a failure through errno.
-            let (kq, none) = (self.kq.as_raw_fd(), ptr::null_mut());
             if unsafe { libc::kevent(kq, &change, 1, none, 0, ptr::null()) } < 0 {
                 return Err(io::Error::last_os_error());
             }

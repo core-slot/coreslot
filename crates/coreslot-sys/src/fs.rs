@@ -273,9 +273,9 @@ pub fn home_of_real_user() -> io::Result<Option<OsString>> {
     loop {
         let mut pwd = MaybeUninit::<libc::passwd>::uninit();
         let mut found: *mut libc::passwd = std::ptr::null_mut();
+        let (p, b, n) = (pwd.as_mut_ptr(), buf.as_mut_ptr().cast(), buf.len());
         // SAFETY: `pwd` and `found` are valid for writes and `buf` for `buf.len()` bytes;
         // getpwuid_r writes only inside them.
-        let (p, b, n) = (pwd.as_mut_ptr(), buf.as_mut_ptr().cast(), buf.len());
         let rc = unsafe { libc::getpwuid_r(uid, p, b, n, &mut found) };
         if rc == libc::ERANGE && buf.len() < MAX_BUF {
             buf.resize(buf.len() * 2, 0);
