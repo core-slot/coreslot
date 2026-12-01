@@ -5,7 +5,6 @@ use std::path::Path;
 
 use crate::spec::{Mib, Pid, ProcRoot};
 
-/// The watchdog's sampling period.
 pub const PERIOD_NS: i64 = 2_000_000_000;
 
 pub struct TreeTimes {

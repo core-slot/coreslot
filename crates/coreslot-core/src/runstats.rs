@@ -22,3 +22,15 @@ pub fn need_of(stats: &LabelStats) -> Option<Mib> {
 pub fn follows_use(stats: &LabelStats) -> bool {
     todo!()
 }
+pub fn typical_s(stats: &LabelStats) -> Option<u64> {
+    todo!()
+}
+pub fn typical_cpu_s(stats: &LabelStats) -> Option<u64> {
+    todo!()
+}
+pub fn normal_share(stats: &LabelStats) -> Option<f64> {
+    todo!()
+}
+pub fn window_s(stats: &LabelStats) -> Option<u64> {
+    todo!()
+}

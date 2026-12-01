@@ -10,11 +10,7 @@ pub struct Config {
     pub telemetry: bool,
 }
 
-/// The watchdog's mode (PROTOCOL.md section 7.15).
-pub enum Mode {
-    Observe,
-    Enforce,
-}
+pub struct Mode {}
 
 pub struct Machine {
     pub total: Mib,
