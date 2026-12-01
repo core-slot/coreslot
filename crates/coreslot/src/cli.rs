@@ -99,6 +99,7 @@ pub struct DoctorOpts {
 
 #[derive(Debug, Default, PartialEq)]
 pub struct StatsOpts {
+    /// `--label`; an empty one is not given, and every label is shown.
     pub label: Option<Label>,
     pub json: bool,
 }
@@ -362,8 +363,11 @@ fn command(a: &mut Args) -> Result<Command, Stop> {
         "stats" => {
             let g = a.given(STATS_USAGE, "label= json", false)?;
             a.none(&g, "stats: unexpected arguments")?;
-            let (label, json) = (a.label(&g)?, g.flag("json"));
-            Command::Stats(StatsOpts { label, json })
+            let label = a.label(&g)?.filter(|l| !l.as_bytes().is_empty());
+            Command::Stats(StatsOpts {
+                label,
+                json: g.flag("json"),
+            })
         }
         "report" => {
             let g = a.given(REPORT_USAGE, "days= json", false)?;
@@ -722,6 +726,7 @@ pub mod tests {
         watch config => Config
         doctor --reset --clear => DoctorOpts { clear: true, reset: true }
         stats --label b --json => StatsOpts { label: Some(Label([98])), json: true }
+        stats --label= => StatsOpts { label: None, json: false }
         report => ReportOpts { days: 7, json: false }
         report --days=30 --json => ReportOpts { days: 30, json: true }
         version => version
