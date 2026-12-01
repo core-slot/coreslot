@@ -27,8 +27,6 @@ impl Thresholds {
     pub const GATE_PAGES_S: f64 = 1000.0;
     /// Not calibrated: a round value; no record has a floor sample.
     pub const FLOOR: Mib = Mib(2048);
-    /// Not calibrated: the gap between two admissions while the level is yellow (section 12.4).
-    pub const SPACING_S: u64 = 3;
 }
 
 /// The part of a period a hold's time must reach to count toward E: an idle polling job is mostly

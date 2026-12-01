@@ -327,15 +327,6 @@ pub fn gap(prev: &HostSample, cur: &HostSample) -> bool {
         || matches!((prev.psi_some_us, cur.psi_some_us), (Some(p), Some(c)) if c < p)
 }
 
-/// The kernel's memory pressure level where it has one (macOS: 1 normal, 2 warning, 4 critical);
-/// `None` on Linux or when it cannot be read. In a test build the reading `PressureLevel` sets it.
-pub fn pressure_level() -> Option<u32> {
-    if let Some(level) = hooks::reading("PressureLevel") {
-        return u32::try_from(level).ok();
-    }
-    host::pressure_level().ok().filter(|&l| l != 0)
-}
-
 /// The memory the kernel can hand out without paging anything anonymous out (macOS), or
 /// `MemAvailable` (Linux), and there the room under this process's cgroup limits when that is
 /// smaller.
@@ -878,7 +869,7 @@ mod tests {
             "MemAvailableMiB" => Some(7),
             "WallNS" => Some(3 * S),
             "AwakeNS" => Some(2 * S),
-            "DockerVMState" | "PressureLevel" | "FailListing" => Some(9),
+            "DockerVMState" | "FailListing" => Some(9),
             _ => None,
         };
         let mut base = sample(1, 1);

@@ -82,24 +82,11 @@ impl Section<'_> {
     /// bump: no admission reads it.
     pub fn write_trim(&self, hold: &HoldName, to: Option<Mib>) -> Result<(), StateError> {
         let entry = to.map_or(json!({}), |to| json!({ "to_mib": to.0 }));
-        self.rewrite_trim(hold, Some(entry))
-    }
-
-    /// Removes the entry of `hold`, as a rewrite does; with no file, nothing is written.
-    pub fn drop_trim(&self, hold: &HoldName) -> Result<(), StateError> {
-        self.rewrite_trim(hold, None)
-    }
-
-    /// Rewrites `trim.json` with `entry` as the entry of `hold`, or without one for `None`.
-    fn rewrite_trim(&self, hold: &HoldName, entry: Option<Value>) -> Result<(), StateError> {
         let path = self.store.path.join(Entry::TrimJson.row().name);
         let Some(id) = id_of(hold) else {
             return Err(unusable(&path, "not a hold's name"));
         };
         let file = self.store.read_object(Entry::TrimJson, MAX_TRIM_BYTES)?;
-        if file.is_none() && entry.is_none() {
-            return Ok(());
-        }
         let names = self.store.names(Entry::Holds)?;
         let names = names.iter().filter_map(|n| HoldName::parse(n.as_bytes()));
         let listed: HashSet<String> = names.filter_map(|n| id_of(&n)).collect();
@@ -109,10 +96,7 @@ impl Section<'_> {
             _ => Map::new(),
         };
         holds.retain(|k, v| v.is_object() && listed.contains(k));
-        match entry {
-            Some(entry) => holds.insert(id.clone(), entry),
-            None => holds.remove(&id),
-        };
+        holds.insert(id, entry);
         let entries = holds.len();
         file.insert("holds".into(), Value::Object(holds));
         let body = serde_json::to_vec(&file).unwrap_or_default();
@@ -210,8 +194,7 @@ pub(crate) mod tests {
     }
 
     /// A rewrite keeps a listed hold's entry as it was read and every unknown key, a key in
-    /// another case among them, and drops a hold no longer listed; dropping an entry keeps the
-    /// rest, and with no file writes none. Mutations: match keys without regard to case (`Holds`
+    /// another case among them, and drops a hold no longer listed. Mutations: match keys without regard to case (`Holds`
     /// is lost); rebuild the others' entries as `{}`; skip the pruning.
     #[test]
     fn a_rewrite_keeps_listed_entries_and_unknown_keys() {
@@ -233,11 +216,6 @@ pub(crate) mod tests {
             let body = std::fs::read(s.state().join("trim.json")).unwrap();
             assert_eq!(serde_json::from_slice::<Value>(&body).unwrap(), want);
         }
-        ok(sec.drop_trim(&hold(2)));
-        assert_eq!(targets(&store, 1..4), [Some(Some(3072)), None, None]);
-        std::fs::remove_file(s.state().join("trim.json")).unwrap();
-        ok(sec.drop_trim(&hold(1)));
-        assert!(!s.state().join("trim.json").exists(), "dropping wrote");
     }
 
     /// A rewrite that would pass 64 KiB is refused and leaves the file as it was; the file is

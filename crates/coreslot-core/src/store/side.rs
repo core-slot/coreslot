@@ -32,8 +32,6 @@ pub enum Step {
     Release,
     /// Reconciliation finds the file's job gone: for a mark, its ticket and its hold.
     Reconciliation,
-    /// A trim request for another hold rewrites `trim.json`, keeping the holds `holds/` lists.
-    TrimRewrite,
 }
 
 /// The steps at which a side file is removed, as Go 0.14 removes it, and no others: a cancel
@@ -46,9 +44,8 @@ pub const fn removed_at(e: Entry) -> &'static [Step] {
         Cancel => &[Withdrawal, Reconciliation],
         Start | Order => &[Withdrawal, Admission, Reconciliation],
         Quiet | NoStop => &[Withdrawal, Admission, Release, Reconciliation],
-        TrimJson => &[TrimRewrite],
-        Format | AdmitLock | Gen | WatchJson | WatchMode | Degraded | Queue | Holds | Log
-        | Telemetry | Config | Needs => &[],
+        TrimJson | Format | AdmitLock | Gen | WatchJson | WatchMode | Degraded | Queue | Holds
+        | Log | Telemetry | Config | Needs => &[],
     }
 }
 
@@ -166,12 +163,11 @@ impl Section<'_> {
             Job::Admitted(id) => (Step::Admission, of_ticket(id).collect()),
             Job::Released(h) => (Step::Release, of_hold(h).collect()),
         };
-        for (e, name) in files {
-            match (removed_at(e).contains(&step), of) {
-                (false, _) => {}
-                (true, Job::Released(h)) if e == Entry::TrimJson => self.drop_trim(h)?,
-                (true, _) => self.remove(e, &name)?,
-            }
+        for (e, name) in files
+            .into_iter()
+            .filter(|(e, _)| removed_at(*e).contains(&step))
+        {
+            self.remove(e, &name)?;
         }
         Ok(())
     }
