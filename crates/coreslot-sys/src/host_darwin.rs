@@ -5,7 +5,7 @@ use std::io;
 use std::ptr;
 use std::sync::OnceLock;
 
-use crate::host::HostCounters;
+use crate::host::{CpuTicks, HostCounters, TelemetryReadings, VmParts};
 
 /// Mach's `kern_return_t`: 32 bits on every macOS.
 type KernReturn = i32;
@@ -19,17 +19,31 @@ struct Timebase {
 const _: () = assert!(size_of::<Timebase>() == 8);
 
 /// The first `HOST_VM_INFO64_REV1_COUNT` (38) 32-bit words of `struct vm_statistics64`
-/// (mach/vm_statistics.h), which every macOS fills: the two counters read, the rest padding.
+/// (mach/vm_statistics.h), which every macOS fills: the fields read, the rest padding.
 #[repr(C)]
 struct VmStatistics64Rev1 {
-    _counts: [u32; 24],
+    free_count: u32,
+    _active_inactive: [u32; 2],
+    wire_count: u32,
+    _zero_fill_to_purges: [u64; 9],
+    purgeable_count: u32,
+    speculative_count: u32,
     decompressions: u64,
     _compressions: u64,
     swapins: u64,
-    _rest: [u32; 8],
+    _swapouts: u64,
+    compressor_page_count: u32,
+    _throttled_count: u32,
+    external_page_count: u32,
+    internal_page_count: u32,
+    _total_uncompressed_pages_in_compressor: u64,
 }
 const _: () = assert!(size_of::<VmStatistics64Rev1>() == 38 * 4);
+const _: () = assert!(std::mem::offset_of!(VmStatistics64Rev1, wire_count) == 3 * 4);
+const _: () = assert!(std::mem::offset_of!(VmStatistics64Rev1, purgeable_count) == 22 * 4);
 const _: () = assert!(std::mem::offset_of!(VmStatistics64Rev1, swapins) == 112);
+const _: () = assert!(std::mem::offset_of!(VmStatistics64Rev1, compressor_page_count) == 32 * 4);
+const _: () = assert!(std::mem::offset_of!(VmStatistics64Rev1, internal_page_count) == 35 * 4);
 
 /// `struct xsw_usage` (sys/sysctl.h), the answer of `vm.swapusage`, in bytes.
 #[repr(C)]
@@ -57,8 +71,10 @@ const _: () = assert!(size_of::<LoadAvg>() == 24);
 /// Every bit pattern of its size is a valid value: integers, byte arrays and `#[repr(C)]` structs
 /// of them.
 pub(crate) unsafe trait Plain {}
-// SAFETY: byte arrays, and #[repr(C)] structs of integers only.
+// SAFETY: integer arrays, and #[repr(C)] structs of integers only.
 unsafe impl<const N: usize> Plain for [u8; N] {}
+unsafe impl<const N: usize> Plain for [u32; N] {}
+unsafe impl Plain for VmStatistics64Rev1 {}
 unsafe impl Plain for XswUsage {}
 unsafe impl Plain for LoadAvg {}
 
@@ -131,30 +147,7 @@ pub(crate) fn invalid(what: &str) -> io::Error {
 /// Reads the paging counters of `host_statistics64`, `vm.swapusage` and the free space of the VM
 /// volume.
 pub fn host_counters() -> io::Result<HostCounters> {
-    const HOST_VM_INFO64: i32 = 4;
-    let mut v = VmStatistics64Rev1 {
-        _counts: [0; 24],
-        decompressions: 0,
-        _compressions: 0,
-        swapins: 0,
-        _rest: [0; 8],
-    };
-    let mut count = 38;
-    // SAFETY: v is a live, exclusively borrowed buffer of count 32-bit words; the kernel writes at
-    // most count words and lowers count to what it wrote.
-    let kr = unsafe {
-        host_statistics64(
-            host_port(),
-            HOST_VM_INFO64,
-            ptr::from_mut(&mut v).cast(),
-            &mut count,
-        )
-    };
-    if kr != 0 {
-        return Err(io::Error::other(format!(
-            "host_statistics64: kern_return {kr}"
-        )));
-    }
+    let v = vm_stats()?;
     let mut swap = XswUsage {
         _xsu_total: 0,
         xsu_avail: 0,
@@ -174,6 +167,72 @@ pub fn host_counters() -> io::Result<HostCounters> {
         vm_volume_free_kib: Some(fs.f_bavail.saturating_mul(u64::from(fs.f_bsize)) >> 10),
         mem_available_kib: None,
         psi_some_us: None,
+    })
+}
+
+/// `host_statistics64` of `flavor` into `out`, a buffer of 32-bit words: the words written. The
+/// kernel rate-limits each flavor across every process outside the platform: a read soon after a
+/// burst of them gets a cached copy, about a second old, as Go's reads did.
+fn host_stats<T: Plain>(flavor: i32, out: &mut T) -> io::Result<usize> {
+    let mut count = (size_of::<T>() / 4) as u32;
+    // SAFETY: out is live and exclusively borrowed for count 32-bit words; the kernel writes at most
+    // count words and lowers count to what it wrote, and every bit pattern is a valid T (Plain).
+    let kr =
+        unsafe { host_statistics64(host_port(), flavor, ptr::from_mut(out).cast(), &mut count) };
+    if kr != 0 {
+        return Err(io::Error::other(format!(
+            "host_statistics64 {flavor}: kern_return {kr}"
+        )));
+    }
+    Ok(count as usize)
+}
+
+fn vm_stats() -> io::Result<VmStatistics64Rev1> {
+    const HOST_VM_INFO64: i32 = 4;
+    // SAFETY: a #[repr(C)] struct of integers, for which all zeroes is a valid value.
+    let mut v: VmStatistics64Rev1 = unsafe { std::mem::zeroed() };
+    host_stats(HOST_VM_INFO64, &mut v)?;
+    Ok(v)
+}
+
+/// The load, CPU ticks and pages by kind that telemetry records, each where it reads.
+pub fn telemetry_readings() -> TelemetryReadings {
+    TelemetryReadings {
+        load5_milli: loads_milli().ok().map(|(_, load5)| load5),
+        cpu_ticks: cpu_ticks().ok(),
+        psi_cpu_some_us: None,
+        vm_parts: vm_parts().ok(),
+    }
+}
+
+/// The CPU ticks since boot of `HOST_CPU_LOAD_INFO`: user, system, idle and nice, in that order.
+fn cpu_ticks() -> io::Result<CpuTicks> {
+    const HOST_CPU_LOAD_INFO: i32 = 3;
+    let mut t = [0u32; 4];
+    if host_stats(HOST_CPU_LOAD_INFO, &mut t)? != t.len() {
+        return Err(invalid("HOST_CPU_LOAD_INFO: short answer"));
+    }
+    let [user, system, idle, nice] = t.map(u64::from);
+    let busy = user + system + nice;
+    Ok(CpuTicks {
+        busy,
+        total: busy + idle,
+    })
+}
+
+/// The pages of `HOST_VM_INFO64` by kind, a read of their own, times the page size.
+fn vm_parts() -> io::Result<VmParts> {
+    let v = vm_stats()?;
+    let page_kib = sysctl_num(c"vm.pagesize")? >> 10;
+    let kib = |pages: u32| u64::from(pages).saturating_mul(page_kib);
+    Ok(VmParts {
+        wired_kib: kib(v.wire_count),
+        compressor_kib: kib(v.compressor_page_count),
+        internal_kib: kib(v.internal_page_count),
+        free_kib: kib(v.free_count),
+        speculative_kib: kib(v.speculative_count),
+        purgeable_kib: kib(v.purgeable_count),
+        external_kib: kib(v.external_page_count),
     })
 }
 
@@ -206,6 +265,11 @@ pub fn pressure_level() -> io::Result<u32> {
 
 /// The 1-minute load average, in thousandths.
 pub fn load1_milli() -> io::Result<u32> {
+    loads_milli().map(|(load1, _)| load1)
+}
+
+/// The 1- and 5-minute load averages of `vm.loadavg`, in thousandths.
+fn loads_milli() -> io::Result<(u32, u32)> {
     let mut l = LoadAvg {
         ldavg: [0; 3],
         fscale: 0,
@@ -214,11 +278,13 @@ pub fn load1_milli() -> io::Result<u32> {
     let scale = u64::try_from(l.fscale)
         .ok()
         .filter(|&s| s > 0 && n == size_of::<LoadAvg>());
-    let [load1, ..] = l.ldavg;
-    let milli = scale
-        .map(|s| u64::from(load1) * 1000 / s)
-        .ok_or_else(|| invalid("sysctl vm.loadavg"))?;
-    u32::try_from(milli).map_err(|_| invalid("load average"))
+    let milli = |load: u32| {
+        scale
+            .and_then(|s| u32::try_from(u64::from(load) * 1000 / s).ok())
+            .ok_or_else(|| invalid("sysctl vm.loadavg"))
+    };
+    let [load1, load5, _] = l.ldavg;
+    Ok((milli(load1)?, milli(load5)?))
 }
 
 /// The number of CPUs, `hw.ncpu` as Go's runtime reads it; 1 when it cannot be read.
@@ -322,6 +388,53 @@ mod tests {
         let (awake, host) = (awake_clock_ns(), host_clock_ns());
         assert!(awake > 0 && host >= awake, "host {host} awake {awake}");
         assert!(mono_ns() > 0);
+    }
+
+    // Mutation: read inactive_count (the word before wire_count) as wired: off by far more than a
+    // tenth, red.
+    #[test]
+    fn the_pages_by_kind_match_their_sysctls() {
+        let r = telemetry_readings();
+        let p = r.vm_parts.expect("HOST_VM_INFO64");
+        let kib = sysctl_num(c"vm.pagesize").expect("page size") >> 10;
+        for (got, name) in [
+            (p.wired_kib, c"vm.page_wired_count"),
+            (p.internal_kib, c"vm.page_pageable_internal_count"),
+            (p.external_kib, c"vm.page_pageable_external_count"),
+            (p.purgeable_kib, c"vm.page_purgeable_count"),
+            (p.speculative_kib, c"vm.page_speculative_count"),
+        ] {
+            let want = sysctl_num(name).expect("sysctl") * kib;
+            let slack = want / 10 + (64 << 10);
+            assert!(
+                got.abs_diff(want) <= slack,
+                "{name:?}: {got} KiB, sysctl {want} KiB"
+            );
+        }
+        let total = mem_total_kib().expect("memory size");
+        assert!(p.wired_kib > 0 && p.internal_kib > 0 && p.free_kib > 0);
+        assert!(p.compressor_kib < total && p.free_kib < total);
+        let load5 = r.load5_milli.expect("load5");
+        assert!(load5 < ncpu() * 1000 * 100 && r.psi_cpu_some_us.is_none());
+    }
+
+    // The kernel answers a burst of reads with a cached copy for about a second: read again every
+    // 250 ms of busy loop until the copy moves, for at most 5 s.
+    #[test]
+    fn the_cpu_ticks_grow_over_a_busy_loop() {
+        let before = telemetry_readings().cpu_ticks.expect("ticks");
+        let start = std::time::Instant::now();
+        let mut after = before;
+        while after == before && start.elapsed() < std::time::Duration::from_secs(5) {
+            let lap = std::time::Instant::now();
+            while lap.elapsed() < std::time::Duration::from_millis(250) {
+                std::hint::black_box(lap);
+            }
+            after = telemetry_readings().cpu_ticks.expect("ticks");
+        }
+        assert!(after.busy > before.busy, "{before:?} then {after:?}");
+        assert!(after.total - before.total >= after.busy - before.busy);
+        assert!(after.total > after.busy);
     }
 
     // Mutation: take the port per call (mach_host_self in host_counters): the count grows by 10,000.
