@@ -49,8 +49,8 @@ pub struct Tree {
     pub times: Vec<(Pid, TreeTimes)>,
 }
 
-/// A measure of a root: its value, a listing that failed, or a root that is gone (not listed,
-/// listed with a later start, or none of its tree could be read).
+/// A measure of a root: its value, no reading (a listing that failed, or a live tree none of whose
+/// processes could be read), or a root that is gone (not listed, or listed with a later start).
 #[derive(Debug, PartialEq, Eq)]
 pub enum Reading<T> {
     Measured(T),
@@ -98,14 +98,10 @@ impl Sampler {
     /// read of each process. A process that cannot be read (it exited after the listing) is
     /// skipped.
     pub fn tree(&mut self, root: ProcRoot) -> Reading<Tree> {
-        let Ok(procs) = self.list() else {
-            return Reading::Failed;
-        };
-        if !alive_in(procs, &root) {
-            return Reading::Exited;
+        match self.list() {
+            Ok(procs) => tree_in(procs, &root, |pid| proc::proc_usage(pid).ok()),
+            Err(ListingFailed) => Reading::Failed,
         }
-        let pids = descendants(root.pid.get(), &children(procs));
-        tree_sum(&pids, |pid| proc::proc_usage(pid).ok()).map_or(Reading::Exited, Reading::Measured)
     }
 
     /// For each root, from one listing, the summed footprint of its descendants, the root itself
@@ -172,6 +168,20 @@ fn descendants(root: i32, children: &HashMap<i32, Vec<i32>>) -> Vec<i32> {
     }
     out.sort_unstable();
     out
+}
+
+/// The tree of `root` in `procs`, each process read once by `read`; `Failed` when not one of them
+/// could be read, as on macOS for a tree of another user's processes.
+fn tree_in(
+    procs: &[ProcEntry],
+    root: &ProcRoot,
+    read: impl Fn(i32) -> Option<ProcUsage>,
+) -> Reading<Tree> {
+    if !alive_in(procs, root) {
+        return Reading::Exited;
+    }
+    let pids = descendants(root.pid.get(), &children(procs));
+    tree_sum(&pids, read).map_or(Reading::Failed, Reading::Measured)
 }
 
 /// The tree of `pids`, each read once by `read`; `None` when not one of them could be read.
@@ -659,6 +669,19 @@ mod tests {
         assert!(alive_in(&procs, &root(10, 5 * S - S / 2)));
         assert!(!alive_in(&procs, &root(10, 3 * S)));
         assert!(!alive_in(&procs, &root(11, 5 * S)));
+    }
+
+    // A live root none of whose processes can be read (root's, on macOS) is no reading this
+    // tick, not a gone root. Mutation: read it as exited.
+    #[test]
+    fn an_unreadable_live_tree_is_failed() {
+        let (procs, live) = (table(), root(10, 1000 * S));
+        assert_eq!(tree_in(&procs, &live, |_| None), Reading::Failed);
+        assert_eq!(tree_in(&procs, &root(99, 0), table_usage), Reading::Exited);
+        assert!(matches!(
+            tree_in(&procs, &live, table_usage),
+            Reading::Measured(_)
+        ));
     }
 
     // Names match exactly: no case folding, no prefix. Mutation: fold the case, and "Docker"
