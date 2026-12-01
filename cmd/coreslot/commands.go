@@ -100,6 +100,8 @@ func trimFlags() (fs *flag.FlagSet, label *string, toMiB *int64) {
 	return fs, fs.String("label", "", "trim the one live hold with this label"), toMiB
 }
 
+const stopUsage = `usage: coreslot stop <hold-id>`
+
 const doctorUsage = `usage: coreslot doctor [--clear] [--reset]`
 
 const statsUsage = `usage: coreslot stats [--label LABEL] [--json]
@@ -175,7 +177,7 @@ func newFlagSet(name string) *flag.FlagSet {
 	return fs
 }
 
-// noBudget is status, cancel, trim, doctor, stats or report where there is no budget to inspect,
+// noBudget is status, cancel, trim, stop, doctor, stats or report where there is no budget to inspect,
 // cancel or repair, and no run log to learn from (Windows). A request for help, recognized by the command's own flag set exactly as on unix,
 // prints the usage on stdout and exits 0; anything else says why the command cannot work and
 // exits 70.

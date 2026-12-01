@@ -15,6 +15,11 @@ All notable changes to this project are recorded here. The format follows
   calls for more, never above the need it asked for. A SIZE above that need is exit 64 and writes nothing. The hold
   shows the value as `target_mib`, in its body and in `status --json`; a later plain `coreslot trim` returns it to
   trim's rule, and a restart drops it. The format stays 7: the keys are optional.
+- `coreslot stop <hold-id>` stops a running job by the id `status` shows on its hold's line: on the host that runs
+  it, it checks that the hold is live and `stoppable`'s conditions hold, reads the process table just before the
+  signal to check that the hold's `pid` is a process that started no later than the hold's start plus a second, and
+  then sends `SIGTERM` to that `pid`. Its run ends the command and does not restart it. A refusal sends nothing and
+  exits 75 with one line saying why, a process table it cannot read included.
 
 ### Changed
 

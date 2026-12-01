@@ -2,7 +2,7 @@
 // the flock(2) protocol of PROTOCOL.md.
 //
 //	coreslot run [--mem SIZE] [flags] -- COMMAND...
-//	coreslot status | cancel | start | move | quiet | no-stop | trim | watch | doctor | stats | report | version
+//	coreslot status | cancel | start | move | quiet | no-stop | trim | stop | watch | doctor | stats | report | version
 //
 // All printing, signal handling and exit statuses live here; the engine does none of them.
 package main
@@ -37,6 +37,7 @@ commands:
   quiet    let no other job start while this one runs
   no-stop  never let the watchdog stop this job
   trim     lower a running job's reservation to what it uses
+  stop     stop a running job by its hold id (SIGTERM to its run)
   watch    switch the watchdog between observe and enforce on this machine
   doctor   check the state directory and the configuration
   stats    show what each label's recent runs used
@@ -74,6 +75,8 @@ func dispatch(args []string, io IO) int {
 		return noStopCommand(args[1:], io)
 	case "trim":
 		return trimCommand(args[1:], io)
+	case "stop":
+		return stopCommand(args[1:], io)
 	case "watch":
 		return watchCommand(args[1:], io)
 	case "doctor":

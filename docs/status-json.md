@@ -198,7 +198,9 @@ matches the hold by `name`, then sends `SIGTERM` to `pid` and nothing else: `cor
 to its command's own process group, which a `stoppable` run always has. A `SIGKILL` ends
 `coreslot run` alone; its command keeps running and keeps the reservation (`owner_exited` then
 shows it). A run stopped this way is not restarted, though `stoppable` asks for a restartable run:
-only the watchdog's own stops restart it.
+only the watchdog's own stops restart it. `coreslot stop <hold-id>` is such a reader on the host
+that runs the hold: it makes these checks itself, reading the process table just before the
+signal, and refuses (exit 75) when it cannot read it.
 
 ## `yield`
 
