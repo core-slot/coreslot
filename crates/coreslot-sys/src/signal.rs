@@ -58,8 +58,10 @@ pub fn inherited() -> &'static Inherited {
 static RECORD: extern "C" fn() = record;
 
 /// Runs before the Rust runtime starts. It reads SIGPIPE's disposition, the signal mask and
-/// which of SIGINT, SIGQUIT, SIGTERM and SIGHUP are ignored, and does nothing else.
+/// which of SIGINT, SIGQUIT, SIGTERM and SIGHUP are ignored, and sets an ignored SIGCHLD back
+/// to default.
 extern "C" fn record() {
+    reset_sigchld();
     let mut ignored = SigSet::empty();
     for sig in [libc::SIGINT, libc::SIGQUIT, libc::SIGTERM, libc::SIGHUP] {
         if is_ignored(sig) {
@@ -72,6 +74,25 @@ extern "C" fn record() {
         sigpipe_ignored,
         ignored,
     });
+}
+
+/// It stops a parent that starts coreslot with SIGCHLD ignored from having the kernel reap
+/// coreslot's children: their exit status and usage would be lost, and their pids freed while
+/// coreslot can still signal them. A command coreslot starts then gets SIGCHLD at its default.
+fn reset_sigchld() {
+    // SAFETY: a zeroed sigaction is a valid value: integers, a handler address and a mask.
+    let mut act: libc::sigaction = unsafe { std::mem::zeroed() };
+    // SAFETY: a null new action only reads the current one into `act`, which is valid for writes.
+    if unsafe { libc::sigaction(libc::SIGCHLD, std::ptr::null(), &mut act) } != 0 {
+        return;
+    }
+    if act.sa_sigaction != libc::SIG_IGN && act.sa_flags & libc::SA_NOCLDWAIT == 0 {
+        return;
+    }
+    act.sa_sigaction = libc::SIG_DFL;
+    act.sa_flags &= !libc::SA_NOCLDWAIT;
+    // SAFETY: `act` is the current action with the default handler; a null old action is allowed.
+    unsafe { libc::sigaction(libc::SIGCHLD, &act, std::ptr::null_mut()) };
 }
 
 fn is_ignored(sig: i32) -> bool {
