@@ -5,7 +5,7 @@ use std::io;
 
 use rustix::time::{ClockId, clock_gettime};
 
-use crate::host::{CpuTicks, HostCounters, TelemetryReadings};
+use crate::host::{CpuTicks, HostCounters, LinuxParts, TelemetryReadings};
 use crate::proc_linux::{fields, invalid, kib_field, lines, parse_num};
 
 const MEMINFO: &str = "/proc/meminfo";
@@ -71,11 +71,14 @@ pub fn load1_milli() -> io::Result<u32> {
         .ok_or_else(|| invalid("/proc/loadavg: no 1-minute load"))
 }
 
-/// The 5-minute load, the CPU ticks of `/proc/stat` and, where the kernel reports it, the stall of
-/// `/proc/pressure/cpu`, each where it reads.
+/// The 5-minute load, the CPU ticks of `/proc/stat`, the stall of `/proc/pressure/cpu` and the
+/// memory by part, each where it reads. The parts are a read of their own, after the counters'.
 pub fn telemetry_readings() -> TelemetryReadings {
     let read = |path: &str| fs::read(path).ok();
+    let (vmstat, psi) = (read("/proc/vmstat"), read(PSI));
     TelemetryReadings {
+        linux_parts: read(MEMINFO)
+            .and_then(|meminfo| linux_parts(&meminfo, vmstat.as_deref(), psi.as_deref())),
         load5_milli: read("/proc/loadavg").and_then(|text| load_milli_from(&text, 1)),
         cpu_ticks: read("/proc/stat").and_then(|text| cpu_ticks_from(&text)),
         psi_cpu_some_us: read(PSI_CPU).and_then(|text| psi_total(&text, b"some")),
@@ -162,6 +165,41 @@ fn load_milli_from(text: &[u8], n: usize) -> Option<u32> {
         milli = milli.checked_add(u32::from(digit - b'0') * scale)?;
     }
     Some(milli)
+}
+
+/// The parts of `/proc/meminfo`'s text, with `oom_kill` of `/proc/vmstat`'s and the `full` stall of
+/// `/proc/pressure/memory`'s; None when meminfo gives none of the parts.
+fn linux_parts(meminfo: &[u8], vmstat: Option<&[u8]>, psi: Option<&[u8]>) -> Option<LinuxParts> {
+    let keys: [&[u8]; 6] = [
+        b"AnonPages",
+        b"Shmem",
+        b"Slab",
+        b"SReclaimable",
+        b"PageTables",
+        b"Zswap",
+    ];
+    let kib = keys.map(|key| kib_field(meminfo, key));
+    if kib.iter().all(Option::is_none) {
+        return None;
+    }
+    let [
+        anon_pages_kib,
+        shmem_kib,
+        slab_kib,
+        sreclaimable_kib,
+        page_tables_kib,
+        zswap_kib,
+    ] = kib;
+    Some(LinuxParts {
+        anon_pages_kib,
+        shmem_kib,
+        slab_kib,
+        sreclaimable_kib,
+        page_tables_kib,
+        zswap_kib,
+        oom_kill: vmstat.and_then(|text| vmstat_field(text, b"oom_kill")),
+        psi_full_us: psi.and_then(|text| psi_total(text, b"full")),
+    })
 }
 
 /// The CPU ticks since boot of `/proc/stat`'s aggregate `cpu` line: busy is user, nice and system;
@@ -264,6 +302,40 @@ mod tests {
         assert_eq!(cpu_ticks_from(b"cpu  4705 150 x 16250 520 30 45 7\n"), None);
     }
 
+    // Mutation: read the `some` line for psi_full_us → 123456, red.
+    #[test]
+    fn the_parts_parse_each_where_reported() {
+        let meminfo = b"MemTotal: 16303428 kB\nAnonPages: 2048000 kB\nShmem: 10240 kB\n\
+            Slab: 409600 kB\nSReclaimable: 204800 kB\nPageTables: 51200 kB\n";
+        let p = linux_parts(meminfo, Some(b"oom_kill 3\n"), Some(PSI_TEXT)).expect("parts");
+        assert_eq!(
+            [
+                p.anon_pages_kib,
+                p.shmem_kib,
+                p.slab_kib,
+                p.sreclaimable_kib,
+                p.page_tables_kib
+            ],
+            [
+                Some(2_048_000),
+                Some(10_240),
+                Some(409_600),
+                Some(204_800),
+                Some(51_200)
+            ]
+        );
+        assert_eq!(
+            (p.zswap_kib, p.oom_kill, p.psi_full_us),
+            (None, Some(3), Some(98_765))
+        );
+        let bare = linux_parts(b"Zswap: 1024 kB\n", None, None).expect("one part");
+        assert_eq!(
+            (bare.zswap_kib, bare.oom_kill, bare.psi_full_us),
+            (Some(1024), None, None)
+        );
+        assert!(linux_parts(MEMINFO_TEXT, Some(VMSTAT_TEXT), Some(PSI_TEXT)).is_none());
+    }
+
     #[test]
     fn the_cpu_stall_reads_with_and_without_full() {
         let some = b"some avg10=0.50 avg60=0.20 avg300=0.10 total=7654321\n";
@@ -289,6 +361,7 @@ mod tests {
         assert!(load1_milli().is_ok());
         let r = telemetry_readings();
         assert!(r.load5_milli.is_some() && r.vm_parts.is_none());
+        assert!(r.linux_parts.is_some_and(|p| p.anon_pages_kib.is_some()));
         assert!(r.cpu_ticks.is_some_and(|t| t.busy > 0 && t.total > t.busy));
         let cpu_stall = fs::read(PSI_CPU).is_ok_and(|text| psi_total(&text, b"some").is_some());
         assert_eq!(r.psi_cpu_some_us.is_some(), cpu_stall);

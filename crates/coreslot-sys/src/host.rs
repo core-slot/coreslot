@@ -22,6 +22,22 @@ pub struct TelemetryReadings {
     pub psi_cpu_some_us: Option<u64>,
     /// macOS: the memory by kind of page, from `HOST_VM_INFO64`.
     pub vm_parts: Option<VmParts>,
+    /// Linux: the memory by part, `None` when `/proc/meminfo` gives none of the parts.
+    pub linux_parts: Option<LinuxParts>,
+}
+
+/// The machine's memory by part on Linux, each `None` where the kernel does not report it: parts of
+/// `/proc/meminfo` in KiB, the OOM kills since boot and the µs all tasks stalled on memory (PSI
+/// `full`).
+pub struct LinuxParts {
+    pub anon_pages_kib: Option<u64>,
+    pub shmem_kib: Option<u64>,
+    pub slab_kib: Option<u64>,
+    pub sreclaimable_kib: Option<u64>,
+    pub page_tables_kib: Option<u64>,
+    pub zswap_kib: Option<u64>,
+    pub oom_kill: Option<u64>,
+    pub psi_full_us: Option<u64>,
 }
 
 /// The host's CPU ticks since boot: the busy ones (user, nice and system) and all of them. macOS

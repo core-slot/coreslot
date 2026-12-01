@@ -202,6 +202,7 @@ pub fn telemetry_readings() -> TelemetryReadings {
         cpu_ticks: cpu_ticks().ok(),
         psi_cpu_some_us: None,
         vm_parts: vm_parts().ok(),
+        linux_parts: None,
     }
 }
 
@@ -415,11 +416,14 @@ mod tests {
         assert!(p.wired_kib > 0 && p.internal_kib > 0 && p.free_kib > 0);
         assert!(p.compressor_kib < total && p.free_kib < total);
         let load5 = r.load5_milli.expect("load5");
-        assert!(load5 < ncpu() * 1000 * 100 && r.psi_cpu_some_us.is_none());
+        assert!(load5 < ncpu() * 1000 * 100);
+        assert!(r.psi_cpu_some_us.is_none() && r.linux_parts.is_none());
     }
 
-    // The kernel answers a burst of reads with a cached copy for about a second: read again every
-    // 250 ms of busy loop until the copy moves, for at most 5 s.
+    // The kernel rate-limits host_statistics64 across every process outside the platform: after a
+    // burst of reads, by this test or any other process, it answers with a cached copy for about a
+    // second, so two reads 200 ms apart can be equal. Read again every 250 ms of busy loop until the
+    // copy moves, for at most 5 s.
     #[test]
     fn the_cpu_ticks_grow_over_a_busy_loop() {
         let before = telemetry_readings().cpu_ticks.expect("ticks");
