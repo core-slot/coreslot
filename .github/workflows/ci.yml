@@ -306,3 +306,106 @@ jobs:
           sort -u "$RUNNER_TEMP"/licenses-*.csv > "$RUNNER_TEMP/licenses.csv"
           awk '/^```csv$/ { f = 1; next } /^```$/ { f = 0 } f' THIRD_PARTY_LICENSES.md \
             | diff -u - "$RUNNER_TEMP/licenses.csv"
+
+  # The Rust workspace: formatting, lints, tests with and without the test hooks, the release
+  # build (on Linux also the static musl build), the dependency report, and no hook in a release.
+  rust:
+    name: rust / ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest
+            deny_asset: aarch64-apple-darwin
+            deny_sha256: 901e729e66a544985d85762b75d6e109e06a67372c8176a4faf7ef30ec2468cd
+          - os: ubuntu-24.04
+            musl: x86_64-unknown-linux-musl
+            deny_asset: x86_64-unknown-linux-musl
+            deny_sha256: 9f831cfb5d03a5093c0810091a7bd3b5e4724a1288cbe5718d8ce8cef2590adf
+          - os: ubuntu-24.04-arm
+            musl: aarch64-unknown-linux-musl
+            deny_asset: aarch64-unknown-linux-musl
+            deny_sha256: e35a08517fd126a360361b316af76fbbbb55e608ce765010a9b5a537851b80fd
+    env:
+      CARGO_DENY_VERSION: 0.22.2 # github.com/EmbarkStudios/cargo-deny, released 2026-11-27
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Toolchain from rust-toolchain.toml
+        run: |
+          rustup toolchain install
+          rustup show active-toolchain
+
+      - name: musl target
+        if: matrix.musl != ''
+        run: rustup target add "${{ matrix.musl }}"
+
+      - name: cargo fmt
+        run: cargo fmt --check
+
+      - name: cargo clippy
+        run: |
+          cargo clippy --workspace --all-targets --locked -- -D warnings
+          cargo clippy --workspace --all-targets --locked --features testhooks -- -D warnings
+
+      - name: cargo test
+        run: |
+          cargo test --workspace --locked
+          cargo test --workspace --locked --features testhooks
+
+      - name: cargo build --release
+        run: |
+          cargo build --release --locked
+          if [ -n "${{ matrix.musl }}" ]; then
+            cargo build --release --locked --target "${{ matrix.musl }}"
+          fi
+
+      - name: Release binaries hold no test hook
+        # A release binary holds no test hook. It stops environment a repository supplies (through
+        # direnv or an agent's environment file) from pausing, skewing or redirecting a real run;
+        # its anchor is the release binary's code, which that environment cannot move because the
+        # hook code is compiled only under a feature this build does not enable.
+        shell: bash
+        run: |
+          bins=(target/release/coreslot)
+          if [ -n "${{ matrix.musl }}" ]; then
+            bins+=("target/${{ matrix.musl }}/release/coreslot")
+          fi
+          for bin in "${bins[@]}"; do
+            text="$(strings "$bin")"
+            if grep -q CORESLOT_TESTHOOK <<<"$text"; then
+              echo "::error::$bin contains CORESLOT_TESTHOOK"
+              exit 1
+            fi
+            echo "$bin: no test hooks"
+          done
+
+      - name: Install cargo-deny, checksum verified
+        # The checksum stops a replaced release asset from running in CI; its anchor is the digest
+        # in this file, which the asset's host cannot move because the file is reviewed with the
+        # repository.
+        env:
+          ASSET: cargo-deny-${{ env.CARGO_DENY_VERSION }}-${{ matrix.deny_asset }}
+          SHA256: ${{ matrix.deny_sha256 }}
+        run: |
+          cd "$RUNNER_TEMP"
+          curl -fsSL --proto '=https' --tlsv1.2 -o "$ASSET.tar.gz" \
+            "https://github.com/EmbarkStudios/cargo-deny/releases/download/${CARGO_DENY_VERSION}/$ASSET.tar.gz"
+          echo "$SHA256  $ASSET.tar.gz" | shasum -a 256 -c -
+          tar -xzf "$ASSET.tar.gz"
+          echo "$RUNNER_TEMP/$ASSET" >> "$GITHUB_PATH"
+
+      - name: cargo deny check (sources, licences, bans)
+        run: cargo-deny check bans licenses sources
+
+      - name: cargo deny check (advisories, a report)
+        # A new advisory or a newly unmaintained crate is news, not a broken build: it must not turn
+        # main red or hold a release with no change of ours.
+        continue-on-error: true
+        run: cargo-deny check advisories

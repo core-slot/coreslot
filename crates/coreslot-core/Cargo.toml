@@ -1,0 +1,20 @@
+[package]
+name = "coreslot-core"
+description = "coreslot's protocol, store and admission engine"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[features]
+testhooks = ["coreslot-sys/testhooks"]
+
+[dependencies]
+coreslot-sys.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+toml.workspace = true
+
+[lints]
+workspace = true

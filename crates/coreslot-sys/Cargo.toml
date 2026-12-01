@@ -1,0 +1,19 @@
+[package]
+name = "coreslot-sys"
+description = "Every kernel call coreslot makes"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[features]
+testhooks = []
+
+[dependencies]
+libc.workspace = true
+rustix.workspace = true
+
+# The one crate with `unsafe`: it does not take the workspace's `unsafe_code = "forbid"`.
+[lints.clippy]
+all = { level = "warn", priority = -1 }
