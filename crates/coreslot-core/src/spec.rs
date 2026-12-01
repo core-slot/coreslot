@@ -1,5 +1,3 @@
-#![allow(unused_variables, dead_code)]
-
 /// The format of the state directory this client implements (PROTOCOL.md section 15).
 pub const FORMAT: u32 = 8;
 
@@ -126,7 +124,15 @@ pub struct HoldName {
 }
 
 /// Text chosen outside coreslot: a label as read back, a container's name, an inherited value.
-/// It has no `Display`, so it reaches a terminal only through the escaper:
+/// It has no `Display`, so it reaches a terminal only through the escaper. It is built and read
+/// as bytes:
+///
+/// ```
+/// let text = coreslot_core::spec::Untrusted::new(b"\x1b]0;x\x07".to_vec());
+/// assert_eq!(text.as_bytes(), b"\x1b]0;x\x07");
+/// ```
+///
+/// but never printed:
 ///
 /// ```compile_fail
 /// let text = coreslot_core::spec::Untrusted::new(b"\x1b]0;x\x07".to_vec());
@@ -144,19 +150,103 @@ impl Untrusted {
     }
 }
 
+/// The largest MiB amount of a request or a body (1 PiB), so that summing a full directory of them
+/// never overflows.
+pub const MAX_NEED_MIB: u64 = 1 << 30;
+
+/// What a client asks for: `need` of memory for a run labelled `label`.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Request {
     pub need: Mib,
     pub label: Label,
+    /// A stopped command coming back: it waits for calm and a margin over its need.
     pub restart: bool,
+    /// A container request: it waits only on real memory (PROTOCOL.md section 12.1).
     pub real_memory: bool,
+    /// The label's typical run time in whole seconds; 0 is unknown, which never passes.
     pub typical_s: u64,
 }
 
-pub fn parse_size(text: &[u8]) -> Option<Mib> {
-    todo!()
+impl Request {
+    /// Checks the need's bounds, 1 to `MAX_NEED_MIB`; the label's are its type's. A need outside
+    /// them is input that can never be valid.
+    pub fn validate(&self) -> Result<(), String> {
+        if (1..=MAX_NEED_MIB).contains(&self.need.0) {
+            return Ok(());
+        }
+        Err(format!(
+            "a need of {} MiB: want 1 to {MAX_NEED_MIB}",
+            self.need.0
+        ))
+    }
 }
+
+/// The need of a label with no pin and no counted run, on a machine of `total`.
+pub fn cold_start_mib(total: Mib) -> Mib {
+    Mib((total.0 / 4).clamp(1, 4096))
+}
+
+/// One to nine ASCII decimal digits and nothing else: no sign, no space, leading zeros allowed. It
+/// is the number of the FORMAT line (PROTOCOL.md section 7.6); nine digits always fit.
+pub fn parse_digits(text: &[u8]) -> Option<u32> {
+    if !digits(text, 9) {
+        return None;
+    }
+    Some(
+        text.iter()
+            .fold(0, |n, &d| n * 10 + u32::from(d.wrapping_sub(b'0'))),
+    )
+}
+
+/// One to `most` ASCII decimal digits and nothing else.
+fn digits(text: &[u8], most: usize) -> bool {
+    !text.is_empty() && text.len() <= most && text.iter().all(u8::is_ascii_digit)
+}
+
+/// A memory size: a number of at most six digits and three decimals, then `G` (GiB, also meant
+/// when no suffix follows) or `M` (MiB). The result is in MiB, rounded up to a whole MiB.
+pub fn parse_size(text: &[u8]) -> Option<Mib> {
+    let (number, unit) = match text.split_last()? {
+        (b'G', rest) => (rest, 1024),
+        (b'M', rest) => (rest, 1),
+        _ => (text, 1024),
+    };
+    let mut parts = number.splitn(2, |&b| b == b'.');
+    let whole = parts.next().unwrap_or_default();
+    let frac = parts.next();
+    if !digits(whole, 6) || frac.is_some_and(|f| !digits(f, 3)) {
+        return None;
+    }
+    let frac = frac.unwrap_or_default();
+    let digit = |d: &u8| u64::from(d.wrapping_sub(b'0'));
+    let whole = whole.iter().fold(0, |n, d| n * 10 + digit(d));
+    // The decimals as thousandths: "5" is 500, "05" is 50.
+    let thousandths = (0..3).fold(0, |n, i| n * 10 + frac.get(i).map_or(0, digit));
+    // At most 999,999,999 thousandths of a GiB, far from overflow.
+    Some(Mib(((whole * 1000 + thousandths) * unit).div_ceil(1000)))
+}
+
+/// A size for a person: MiB below 1 GiB, GiB with one decimal above it.
 pub fn format_mib(size: Mib) -> String {
-    todo!()
+    if size.0 < 1024 {
+        return format!("{} MiB", size.0);
+    }
+    let tenths = (u128::from(size.0) * 10 + 512) / 1024;
+    if tenths % 10 == 0 {
+        format!("{} GiB", tenths / 10)
+    } else {
+        format!("{}.{} GiB", tenths / 10, tenths % 10)
+    }
+}
+
+/// A size as a need's value, which `parse_size` reads back exactly: whole GiB as `<n>G`, anything
+/// else as `<n>M`.
+pub fn need_text(size: Mib) -> String {
+    if size.0.is_multiple_of(1024) {
+        format!("{}G", size.0 / 1024)
+    } else {
+        format!("{}M", size.0)
+    }
 }
 
 #[cfg(test)]
@@ -184,5 +274,111 @@ mod tests {
         );
         assert_eq!(Label::new(vec![0xff]), Err(LabelError::NotUtf8));
         assert!(Label::new(Vec::new()).is_ok());
+    }
+
+    #[test]
+    fn parse_size_table() {
+        for (text, want) in [
+            ("3", 3072),
+            ("3G", 3072),
+            ("3.1G", 3175),
+            ("768M", 768),
+            ("0", 0),
+            ("1.5", 1536),
+            ("0.01G", 11),
+            ("2816M", 2816),
+            // The bounds of the grammar, six digits and three decimals: a comparison that is
+            // strict where the grammar's is not rejects them.
+            ("999999G", 1_023_998_976),
+            ("1.234M", 2),
+            ("0.001", 2),
+        ] {
+            assert_eq!(parse_size(text.as_bytes()), Some(Mib(want)), "{text:?}");
+        }
+        for bad in [
+            "", "-1", "3g", "3GB", "3GiB", "1.2345G", "1e3", " 3G", "3..4", ".5G", "1234567G",
+            "3.", "3.G", "G", "M", "+3", "3 ",
+        ] {
+            assert_eq!(parse_size(bad.as_bytes()), None, "{bad:?} accepted");
+        }
+        assert_eq!(parse_size(b"3\xffG"), None);
+    }
+
+    #[test]
+    fn format_mib_table() {
+        for (mib, want) in [
+            (9728, "9.5 GiB"),
+            (8192, "8 GiB"),
+            (1100, "1.1 GiB"),
+            (768, "768 MiB"),
+            (128, "128 MiB"),
+            (1023, "1023 MiB"),
+            (1024, "1 GiB"),
+        ] {
+            assert_eq!(format_mib(Mib(mib)), want, "{mib}");
+        }
+        assert!(format_mib(Mib(u64::MAX)).ends_with(" GiB"));
+    }
+
+    #[test]
+    fn need_text_table() {
+        for (mib, want) in [(3072, "3G"), (2816, "2816M"), (128, "128M")] {
+            assert_eq!(need_text(Mib(mib)), want, "{mib}");
+            assert_eq!(parse_size(want.as_bytes()), Some(Mib(mib)), "{want}");
+        }
+    }
+
+    #[test]
+    fn validate_bounds() {
+        let base = || Request {
+            need: Mib(3072),
+            label: Label::new(b"gate:unit".to_vec()).unwrap(),
+            restart: false,
+            real_memory: false,
+            typical_s: 0,
+        };
+        assert_eq!(base().validate(), Ok(()));
+        for (need, valid) in [
+            (0, false),
+            (1, true),
+            (40960, true),
+            (MAX_NEED_MIB, true),
+            (MAX_NEED_MIB + 1, false),
+        ] {
+            let req = Request {
+                need: Mib(need),
+                ..base()
+            };
+            assert_eq!(req.validate().is_ok(), valid, "need {need}");
+        }
+        assert_eq!(
+            Request {
+                need: Mib(0),
+                ..base()
+            }
+            .validate(),
+            Err(format!("a need of 0 MiB: want 1 to {MAX_NEED_MIB}"))
+        );
+        // The label rows of the same table: 64 two-byte characters are 128 bytes.
+        assert!(Label::new("é".repeat(64).into_bytes()).is_ok());
+        assert!(Label::new(format!("{}x", "é".repeat(64)).into_bytes()).is_err());
+        assert!(Label::new(b"gate\xff".to_vec()).is_err());
+    }
+
+    #[test]
+    fn cold_start_bounds() {
+        for (total, want) in [(0, 1), (3, 1), (8192, 2048), (16384, 4096), (65536, 4096)] {
+            assert_eq!(cold_start_mib(Mib(total)), Mib(want), "{total}");
+        }
+    }
+
+    #[test]
+    fn parse_digits_table() {
+        assert_eq!(parse_digits(b"8"), Some(8));
+        assert_eq!(parse_digits(b"007"), Some(7));
+        assert_eq!(parse_digits(b"999999999"), Some(999_999_999));
+        for bad in [&b""[..], b"1234567890", b"-1", b"+1", b" 1", b"1 ", b"1a"] {
+            assert_eq!(parse_digits(bad), None, "{bad:?}");
+        }
     }
 }
