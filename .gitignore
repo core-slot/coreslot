@@ -15,3 +15,6 @@ __pycache__/
 /.claude/
 /.codex/
 /.superpowers/
+
+# Cargo build output
+/target/
