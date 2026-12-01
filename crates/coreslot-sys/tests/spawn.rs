@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use coreslot_sys::signal::inherited;
 use coreslot_sys::spawn::{
-    Child, Exit, Group, Search, SpawnError, SpawnSpec, shield_inherited_hold,
+    Child, Exit, Group, Search, SpawnError, SpawnSpec, Usage, shield_inherited_hold,
     stdin_is_foreground_terminal,
 };
 
@@ -39,6 +39,7 @@ fn helper() {
         Some("relay") => relay(),
         Some("lookup") => lookup(),
         Some("shield") => shield(),
+        Some("burn") => burn(),
         _ => panic!("unknown helper mode {mode:?}"),
     }
 }
@@ -126,17 +127,28 @@ fn relay() {
     }
 }
 
-/// In a directory holding an executable `git`, looks `git` up over relative and empty entries.
+/// Started in a directory holding an executable `git`, looks `git` up over this process's PATH.
 fn lookup() {
-    for (name, path) in [("dot", ".:/usr/bin"), ("empty", ":/usr/bin")] {
-        let env = [(OsString::from("PATH"), OsString::from(path))];
-        let got = match Child::spawn(&spec("git", &[], &env, &[])) {
-            Ok(child) => format!("started {:?}", wait(&child)),
-            Err(SpawnError::RelativePathEntry) => "relative".to_owned(),
-            Err(e) => format!("{e:?}"),
-        };
-        println!("helper: {name} {got}");
+    let got = match Child::spawn(&spec("git", &[], &system_env(), &[])) {
+        Ok(child) => format!("started {:?}", wait(&child)),
+        Err(SpawnError::RelativePathEntry) => "relative".to_owned(),
+        Err(e) => format!("{e:?}"),
+    };
+    println!("helper: {got}");
+}
+
+/// Touches 64 MiB and spins for 200 ms of CPU.
+fn burn() {
+    let mut touched = vec![0u8; 64 << 20];
+    for page in touched.iter_mut().step_by(4096) {
+        *page = 1;
     }
+    let start = Instant::now();
+    let mut n = 0u64;
+    while start.elapsed() < Duration::from_millis(200) {
+        n = std::hint::black_box(n.wrapping_add(1));
+    }
+    std::hint::black_box(&touched);
 }
 
 /// Started with a hold at 3: shields it, and starts one child without it and one with it.
@@ -178,12 +190,16 @@ fn system_env() -> Vec<(OsString, OsString)> {
     vec![("PATH".into(), SYSTEM_PATH.into())]
 }
 
-/// The child's exit, polled; a child that has not exited in 20 s fails the test.
 fn wait(child: &Child) -> Exit {
+    wait_usage(child).0
+}
+
+/// The child's exit and usage, polled; a child that has not exited in 20 s fails the test.
+fn wait_usage(child: &Child) -> (Exit, Usage) {
     let start = Instant::now();
     loop {
-        if let Some(exit) = child.try_reap().unwrap() {
-            return exit;
+        if let Some(reaped) = child.try_reap().unwrap() {
+            return reaped;
         }
         assert!(
             start.elapsed() < Duration::from_secs(20),
@@ -303,10 +319,11 @@ fn a_planted_git_under_a_relative_or_empty_entry_is_not_run() {
     std::fs::write(&git, "#!/bin/sh\ntouch ran\n").unwrap();
     let mode = std::os::unix::fs::PermissionsExt::from_mode(0o755);
     std::fs::set_permissions(&git, mode).unwrap();
-    let lines = through_shell("lookup", "", Some(&dir));
+    let dot = through_shell("lookup", "export PATH=.:/usr/bin;", Some(&dir));
+    let empty = through_shell("lookup", "export PATH=:/usr/bin;", Some(&dir));
     let ran = dir.join("ran").exists();
     std::fs::remove_dir_all(&dir).unwrap();
-    assert_eq!(lines, ["dot relative", "empty relative"]);
+    assert_eq!([dot, empty].concat(), ["relative", "relative"]);
     assert!(!ran, "the planted git ran");
 }
 
@@ -395,7 +412,8 @@ fn signals_reach_the_child_until_it_is_reaped() {
     assert_eq!(wait(&child), Exit::Signal(libc::SIGTERM));
     assert!(!child.signal(libc::SIGTERM).unwrap());
     assert!(!child.signal_group(libc::SIGTERM).unwrap());
-    assert_eq!(child.try_reap().unwrap(), Some(Exit::Signal(libc::SIGTERM)));
+    let again = child.try_reap().unwrap().map(|(exit, _)| exit);
+    assert_eq!(again, Some(Exit::Signal(libc::SIGTERM)));
 
     let child = sleep();
     assert!(child.signal_group(libc::SIGKILL).unwrap());
@@ -426,6 +444,17 @@ fn a_shielded_hold_reaches_only_a_child_it_is_passed_to() {
     });
     assert_eq!(exit, Exit::Code(0), "{lines:?}");
     assert_eq!(lines, ["cloexec true", "without false with true"]);
+}
+
+#[test]
+fn the_reap_reports_the_childs_cpu_time_and_peak_memory() {
+    let helper = Helper::new("burn");
+    let child = Child::spawn(&helper.spec(&[], false, Group::Own)).unwrap();
+    let (exit, usage) = wait_usage(&child);
+    assert_eq!(exit, Exit::Code(0));
+    assert!(usage.user_ns > 100_000_000, "{usage:?}");
+    assert!(usage.max_rss_kib >= Some(64 << 10), "{usage:?}");
+    assert!(usage.max_rss_kib < Some(1 << 20), "not KiB: {usage:?}");
 }
 
 #[cfg(feature = "testhooks")]
@@ -494,7 +523,8 @@ mod reap_lock {
             let early = signal.is_finished() || group.is_finished();
             set(Gate::Released);
             assert!(!early, "a signal went out while the reap held the pid");
-            assert_eq!(reap.join().unwrap().unwrap(), Some(Exit::Code(0)));
+            let reaped = reap.join().unwrap().unwrap().map(|(exit, _)| exit);
+            assert_eq!(reaped, Some(Exit::Code(0)));
             assert!(!signal.join().unwrap().unwrap());
             assert!(!group.join().unwrap().unwrap());
         });

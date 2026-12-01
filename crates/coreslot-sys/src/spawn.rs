@@ -31,9 +31,9 @@ pub enum Search {
     /// this rule, which the working directory's contents cannot move because the rule looks only
     /// at absolute entries.
     ///
-    /// The entries are those of `PATH` in the child's environment, in order; the first that
-    /// holds an executable file of the name decides, and an empty entry means the working
-    /// directory.
+    /// The entries are those of coreslot's own `PATH`, as Go's `os/exec` reads it, not the
+    /// child's environment; the first that holds an executable file of the name decides, and an
+    /// empty entry means the working directory.
     NoRelativeEntries,
     /// These directories, in order, under the same rule; `PATH` is not read.
     Fixed(&'static [&'static str]),
@@ -123,7 +123,7 @@ pub struct Child {
 #[derive(Clone, Copy, Debug)]
 enum Reap {
     Running,
-    Exited(Exit),
+    Exited(Exit, Usage),
     /// `wait4` failed for good: the pid is no longer this handle's to signal.
     Lost,
 }
@@ -132,6 +132,39 @@ enum Reap {
 pub enum Exit {
     Code(i32),
     Signal(i32),
+}
+
+/// What the reaped child used, from `wait4`'s rusage: it covers the child and the descendants
+/// it waited for, not those it left running.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Usage {
+    pub user_ns: u64,
+    pub sys_ns: u64,
+    /// The peak resident set size in KiB; `None` when the kernel's value is unusable.
+    pub max_rss_kib: Option<u64>,
+}
+
+const _: () = assert!(size_of::<libc::rusage>() == 144);
+
+impl Usage {
+    fn from_rusage(ru: &libc::rusage) -> Usage {
+        let ns = |t: libc::timeval| {
+            let secs = u64::try_from(t.tv_sec).unwrap_or(0);
+            let micros = u64::try_from(t.tv_usec).unwrap_or(0);
+            secs.saturating_mul(1_000_000_000)
+                .saturating_add(micros.saturating_mul(1_000))
+        };
+        // macOS reports ru_maxrss in bytes, Linux in KiB.
+        #[cfg(target_os = "macos")]
+        let kib = u64::try_from(ru.ru_maxrss).ok().map(|bytes| bytes / 1024);
+        #[cfg(target_os = "linux")]
+        let kib = u64::try_from(ru.ru_maxrss).ok();
+        Usage {
+            user_ns: ns(ru.ru_utime),
+            sys_ns: ns(ru.ru_stime),
+            max_rss_kib: kib,
+        }
+    }
 }
 
 /// Held from the error pipe's creation through the fork: on macOS a pipe becomes close-on-exec
@@ -161,11 +194,7 @@ impl Child {
     /// Starts `spec`: it returns once the child has run `execve`, or with why it could not.
     pub fn spawn(spec: &SpawnSpec<'_>) -> Result<Child, SpawnError> {
         let env = last_of_each(spec.env);
-        let path = cstring(
-            resolve(spec.program, spec.search, &env)?
-                .as_os_str()
-                .as_bytes(),
-        )?;
+        let path = cstring(resolve(spec.program, spec.search)?.as_os_str().as_bytes())?;
         let program = std::iter::once(spec.program);
         let argv: Vec<CString> = program
             .chain(spec.args.iter().map(OsString::as_os_str))
@@ -281,18 +310,20 @@ impl Child {
         Ok(true)
     }
 
-    /// Reaps the child if it has exited, without waiting: `None` while it runs, its exit from
-    /// then on.
-    pub fn try_reap(&self) -> io::Result<Option<Exit>> {
+    /// Reaps the child if it has exited, without waiting: `None` while it runs, its exit and
+    /// usage from then on.
+    pub fn try_reap(&self) -> io::Result<Option<(Exit, Usage)>> {
         let mut reap = self.lock();
         match *reap {
             Reap::Running => {}
-            Reap::Exited(exit) => return Ok(Some(exit)),
+            Reap::Exited(exit, usage) => return Ok(Some((exit, usage))),
             Reap::Lost => return Err(io::Error::from_raw_os_error(libc::ECHILD)),
         }
         let mut status = 0;
-        // SAFETY: `status` is valid for writes; a null rusage is allowed.
-        let got = unsafe { libc::wait4(self.pid(), &mut status, libc::WNOHANG, ptr::null_mut()) };
+        // SAFETY: a zeroed rusage is a valid value: integers and timevals.
+        let mut ru: libc::rusage = unsafe { std::mem::zeroed() };
+        // SAFETY: `status` and `ru` are valid for writes.
+        let got = unsafe { libc::wait4(self.pid(), &mut status, libc::WNOHANG, &mut ru) };
         let error = io::Error::last_os_error();
         crate::testhook::point("reap.after-wait");
         if got == self.pid() {
@@ -301,8 +332,9 @@ impl Child {
             } else {
                 Exit::Code(libc::WEXITSTATUS(status))
             };
-            *reap = Reap::Exited(exit);
-            return Ok(Some(exit));
+            let usage = Usage::from_rusage(&ru);
+            *reap = Reap::Exited(exit, usage);
+            return Ok(Some((exit, usage)));
         }
         if got == 0 {
             return Ok(None);
@@ -399,20 +431,18 @@ fn last_of_each(env: &[(OsString, OsString)]) -> Vec<(&OsStr, &OsStr)> {
     out
 }
 
-fn resolve(
-    program: &OsStr,
-    search: Search,
-    env: &[(&OsStr, &OsStr)],
-) -> Result<PathBuf, SpawnError> {
+fn resolve(program: &OsStr, search: Search) -> Result<PathBuf, SpawnError> {
     if program.as_bytes().contains(&b'/') {
         return Ok(PathBuf::from(program));
     }
     if program.is_empty() {
         return Err(SpawnError::NotFound);
     }
-    let path = env.iter().find(|(k, _)| *k == "PATH").map(|&(_, v)| v);
+    let path = std::env::var_os("PATH").unwrap_or_default();
     let entries: Vec<&OsStr> = match search {
-        Search::NoRelativeEntries => (path.unwrap_or_default().as_bytes().split(|&b| b == b':'))
+        // An empty PATH has no entries, as Go's `filepath.SplitList` reads it.
+        Search::NoRelativeEntries if path.is_empty() => Vec::new(),
+        Search::NoRelativeEntries => (path.as_bytes().split(|&b| b == b':'))
             .map(OsStr::from_bytes)
             .collect(),
         Search::Fixed(dirs) => dirs.iter().map(OsStr::new).collect(),
