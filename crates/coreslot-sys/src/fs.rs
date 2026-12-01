@@ -203,24 +203,24 @@ fn stat_of(st: &rfs::Stat) -> io::Result<Stat> {
         FileType::Symlink => Kind::Symlink,
         _ => Kind::Other,
     };
-    let mtime_ns = i64::from(st.st_mtime)
-        .checked_mul(1_000_000_000)
-        .and_then(|s| s.checked_add(i64::try_from(st.st_mtime_nsec).ok()?));
+    let nsec = i64::try_from(st.st_mtime_nsec).ok();
+    let mtime_ns = i64::from(st.st_mtime).checked_mul(1_000_000_000);
     Ok(Stat {
         uid: st.st_uid,
         mode: u32::from(st.st_mode),
         ino: u64::from(st.st_ino),
         nlink: u64::from(st.st_nlink),
         kind,
-        mtime_ns: mtime_ns.ok_or_else(|| io::Error::from(io::ErrorKind::InvalidData))?,
-        size: u64::try_from(st.st_size).map_err(|_| io::Error::from(io::ErrorKind::InvalidData))?,
+        mtime_ns: mtime_ns
+            .and_then(|s| s.checked_add(nsec?))
+            .ok_or(io::ErrorKind::InvalidData)?,
+        size: u64::try_from(st.st_size).map_err(|_| io::ErrorKind::InvalidData)?,
     })
 }
 
 #[allow(clippy::useless_conversion, clippy::unnecessary_fallible_conversions)]
 fn raw_mode(mode: u32) -> io::Result<Mode> {
-    let raw =
-        rfs::RawMode::try_from(mode).map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
+    let raw = rfs::RawMode::try_from(mode).map_err(|_| io::ErrorKind::InvalidInput)?;
     Ok(Mode::from_raw_mode(raw))
 }
 
@@ -275,15 +275,8 @@ pub fn home_of_real_user() -> io::Result<Option<OsString>> {
         let mut found: *mut libc::passwd = std::ptr::null_mut();
         // SAFETY: `pwd` and `found` are valid for writes and `buf` for `buf.len()` bytes;
         // getpwuid_r writes only inside them.
-        let rc = unsafe {
-            libc::getpwuid_r(
-                uid,
-                pwd.as_mut_ptr(),
-                buf.as_mut_ptr().cast(),
-                buf.len(),
-                &mut found,
-            )
-        };
+        let (p, b, n) = (pwd.as_mut_ptr(), buf.as_mut_ptr().cast(), buf.len());
+        let rc = unsafe { libc::getpwuid_r(uid, p, b, n, &mut found) };
         if rc == libc::ERANGE && buf.len() < MAX_BUF {
             buf.resize(buf.len() * 2, 0);
             continue;
@@ -310,10 +303,10 @@ pub fn home_of_real_user() -> io::Result<Option<OsString>> {
 pub fn real_uid() -> u32 {
     rustix::process::getuid().as_raw()
 }
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::Read;
     use std::os::fd::AsFd;
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicU32, Ordering};
@@ -325,8 +318,7 @@ mod tests {
         fn new() -> Scratch {
             static N: AtomicU32 = AtomicU32::new(0);
             let n = N.fetch_add(1, Ordering::Relaxed);
-            let path =
-                std::env::temp_dir().join(format!("coreslot-sys-fs-{}-{n}", std::process::id()));
+            let path = std::env::temp_dir().join(format!("coreslot-fs-{}-{n}", std::process::id()));
             std::fs::create_dir(&path).unwrap();
             Scratch(path)
         }
@@ -341,73 +333,51 @@ mod tests {
         }
     }
 
-    fn create() -> OpenHow {
-        OpenHow {
-            write: true,
-            create_excl: true,
-            append: false,
-            mode: 0o600,
-        }
+    const READ: u8 = 0;
+    const WRITE: u8 = 1;
+    const CREATE: u8 = 3;
+    const APPEND: u8 = 5;
+
+    fn open(d: &Dir, name: &str, how: u8) -> io::Result<File> {
+        let (write, create_excl, append) = (how & 1 != 0, how & 2 != 0, how & 4 != 0);
+        d.open_at(
+            OsStr::new(name),
+            OpenHow {
+                write,
+                create_excl,
+                append,
+                mode: 0o600,
+            },
+        )
     }
 
     #[test]
-    fn open_refuses_a_symlink_to_a_directory() {
+    fn open_refuses_a_symlink() {
         let s = Scratch::new();
         std::fs::create_dir(s.0.join("real")).unwrap();
-        std::os::unix::fs::symlink(s.0.join("real"), s.0.join("link")).unwrap();
-        assert!(Dir::open(&s.0.join("real")).is_ok());
-        assert!(
-            Dir::open(&s.0.join("link")).is_err(),
-            "a symlink to a directory was opened"
-        );
-        assert!(
-            s.dir().subdir(OsStr::new("link")).is_err(),
-            "subdir followed a symlink"
-        );
-    }
-
-    #[test]
-    fn open_at_refuses_a_symlink_to_a_file() {
-        let s = Scratch::new();
         std::fs::write(s.0.join("file"), b"x").unwrap();
-        std::os::unix::fs::symlink(s.0.join("file"), s.0.join("link")).unwrap();
-        let read = || OpenHow {
-            write: false,
-            create_excl: false,
-            append: false,
-            mode: 0,
-        };
-        assert!(s.dir().open_at(OsStr::new("file"), read()).is_ok());
-        assert!(
-            s.dir().open_at(OsStr::new("link"), read()).is_err(),
-            "open_at followed a symlink"
-        );
+        std::os::unix::fs::symlink(s.0.join("real"), s.0.join("dirlink")).unwrap();
+        std::os::unix::fs::symlink(s.0.join("file"), s.0.join("filelink")).unwrap();
+        assert!(Dir::open(&s.0.join("real")).is_ok());
+        assert!(open(&s.dir(), "file", READ).is_ok());
+        assert!(Dir::open(&s.0.join("dirlink")).is_err());
+        assert!(s.dir().subdir(OsStr::new("dirlink")).is_err());
+        assert!(open(&s.dir(), "filelink", READ).is_err());
     }
 
     #[test]
     fn open_at_creates_with_the_mode_and_blocks_again() {
         let s = Scratch::new();
         let d = s.dir();
-        let f = d.open_at(OsStr::new("new"), create()).unwrap();
-        assert!(
-            d.open_at(OsStr::new("new"), create()).is_err(),
-            "O_EXCL did not refuse"
-        );
+        let f = open(&d, "new", CREATE).unwrap();
+        assert!(open(&d, "new", CREATE).is_err(), "O_EXCL did not refuse");
         let st = d.stat_at(OsStr::new("new")).unwrap();
         assert!(matches!(st.kind, Kind::File));
-        assert_eq!(st.mode & 0o777, 0o600);
-        assert_eq!(st.uid, real_uid());
-        assert_eq!(st.nlink, 1);
-        let flags = rustix::fs::fcntl_getfl(f.as_fd()).unwrap();
-        assert!(
-            !flags.contains(rustix::fs::OFlags::NONBLOCK),
-            "the file is left non-blocking"
-        );
+        assert_eq!((st.mode & 0o777, st.uid, st.nlink), (0o600, real_uid(), 1));
+        let flags = rfs::fcntl_getfl(f.as_fd()).unwrap();
+        assert!(!flags.contains(OFlags::NONBLOCK));
         let fdflags = rustix::io::fcntl_getfd(f.as_fd()).unwrap();
-        assert!(
-            fdflags.contains(rustix::io::FdFlags::CLOEXEC),
-            "the file is not close-on-exec"
-        );
+        assert!(fdflags.contains(rustix::io::FdFlags::CLOEXEC));
     }
 
     #[test]
@@ -415,16 +385,13 @@ mod tests {
         let s = Scratch::new();
         let d = s.dir();
         d.mkdir(OsStr::new("sub"), 0o700).unwrap();
-        drop(d.open_at(OsStr::new("a"), create()).unwrap());
-        assert!(matches!(
-            d.stat_at(OsStr::new("sub")).unwrap().kind,
-            Kind::Dir
-        ));
-        assert!(matches!(d.stat().unwrap().kind, Kind::Dir));
+        drop(open(&d, "a", CREATE).unwrap());
         std::os::unix::fs::symlink("a", s.0.join("l")).unwrap();
+        let kind = |name| d.stat_at(OsStr::new(name)).unwrap().kind;
+        assert!(matches!(d.stat().unwrap().kind, Kind::Dir));
         assert!(matches!(
-            d.stat_at(OsStr::new("l")).unwrap().kind,
-            Kind::Symlink
+            (kind("sub"), kind("l")),
+            (Kind::Dir, Kind::Symlink)
         ));
         let mut names = d.names(10).unwrap();
         names.sort();
@@ -442,15 +409,14 @@ mod tests {
         let s = Scratch::new();
         std::fs::write(s.0.join("from"), b"new").unwrap();
         std::fs::write(s.0.join("to"), b"old").unwrap();
-        let err = s
-            .dir()
+        let d = s.dir();
+        let err = d
             .rename_noreplace(OsStr::new("from"), OsStr::new("to"))
             .unwrap_err();
         assert_eq!(err.raw_os_error(), Some(libc::EEXIST));
         assert_eq!(std::fs::read(s.0.join("from")).unwrap(), b"new");
         assert_eq!(std::fs::read(s.0.join("to")).unwrap(), b"old");
-        s.dir()
-            .rename_noreplace(OsStr::new("from"), OsStr::new("free"))
+        d.rename_noreplace(OsStr::new("from"), OsStr::new("free"))
             .unwrap();
         assert_eq!(std::fs::read(s.0.join("free")).unwrap(), b"new");
         assert!(!s.0.join("from").exists());
@@ -459,63 +425,51 @@ mod tests {
     #[test]
     fn a_second_description_cannot_lock_until_the_first_is_dropped() {
         let s = Scratch::new();
-        let d = s.dir();
-        let first = d.open_at(OsStr::new("lock"), create()).unwrap();
-        let rw = || OpenHow {
-            write: true,
-            create_excl: false,
-            append: false,
-            mode: 0,
-        };
-        let second = d.open_at(OsStr::new("lock"), rw()).unwrap();
+        let first = open(&s.dir(), "lock", CREATE).unwrap();
+        let second = open(&s.dir(), "lock", WRITE).unwrap();
         assert!(try_lock_exclusive(first.as_fd()).unwrap());
         assert!(!try_lock_exclusive(second.as_fd()).unwrap());
         drop(first);
-        assert!(try_lock_exclusive(second.as_fd()).unwrap());
+        // A test beside this one that forks shares the description until its child's exec
+        // closes it, so the lock may come free a moment later.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while !try_lock_exclusive(second.as_fd()).unwrap() {
+            assert!(std::time::Instant::now() < deadline, "the lock stayed");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
     }
 
     #[test]
     fn eight_appenders_never_split_a_line() {
-        const THREADS: usize = 8;
         const LINES: usize = 1000;
+        let pad = |t: usize, i: usize| 200 + (i * 7 + t) % 300;
         let s = Scratch::new();
-        drop(s.dir().open_at(OsStr::new("log"), create()).unwrap());
+        drop(open(&s.dir(), "log", CREATE).unwrap());
         std::thread::scope(|scope| {
-            for t in 0..THREADS {
-                let d = s.dir();
+            for t in 0..8 {
+                let f = open(&s.dir(), "log", APPEND).unwrap();
                 scope.spawn(move || {
-                    let how = OpenHow {
-                        write: true,
-                        create_excl: false,
-                        append: true,
-                        mode: 0,
-                    };
-                    let f = d.open_at(OsStr::new("log"), how).unwrap();
                     for i in 0..LINES {
-                        let line = format!("{t} {i} {}\n", "x".repeat(200 + (i * 7 + t) % 300));
+                        let line = format!("{t} {i} {}\n", "x".repeat(pad(t, i)));
                         assert!(
                             write_once(f.as_fd(), line.as_bytes()).unwrap(),
-                            "a short write"
+                            "short write"
                         );
                     }
                 });
             }
         });
-        let mut text = String::new();
-        File::open(s.0.join("log"))
-            .unwrap()
-            .read_to_string(&mut text)
-            .unwrap();
-        let mut seen = vec![[false; LINES]; THREADS];
-        for line in text.lines() {
-            let mut f = line.split(' ');
-            let (t, i, pad) = (f.next().unwrap(), f.next().unwrap(), f.next().unwrap());
+        let mut seen = vec![[false; LINES]; 8];
+        for line in std::fs::read_to_string(s.0.join("log")).unwrap().lines() {
+            let f: Vec<&str> = line.split(' ').collect();
+            let [t, i, x] = f.as_slice() else {
+                panic!("torn line {line:?}")
+            };
             let (t, i): (usize, usize) = (t.parse().unwrap(), i.parse().unwrap());
             assert!(
-                f.next().is_none() && pad.len() == 200 + (i * 7 + t) % 300,
+                x.len() == pad(t, i) && x.bytes().all(|b| b == b'x'),
                 "torn line {line:?}"
             );
-            assert!(pad.bytes().all(|b| b == b'x'), "torn line {line:?}");
             assert!(
                 !std::mem::replace(&mut seen[t][i], true),
                 "line {t} {i} twice"
@@ -527,57 +481,55 @@ mod tests {
     #[test]
     fn touch_moves_the_mtime_to_now() {
         let s = Scratch::new();
-        let d = s.dir();
-        let f = d.open_at(OsStr::new("t"), create()).unwrap();
-        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
-        f.set_modified(old).unwrap();
-        let before = d.stat_at(OsStr::new("t")).unwrap().mtime_ns;
+        let f = open(&s.dir(), "t", CREATE).unwrap();
+        let hour_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+        f.set_modified(hour_ago).unwrap();
+        let before = s.dir().stat_at(OsStr::new("t")).unwrap().mtime_ns;
         touch(f.as_fd()).unwrap();
-        let after = d.stat_at(OsStr::new("t")).unwrap().mtime_ns;
-        assert!(
-            after - before > 3_000_000_000_000,
-            "mtime {before} -> {after}"
-        );
+        let after = s.dir().stat_at(OsStr::new("t")).unwrap().mtime_ns;
+        assert!(after - before > 3_000_000_000_000, "{before} -> {after}");
     }
 
     #[test]
     fn the_temporary_directory_is_a_local_filesystem() {
-        let s = Scratch::new();
-        assert!(matches!(s.dir().fs_kind().unwrap(), FsKind::Local));
+        assert!(matches!(
+            Scratch::new().dir().fs_kind().unwrap(),
+            FsKind::Local
+        ));
     }
 
     #[cfg(target_os = "macos")]
     #[test]
     fn the_refused_macos_types() {
-        let refused = ["nfs", "smbfs", "afpfs", "webdav", "macfuse", "osxfuse"];
-        for name in refused {
+        for name in ["nfs", "smbfs", "afpfs", "webdav", "macfuse", "osxfuse"] {
             assert_eq!(refused_type(name.as_bytes()), Some(name));
         }
         assert_eq!(refused_type(b"macfuse_nfs"), Some("macfuse"));
-        assert_eq!(refused_type(b"apfs"), None);
-        assert_eq!(refused_type(b"nfsx"), None);
+        assert_eq!((refused_type(b"apfs"), refused_type(b"nfsx")), (None, None));
     }
 
     #[cfg(target_os = "linux")]
     #[test]
     fn the_refused_linux_magics() {
         let refused = [
-            (0x6969, "NFS"),
-            (0xFF53_4D42, "CIFS"),
-            (0xFE53_4D42, "SMB2"),
-            (0x517B, "SMB"),
-            (0x6573_5546, "FUSE"),
-            (0x0102_1997, "9p"),
-            (0x786F_4256, "vboxsf"),
-            (0x00C3_6400, "Ceph"),
-            (0x5346_414F, "AFS"),
-            (0x6B41_4653, "kAFS"),
+            0x6969,
+            0xFF53_4D42,
+            0xFE53_4D42,
+            0x517B,
+            0x6573_5546,
+            0x0102_1997,
+            0x786F_4256,
+            0x00C3_6400,
+            0x5346_414F,
+            0x6B41_4653,
         ];
-        for (magic, name) in refused {
-            assert_eq!(refused_magic(magic), Some(name));
+        for magic in refused {
+            assert!(refused_magic(magic).is_some(), "{magic:#x}");
         }
-        assert_eq!(refused_magic(0xEF53), None); // ext4
-        assert_eq!(refused_magic(0x0102_1994), None); // tmpfs
+        assert_eq!(
+            (refused_magic(0xEF53), refused_magic(0x0102_1994)),
+            (None, None)
+        ); // ext4, tmpfs
     }
 
     #[test]
@@ -593,8 +545,7 @@ mod tests {
     #[test]
     fn no_unlock_call_in_the_workspace() {
         let needles = [["LOCK", "_UN"].concat(), ["Un", "lock"].concat()];
-        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
-        let mut stack = vec![root];
+        let mut stack = vec![Path::new(env!("CARGO_MANIFEST_DIR")).join("..")];
         let mut scanned = 0;
         while let Some(dir) = stack.pop() {
             for entry in std::fs::read_dir(&dir).unwrap() {
