@@ -377,7 +377,7 @@ mod tests {
         assert!(ncpu >= 1);
         assert!(load1_milli().expect("load") < ncpu * 1000 * 100);
         let c = host_counters().expect("counters");
-        assert!(c.decompressions > 0);
+        assert_counters_hold(&c);
         assert!(c.swap_used_kib.saturating_add(c.swap_free_kib) < 1 << 40);
         assert!(c.vm_volume_free_kib.is_some_and(|f| f > 0));
         assert!(c.mem_available_kib.is_none() && c.psi_some_us.is_none());
@@ -389,6 +389,40 @@ mod tests {
         let (awake, host) = (awake_clock_ns(), host_clock_ns());
         assert!(awake > 0 && host >= awake, "host {host} awake {awake}");
         assert!(mono_ns() > 0);
+    }
+
+    /// What holds on any machine, a fresh one that has compressed and swapped nothing included: a
+    /// page is decompressed only after it was compressed and swapped in only after it was swapped
+    /// out, the counters never go back, and the swap-ins are the swapper's own count where the
+    /// system has that sysctl. A read later than `c` is never behind it.
+    fn assert_counters_hold(c: &HostCounters) {
+        let v = vm_stats().expect("HOST_VM_INFO64");
+        assert!(
+            c.decompressions <= v._compressions,
+            "decompressions {} of {}",
+            c.decompressions,
+            v._compressions
+        );
+        assert!(
+            c.swapins <= v._swapouts,
+            "swap-ins {} of {}",
+            c.swapins,
+            v._swapouts
+        );
+        let later = host_counters().expect("counters");
+        assert!(later.decompressions >= c.decompressions && later.swapins >= c.swapins);
+        match sysctl_num(c"vm.compressor.swapper.swapins_total") {
+            Err(e) if e.raw_os_error() == Some(libc::ENOENT) => {}
+            // host_statistics64 may answer with a copy up to a second old: allow that second's growth.
+            total => {
+                let total = total.expect("sysctl");
+                assert!(
+                    c.swapins <= total && total - c.swapins <= total / 10 + (1 << 16),
+                    "swap-ins {} of {total}",
+                    c.swapins
+                );
+            }
+        }
     }
 
     // Mutation: read inactive_count (the word before wire_count) as wired: off by far more than a
