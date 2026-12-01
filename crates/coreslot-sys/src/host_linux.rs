@@ -5,11 +5,12 @@ use std::io;
 
 use rustix::time::{ClockId, clock_gettime};
 
-use crate::host::HostCounters;
+use crate::host::{CpuTicks, HostCounters, LinuxParts, TelemetryReadings};
 use crate::proc_linux::{fields, invalid, kib_field, lines, parse_num};
 
 const MEMINFO: &str = "/proc/meminfo";
 const PSI: &str = "/proc/pressure/memory";
+const PSI_CPU: &str = "/proc/pressure/cpu";
 
 /// Reads `pswpin` of `/proc/vmstat`, the swap and `MemAvailable` of `/proc/meminfo` and, where the
 /// kernel reports it, the stall of `/proc/pressure/memory`.
@@ -66,8 +67,23 @@ pub fn pressure_level() -> io::Result<u32> {
 
 /// The 1-minute load average of `/proc/loadavg`, in thousandths.
 pub fn load1_milli() -> io::Result<u32> {
-    load1_milli_from(&fs::read("/proc/loadavg")?)
+    load_milli_from(&fs::read("/proc/loadavg")?, 0)
         .ok_or_else(|| invalid("/proc/loadavg: no 1-minute load"))
+}
+
+/// The 5-minute load, the CPU ticks of `/proc/stat`, the stall of `/proc/pressure/cpu` and the
+/// memory by part, each where it reads. The parts are a read of their own, after the counters'.
+pub fn telemetry_readings() -> TelemetryReadings {
+    let read = |path: &str| fs::read(path).ok();
+    let (vmstat, psi) = (read("/proc/vmstat"), read(PSI));
+    TelemetryReadings {
+        linux_parts: read(MEMINFO)
+            .and_then(|meminfo| linux_parts(&meminfo, vmstat.as_deref(), psi.as_deref())),
+        load5_milli: read("/proc/loadavg").and_then(|text| load_milli_from(&text, 1)),
+        cpu_ticks: read("/proc/stat").and_then(|text| cpu_ticks_from(&text)),
+        psi_cpu_some_us: read(PSI_CPU).and_then(|text| psi_total(&text, b"some")),
+        vm_parts: None,
+    }
 }
 
 /// The CPUs this process may run on: the size of its affinity mask, at least 1.
@@ -123,7 +139,7 @@ fn vmstat_field(text: &[u8], key: &[u8]) -> Option<u64> {
         .flatten()
 }
 
-/// The `total=` of the line of `/proc/pressure/memory`'s text that starts with `kind` (`some` or
+/// The `total=` of the line of a `/proc/pressure/` file's text that starts with `kind` (`some` or
 /// `full`), in µs.
 fn psi_total(text: &[u8], kind: &[u8]) -> Option<u64> {
     lines(text)
@@ -137,9 +153,9 @@ fn psi_total(text: &[u8], kind: &[u8]) -> Option<u64> {
         .and_then(parse_num)
 }
 
-/// The first field of `/proc/loadavg`'s text, a decimal such as `2.07`, in thousandths: 2070.
-fn load1_milli_from(text: &[u8]) -> Option<u32> {
-    let mut parts = fields(text).next()?.splitn(2, |&b| b == b'.');
+/// Field `n` of `/proc/loadavg`'s text, a decimal such as `2.07`, in thousandths: 2070.
+fn load_milli_from(text: &[u8], n: usize) -> Option<u32> {
+    let mut parts = fields(text).nth(n)?.splitn(2, |&b| b == b'.');
     let mut milli = parse_num::<u32>(parts.next()?)?.checked_mul(1000)?;
     let frac = parts.next().unwrap_or_default();
     if !frac.iter().all(u8::is_ascii_digit) {
@@ -149,6 +165,58 @@ fn load1_milli_from(text: &[u8]) -> Option<u32> {
         milli = milli.checked_add(u32::from(digit - b'0') * scale)?;
     }
     Some(milli)
+}
+
+/// The parts of `/proc/meminfo`'s text, with `oom_kill` of `/proc/vmstat`'s and the `full` stall of
+/// `/proc/pressure/memory`'s; None when meminfo gives none of the parts.
+fn linux_parts(meminfo: &[u8], vmstat: Option<&[u8]>, psi: Option<&[u8]>) -> Option<LinuxParts> {
+    let keys: [&[u8]; 6] = [
+        b"AnonPages",
+        b"Shmem",
+        b"Slab",
+        b"SReclaimable",
+        b"PageTables",
+        b"Zswap",
+    ];
+    let kib = keys.map(|key| kib_field(meminfo, key));
+    if kib.iter().all(Option::is_none) {
+        return None;
+    }
+    let [
+        anon_pages_kib,
+        shmem_kib,
+        slab_kib,
+        sreclaimable_kib,
+        page_tables_kib,
+        zswap_kib,
+    ] = kib;
+    Some(LinuxParts {
+        anon_pages_kib,
+        shmem_kib,
+        slab_kib,
+        sreclaimable_kib,
+        page_tables_kib,
+        zswap_kib,
+        oom_kill: vmstat.and_then(|text| vmstat_field(text, b"oom_kill")),
+        psi_full_us: psi.and_then(|text| psi_total(text, b"full")),
+    })
+}
+
+/// The CPU ticks since boot of `/proc/stat`'s aggregate `cpu` line: busy is user, nice and system;
+/// the total adds idle, iowait, irq, softirq and steal (guest time is already in user). None
+/// without those eight fields.
+fn cpu_ticks_from(stat: &[u8]) -> Option<CpuTicks> {
+    let line = lines(stat).find(|l| fields(l).next() == Some(b"cpu".as_slice()))?;
+    let mut f = fields(line).skip(1);
+    let mut ticks = [0u64; 8];
+    for t in &mut ticks {
+        *t = parse_num(f.next()?)?;
+    }
+    let [user, nice, system, ..] = ticks;
+    Some(CpuTicks {
+        busy: user.checked_add(nice)?.checked_add(system)?,
+        total: ticks.iter().try_fold(0u64, |sum, &t| sum.checked_add(t))?,
+    })
 }
 
 #[cfg(test)]
@@ -199,11 +267,82 @@ mod tests {
     // Mutation: scale the fraction's first digit by 10 → 2007 for 2.07, red.
     #[test]
     fn the_load_reads_in_thousandths() {
-        assert_eq!(load1_milli_from(b"2.07 1.50 1.00 3/700 999\n"), Some(2070));
-        assert_eq!(load1_milli_from(b"0.5 0.1 0.1 1/1 1\n"), Some(500));
-        assert_eq!(load1_milli_from(b"12 0 0 1/1 1\n"), Some(12_000));
-        assert_eq!(load1_milli_from(b"1.2x 0 0\n"), None);
-        assert_eq!(load1_milli_from(b""), None);
+        assert_eq!(
+            load_milli_from(b"2.07 1.50 1.00 3/700 999\n", 0),
+            Some(2070)
+        );
+        assert_eq!(
+            load_milli_from(b"2.07 1.50 1.00 3/700 999\n", 1),
+            Some(1500)
+        );
+        assert_eq!(load_milli_from(b"0.5 0.1 0.1 1/1 1\n", 0), Some(500));
+        assert_eq!(load_milli_from(b"12 0 0 1/1 1\n", 0), Some(12_000));
+        assert_eq!(load_milli_from(b"1.2x 0 0\n", 0), None);
+        assert_eq!(load_milli_from(b"0.10\n", 1), None);
+        assert_eq!(load_milli_from(b"", 0), None);
+    }
+
+    // Mutation: sum seven fields, leaving out steal → total 22820, red.
+    #[test]
+    fn the_cpu_ticks_run_through_steal() {
+        let stat = b"cpu  4705 150 1120 16250 520 30 45 7 3 1\ncpu0 1 2 3 4 5 6 7 8 9 10\n";
+        let want = CpuTicks {
+            busy: 5975,
+            total: 22_827,
+        };
+        assert_eq!(cpu_ticks_from(stat), Some(want));
+        assert_eq!(
+            cpu_ticks_from(b"cpu  4705 150 1120 16250 520 30 45\n"),
+            None
+        );
+        assert_eq!(
+            cpu_ticks_from(b"cpu0 4705 150 1120 16250 520 30 45 7\n"),
+            None
+        );
+        assert_eq!(cpu_ticks_from(b"cpu  4705 150 x 16250 520 30 45 7\n"), None);
+    }
+
+    // Mutation: read the `some` line for psi_full_us → 123456, red.
+    #[test]
+    fn the_parts_parse_each_where_reported() {
+        let meminfo = b"MemTotal: 16303428 kB\nAnonPages: 2048000 kB\nShmem: 10240 kB\n\
+            Slab: 409600 kB\nSReclaimable: 204800 kB\nPageTables: 51200 kB\n";
+        let p = linux_parts(meminfo, Some(b"oom_kill 3\n"), Some(PSI_TEXT)).expect("parts");
+        assert_eq!(
+            [
+                p.anon_pages_kib,
+                p.shmem_kib,
+                p.slab_kib,
+                p.sreclaimable_kib,
+                p.page_tables_kib
+            ],
+            [
+                Some(2_048_000),
+                Some(10_240),
+                Some(409_600),
+                Some(204_800),
+                Some(51_200)
+            ]
+        );
+        assert_eq!(
+            (p.zswap_kib, p.oom_kill, p.psi_full_us),
+            (None, Some(3), Some(98_765))
+        );
+        let bare = linux_parts(b"Zswap: 1024 kB\n", None, None).expect("one part");
+        assert_eq!(
+            (bare.zswap_kib, bare.oom_kill, bare.psi_full_us),
+            (Some(1024), None, None)
+        );
+        assert!(linux_parts(MEMINFO_TEXT, Some(VMSTAT_TEXT), Some(PSI_TEXT)).is_none());
+    }
+
+    #[test]
+    fn the_cpu_stall_reads_with_and_without_full() {
+        let some = b"some avg10=0.50 avg60=0.20 avg300=0.10 total=7654321\n";
+        let both = b"some avg10=0.50 avg60=0.20 avg300=0.10 total=7654321\n\
+            full avg10=0.00 avg60=0.00 avg300=0.00 total=0\n";
+        assert_eq!(psi_total(some, b"some"), Some(7_654_321));
+        assert_eq!(psi_total(both, b"some"), Some(7_654_321));
     }
 
     #[test]
@@ -220,6 +359,12 @@ mod tests {
         assert_eq!(c.psi_some_us.is_some(), reported);
         assert_eq!(pressure_level().expect("a level"), 0);
         assert!(load1_milli().is_ok());
+        let r = telemetry_readings();
+        assert!(r.load5_milli.is_some() && r.vm_parts.is_none());
+        assert!(r.linux_parts.is_some_and(|p| p.anon_pages_kib.is_some()));
+        assert!(r.cpu_ticks.is_some_and(|t| t.busy > 0 && t.total > t.busy));
+        let cpu_stall = fs::read(PSI_CPU).is_ok_and(|text| psi_total(&text, b"some").is_some());
+        assert_eq!(r.psi_cpu_some_us.is_some(), cpu_stall);
         assert!(ncpu() >= 1);
         assert!(wall_ns() > 1_700_000_000_000_000_000);
         let awake = awake_clock_ns();
