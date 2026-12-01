@@ -398,6 +398,7 @@ mod tests {
         let r = telemetry_readings();
         let p = r.vm_parts.expect("HOST_VM_INFO64");
         let kib = sysctl_num(c"vm.pagesize").expect("page size") >> 10;
+        let mut compared = Vec::new();
         for (got, name) in [
             (p.wired_kib, c"vm.page_wired_count"),
             (p.internal_kib, c"vm.page_pageable_internal_count"),
@@ -405,12 +406,25 @@ mod tests {
             (p.purgeable_kib, c"vm.page_purgeable_count"),
             (p.speculative_kib, c"vm.page_speculative_count"),
         ] {
-            let want = sysctl_num(name).expect("sysctl") * kib;
+            // A name this macOS does not have is skipped: macOS 15 has no vm.page_wired_count.
+            let pages = match sysctl_num(name) {
+                Err(e) if e.raw_os_error() == Some(libc::ENOENT) => continue,
+                pages => pages.expect("sysctl"),
+            };
+            let want = pages * kib;
             let slack = want / 10 + (64 << 10);
             assert!(
                 got.abs_diff(want) <= slack,
                 "{name:?}: {got} KiB, sysctl {want} KiB"
             );
+            compared.push(name);
+        }
+        // Every macOS this runs on has these two, so the test never passes with nothing compared.
+        for name in [
+            c"vm.page_pageable_internal_count",
+            c"vm.page_pageable_external_count",
+        ] {
+            assert!(compared.contains(&name), "{name:?} not compared");
         }
         let total = mem_total_kib().expect("memory size");
         assert!(p.wired_kib > 0 && p.internal_kib > 0 && p.free_kib > 0);
