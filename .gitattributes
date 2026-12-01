@@ -1,2 +1,3 @@
 # The wire fixtures are byte-exact protocol bodies: never convert their line endings.
 internal/wire/testdata/** -text
+crates/coreslot-core/tests/data/wire/** -text
