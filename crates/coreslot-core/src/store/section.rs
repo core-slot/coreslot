@@ -73,6 +73,15 @@ impl Store {
         Ok(sec)
     }
 
+    /// Reset's alone: the section entered as [`Store::enter`] enters it, but with `FORMAT`
+    /// unread and nothing written, since a reset recreates the directory whatever format it
+    /// names. The reset records itself as the holder only once it is about to remove.
+    pub(crate) fn enter_to_reset(&self, bound: Duration) -> Result<Section<'_>, Busy> {
+        let lock = self.lock_section(bound)?;
+        point("section.entered");
+        Ok(Section { store: self, lock })
+    }
+
     /// [`Store::enter`] for an admission attempt, which a test may pause just before it.
     pub fn enter_to_admit(&self, bound: Duration) -> Result<Section<'_>, Busy> {
         point("admit.before-enter");
@@ -126,7 +135,7 @@ impl Store {
 impl Section<'_> {
     /// Rewrites `admit.lock`'s informational body in place, through the locked description
     /// (PROTOCOL.md section 7.7).
-    fn mark_holder(&self) -> Result<(), StateError> {
+    pub(crate) fn mark_holder(&self) -> Result<(), StateError> {
         let path = self.store.path.join(Entry::AdmitLock.row().name);
         let entered_ns = WallNs(self.store.now_ns().0.max(0));
         let pid = i64::from(std::process::id());
