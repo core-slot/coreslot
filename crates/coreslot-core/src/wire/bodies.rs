@@ -78,16 +78,18 @@ impl Ticket {
         })
     }
 
-    /// The body, with the table's keys in its order. The writer does not check the rules: a ticket
-    /// built outside them (a need of 0 or above `MAX_NEED_MIB`, a negative `created_ns`) gives a
-    /// body that every reader refuses.
-    pub fn encode(&self) -> Vec<u8> {
+    /// The body, with the table's keys in its order, or `Malformed` for a ticket no reader would
+    /// accept (a need of 0 or above `MAX_NEED_MIB`, a negative `created_ns`). It stops a caller
+    /// that built a ticket outside the rules from publishing a body every reader refuses; its
+    /// anchor is [`Ticket::decode`], which reads the body back, so the two cannot disagree.
+    pub fn encode(&self) -> Result<Vec<u8>, Malformed> {
         let mut w = Writer::new();
         w.string("label", self.label.as_bytes());
         w.value("need_mib", self.need.0);
         w.value("created_ns", self.created_ns.0);
         w.option("restart", true, self.restart);
-        w.end()
+        let b = w.end();
+        Ticket::decode(&b).map(|_| b)
     }
 }
 
@@ -139,9 +141,12 @@ impl Hold {
 
     /// The body, with the table's keys in its order, padded with spaces to `len`: a holder
     /// rewrites its body in place, and the file never shrinks (PROTOCOL.md section 7.4). A body
-    /// longer than `len` is returned whole. As with [`Ticket::encode`], the writer does not check
-    /// the rules.
-    pub fn encode_padded(&self, len: usize) -> Vec<u8> {
+    /// longer than `len` is returned whole. A hold no reader would accept is `Malformed`: a
+    /// non-finite or out-of-range share, an amount above `MAX_NEED_MIB`, a target of 0, a count
+    /// above `i64::MAX`, a negative time, or a padded body over 8 KiB. It stops a holder whose
+    /// value went outside the rules from rewriting its body into one every reader drops; its
+    /// anchor is [`Hold::decode`], which reads the padded body back, so the two cannot disagree.
+    pub fn encode_padded(&self, len: usize) -> Result<Vec<u8>, Malformed> {
         let mut w = Writer::new();
         w.string("label", self.label.as_bytes());
         w.value("pid", self.pid.get());
@@ -175,7 +180,14 @@ impl Hold {
         w.option("forced", true, self.forced);
         let mut b = w.end();
         b.resize(b.len().max(len), b' ');
-        b
+        let (start_ns, pid, display) = (self.start_ns, self.pid, Vec::new());
+        let name = HoldName {
+            start_ns,
+            pid,
+            seq: 0,
+            display,
+        };
+        Hold::decode(&b, &name).map(|_| b)
     }
 }
 
@@ -304,7 +316,13 @@ mod tests {
 
     fn name(pid: i64, start: i64) -> HoldName {
         let pid = Pid::new(pid).unwrap();
-        HoldName::new(WallNs(start), pid, 1, &label(b"x"))
+        let display = Vec::new();
+        HoldName {
+            start_ns: WallNs(start),
+            pid,
+            seq: 1,
+            display,
+        }
     }
 
     /// The name a hold body would sit under: its own pid and start, where it has them.
@@ -321,8 +339,8 @@ mod tests {
     /// The canonical encoding of what a decoder of `kind` reads from `body`.
     fn codec(kind: &str, body: &[u8], hold_name: &HoldName) -> Result<Vec<u8>, Malformed> {
         match kind {
-            "ticket" => Ticket::decode(body).map(|t| t.encode()),
-            "hold" => Hold::decode(body, hold_name).map(|h| h.encode_padded(0)),
+            "ticket" => Ticket::decode(body).and_then(|t| t.encode()),
+            "hold" => Hold::decode(body, hold_name).and_then(|h| h.encode_padded(0)),
             _ => Cancel::decode(body).map(|c| c.encode().unwrap()),
         }
     }
@@ -394,23 +412,26 @@ mod tests {
             restart: false,
         };
         let plain = br#"{"label":"gate:unit","need_mib":3072,"created_ns":1791720000000000000}"#;
-        assert_eq!(t.encode(), plain);
+        assert_eq!(t.encode().unwrap(), plain);
         let back = Ticket {
             restart: true,
             ..t.clone()
         };
-        let b = back.encode();
+        let b = back.encode().unwrap();
         assert!(b.ends_with(br#""created_ns":1791720000000000000,"restart":true}"#));
         assert_eq!(Ticket::decode(&b), Ok(back));
         // A format-7 client's typical_s and docker_need_mib are unknown keys: dropped.
         let old = br#"{"label":"gate:unit","need_mib":3072,"created_ns":1791720000000000000,"typical_s":-1,"docker_need_mib":0}"#;
-        assert_eq!(Ticket::decode(old).map(|t| t.encode()), Ok(plain.to_vec()));
+        assert_eq!(
+            Ticket::decode(old).and_then(|t| t.encode()),
+            Ok(plain.to_vec())
+        );
         // Text a JSON writer must escape, and text it may leave alone, read back the same.
         let odd = Ticket {
             label: label("<a&b>\u{2028}\x01\x1f\x7f\"\\/\u{e9}".as_bytes()),
             ..t
         };
-        assert_eq!(Ticket::decode(&odd.encode()), Ok(odd));
+        assert_eq!(Ticket::decode(&odd.encode().unwrap()), Ok(odd));
     }
 
     fn hold() -> Hold {
@@ -450,7 +471,7 @@ mod tests {
         let h = hold();
         let n = name(7300, 3);
         let plain = br#"{"label":"x","pid":7300,"start_ns":3,"arrival_ns":2,"need_mib":2048,"stops":1,"footprint_mib":900,"d_user_ns":10,"d_sys_ns":20,"d_page_wait_ns":30,"normal_share":0.04,"sampled_ns":40,"victim":true,"learned":true,"child_exited":false}"#;
-        assert_eq!(h.encode_padded(0), plain);
+        assert_eq!(h.encode_padded(0).unwrap(), plain);
         assert_eq!(Hold::decode(plain, &n), Ok(h.clone()));
         let trimmed = Hold {
             need: Mib(600),
@@ -458,13 +479,13 @@ mod tests {
             trimmed: true,
             ..h.clone()
         };
-        let b = trimmed.encode_padded(0);
+        let b = trimmed.encode_padded(0).unwrap();
         assert!(b.ends_with(br#""child_exited":false,"asked_mib":4000,"trimmed":true}"#));
         let target = Hold {
             target: Some(Mib(3072)),
             ..trimmed
         };
-        let b = target.encode_padded(0);
+        let b = target.encode_padded(0).unwrap();
         assert!(b.ends_with(br#""trimmed":true,"target_mib":3072}"#));
         assert_eq!(Hold::decode(&b, &n), Ok(target));
         let zero = String::from_utf8(b).unwrap().replace("3072}", "0}");
@@ -483,7 +504,7 @@ mod tests {
             ..h.clone()
         };
         let full = br#"{"label":"x","pid":7300,"start_ns":3,"arrival_ns":2,"need_mib":2048,"typical_s":40,"stops":1,"footprint_mib":900,"d_user_ns":10,"d_sys_ns":20,"d_page_wait_ns":30,"normal_share":0.04,"sampled_ns":40,"victim":true,"learned":true,"child_exited":false,"cpu_ns":8,"typical_cpu_s":10.5,"stall_ewma":0.25,"container":true,"no_cpu_s":2100,"asked_mib":4000,"trimmed":true,"target_mib":1,"forced":true}"#;
-        assert_eq!(all.encode_padded(0), full);
+        assert_eq!(all.encode_padded(0).unwrap(), full);
         assert_eq!(Hold::decode(full, &n), Ok(all));
         // pid and start_ns are the name's.
         assert!(Hold::decode(plain, &name(7301, 3)).is_err());
@@ -495,9 +516,9 @@ mod tests {
     #[test]
     fn hold_padded() {
         let h = hold();
-        let plain = h.encode_padded(0);
+        let plain = h.encode_padded(0).unwrap();
         for len in [0, plain.len() - 1, plain.len(), plain.len() + 1, 4096] {
-            let b = h.encode_padded(len);
+            let b = h.encode_padded(len).unwrap();
             assert_eq!(b.len(), len.max(plain.len()), "{len}");
             assert_eq!(b[..plain.len()], plain[..]);
             assert!(b[plain.len()..].iter().all(|&c| c == b' '));
@@ -541,7 +562,7 @@ mod tests {
             target: Some(Mib(MAX_NEED_MIB)),
             forced: true,
         };
-        let b = h.encode_padded(0);
+        let b = h.encode_padded(0).unwrap();
         assert!(b.len() <= MAX_BODY_BYTES, "{}", b.len());
         assert_eq!(Hold::decode(&b, &name(i32::MAX.into(), i64::MAX)), Ok(h));
         let t = Ticket {
@@ -550,15 +571,60 @@ mod tests {
             created_ns: WallNs(i64::MAX),
             restart: true,
         };
-        assert_eq!(Ticket::decode(&t.encode()), Ok(t));
-        let over = |need| Ticket {
-            label: label(b""),
-            need: Mib(need),
-            created_ns: WallNs(0),
-            restart: false,
-        };
-        assert!(Ticket::decode(&over(MAX_NEED_MIB + 1).encode()).is_err());
-        assert!(Ticket::decode(&over(0).encode()).is_err());
+        assert_eq!(Ticket::decode(&t.encode().unwrap()), Ok(t));
+    }
+
+    // The encoders refuse every value a reader refuses, one row per rule. Mutation: return the
+    // body without reading it back, and every row goes red.
+    #[test]
+    fn encode_refuses() {
+        const BIG: u64 = i64::MAX.unsigned_abs() + 1;
+        const OVER: Mib = Mib(MAX_NEED_MIB + 1);
+        let edits: [fn(&mut Hold); 22] = [
+            |h| h.normal_share = f64::NAN,
+            |h| h.stall_ewma = f64::INFINITY,
+            |h| h.typical_cpu_s = f64::INFINITY,
+            |h| h.typical_cpu_s = f64::NAN,
+            |h| h.normal_share = 1.5,
+            |h| h.stall_ewma = -0.5,
+            |h| h.typical_cpu_s = -1.0,
+            |h| h.target = Some(Mib(0)),
+            |h| h.need = OVER,
+            |h| h.footprint = OVER,
+            |h| h.asked = OVER,
+            |h| h.target = Some(OVER),
+            |h| h.typical_s = BIG,
+            |h| h.stops = BIG,
+            |h| h.d_user_ns = Ns(BIG),
+            |h| h.d_sys_ns = Ns(BIG),
+            |h| h.d_page_wait_ns = Ns(BIG),
+            |h| h.cpu_ns = Ns(BIG),
+            |h| h.no_cpu_s = BIG,
+            |h| h.start_ns = WallNs(-1),
+            |h| h.arrival_ns = WallNs(-1),
+            |h| h.sampled_ns = WallNs(-1),
+        ];
+        let accepted: Vec<_> = (edits.iter().enumerate())
+            .filter_map(|(row, edit)| {
+                let mut h = hold();
+                edit(&mut h);
+                h.encode_padded(0).is_ok().then_some(row)
+            })
+            .collect();
+        assert!(accepted.is_empty(), "rows accepted: {accepted:?}");
+        assert!(hold().encode_padded(MAX_BODY_BYTES).is_ok());
+        assert!(hold().encode_padded(MAX_BODY_BYTES + 1).is_err());
+        for (need, created_ns) in [(Mib(0), 0), (OVER, 0), (Mib(1), -1)] {
+            let (label, created_ns) = (label(b"x"), WallNs(created_ns));
+            let restart = false;
+            let t = Ticket {
+                label,
+                need,
+                created_ns,
+                restart,
+            };
+            assert!(t.encode().is_err(), "{t:?}");
+        }
     }
 
     /// A deterministic generator (splitmix64).

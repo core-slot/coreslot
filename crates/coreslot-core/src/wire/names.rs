@@ -132,14 +132,15 @@ impl TicketName {
 }
 
 impl HoldName {
-    pub fn new(start_ns: WallNs, pid: Pid, seq: u32, label: &Label) -> HoldName {
+    /// A hold's name; a start before the epoch is no hold's, as its body would be refused.
+    pub fn new(start_ns: WallNs, pid: Pid, seq: u32, label: &Label) -> Option<HoldName> {
         let display = display_of(label).into_bytes();
-        HoldName {
+        (start_ns.0 >= 0).then_some(HoldName {
             start_ns,
             pid,
             seq,
             display,
-        }
+        })
     }
 
     /// A hold's name; a start above `i64::MAX` is no wall clock, so the name is not a hold's.
@@ -161,10 +162,10 @@ impl HoldName {
         })
     }
 
-    /// The name, a start before the epoch written as 0; a display set by hand is sanitized again.
-    pub fn format(&self) -> String {
-        let id = format_id(order_key(self.start_ns), self.pid, self.seq);
-        with_display(id, &self.display)
+    /// The name, `None` for a start before the epoch; a display set by hand is sanitized again.
+    pub fn format(&self) -> Option<String> {
+        let id = format_id(u64::try_from(self.start_ns.0).ok()?, self.pid, self.seq);
+        Some(with_display(id, &self.display))
     }
 }
 
@@ -266,9 +267,9 @@ mod tests {
         assert_eq!(max.format(), want);
         assert_eq!(TicketName::parse(want.as_bytes()), Some(max));
         let pid = Pid::new(7300).unwrap();
-        let hold = HoldName::new(WallNs(1791720000000000000), pid, 4, &label("gate:unit"));
+        let hold = HoldName::new(WallNs(1791720000000000000), pid, 4, &label("gate:unit")).unwrap();
         let want = "01791720000000000000-0000007300-000004-gate_unit";
-        assert_eq!(hold.format(), want);
+        assert_eq!(hold.format().unwrap(), want);
         assert_eq!(HoldName::parse(want.as_bytes()), Some(hold));
         // A display set by hand is sanitized again, so a formatted name always parses.
         let odd = TicketName {
@@ -318,8 +319,18 @@ mod tests {
         let keys = arrivals.map(|a| order_key(WallNs(a)));
         assert_eq!(keys, [1791720000000000000, 0, 0, 0, 9223372036854775807]);
         assert!(id(5, 9, 1).format() < id(5, 10, 0).format());
-        // A hold that started before the epoch is written at 0, as an arrival is.
-        let early = HoldName::new(WallNs(-1), Pid::new(1).unwrap(), 0, &label(""));
-        assert_eq!(early.format(), "00000000000000000000-0000000001-000000");
+        // A start before the epoch is no hold's: it has no name, as its body is refused.
+        let pid = Pid::new(1).unwrap();
+        assert_eq!(HoldName::new(WallNs(-1), pid, 0, &label("")), None);
+        let epoch = HoldName::new(WallNs(0), pid, 0, &label("")).unwrap();
+        assert_eq!(
+            epoch.format().unwrap(),
+            "00000000000000000000-0000000001-000000"
+        );
+        let early = HoldName {
+            start_ns: WallNs(-1),
+            ..epoch
+        };
+        assert_eq!(early.format(), None);
     }
 }
