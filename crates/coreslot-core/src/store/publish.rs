@@ -290,6 +290,7 @@ pub(crate) mod tests {
     use crate::spec::{Label, Mib, WallNs};
     use crate::store::policy::is_tmp_name;
     use crate::store::policy::tests::{Scratch, ok, open, state_error};
+    use crate::store::section::tests::alone;
     use std::cell::Cell;
     use std::os::unix::fs::PermissionsExt;
 
@@ -330,6 +331,9 @@ pub(crate) mod tests {
     /// cannot write its body, and released by dropping that lock.
     #[test]
     fn a_ticket_is_published_locked_and_released_by_drop() {
+        if !alone("store::publish::tests::a_ticket_is_published_locked_and_released_by_drop") {
+            return;
+        }
         let s = Scratch::new();
         let store = open(&s);
         let (name, lock) = ok(store.publish_ticket(&ticket(512), 1_791_720_000_000_000_000));
