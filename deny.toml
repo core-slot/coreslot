@@ -5,6 +5,10 @@
 unmaintained = "all"
 yanked = "deny"
 
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+
 [licenses]
 # What the tree needs: MIT, which every crate offers, and the Unicode licence that unicode-ident's
 # tables carry beside it.

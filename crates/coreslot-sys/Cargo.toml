@@ -14,5 +14,6 @@ testhooks = []
 libc.workspace = true
 rustix.workspace = true
 
-[lints]
-workspace = true
+# The one crate with `unsafe`: it does not take the workspace's `unsafe_code = "forbid"`.
+[lints.clippy]
+all = { level = "warn", priority = -1 }

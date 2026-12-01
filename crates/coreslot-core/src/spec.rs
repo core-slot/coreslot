@@ -75,19 +75,18 @@ pub struct ProcRoot {
 /// A run's label: valid UTF-8 of at most 128 bytes, possibly empty (PROTOCOL.md section 7.3).
 pub struct Label(Vec<u8>);
 
-/// A ticket's identity: the first three fields of its name (PROTOCOL.md section 7.1). The derived
-/// order is the numeric order of (order key, pid, seq), as the names' byte order is.
+/// A ticket's identity: the first three fields of its name (PROTOCOL.md section 7.1).
 pub struct TicketId {
     pub order_key: u64,
-    pub pid: u64,
+    pub pid: Pid,
     pub seq: u32,
 }
 
 /// A hold's file name: its start time, its owner's pid, its seq and the display it was published
 /// with, which is informational and never parsed for meaning (PROTOCOL.md section 7.1).
 pub struct HoldName {
-    pub start_ns: u64,
-    pub pid: u64,
+    pub start_ns: WallNs,
+    pub pid: Pid,
     pub seq: u32,
     pub display: Vec<u8>,
 }

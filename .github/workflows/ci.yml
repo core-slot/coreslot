@@ -401,5 +401,11 @@ jobs:
           tar -xzf "$ASSET.tar.gz"
           echo "$RUNNER_TEMP/$ASSET" >> "$GITHUB_PATH"
 
-      - name: cargo deny check
-        run: cargo-deny check
+      - name: cargo deny check (sources, licences, bans)
+        run: cargo-deny check bans licenses sources
+
+      - name: cargo deny check (advisories, a report)
+        # A new advisory or a newly unmaintained crate is news, not a broken build: it must not turn
+        # main red or hold a release with no change of ours.
+        continue-on-error: true
+        run: cargo-deny check advisories
