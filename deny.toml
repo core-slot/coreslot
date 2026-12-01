@@ -1,0 +1,11 @@
+# `cargo deny check` reports on the dependency tree's advisories and licences. It is a report, not a
+# control: what a build uses is pinned by Cargo.lock, which every build reads with `--locked`.
+
+[advisories]
+unmaintained = "all"
+yanked = "deny"
+
+[licenses]
+# What the tree needs: MIT, which every crate offers, and the Unicode licence that unicode-ident's
+# tables carry beside it.
+allow = ["MIT", "Unicode-3.0"]
