@@ -1,5 +1,3 @@
-//! The `coreslot` command.
-
 #![forbid(unsafe_code)]
 
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]

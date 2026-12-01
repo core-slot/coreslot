@@ -1,12 +1,8 @@
-//! The machine's memory readings and clocks; each system's half is chosen by `target_os`.
-
 #[cfg(target_os = "macos")]
 pub use crate::host_darwin::*;
 #[cfg(target_os = "linux")]
 pub use crate::host_linux::*;
 
-/// The machine's counters, as one sample reads them.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct HostCounters {
     pub decompressions: u64,
     pub swapins: u64,

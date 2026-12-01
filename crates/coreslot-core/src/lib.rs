@@ -1,5 +1,3 @@
-//! coreslot's protocol: units, bodies, the state directory, the machine's readings and admission.
-
 #![forbid(unsafe_code)]
 
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
