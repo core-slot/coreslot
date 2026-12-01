@@ -17,7 +17,6 @@ pub enum ExitStatus {
     DoctorProblem,
     NotExecutable,
     NotFound,
-    Interrupted,
     Child(i32),
     ChildSignal(i32),
 }
@@ -37,7 +36,6 @@ impl ExitStatus {
             ExitStatus::Refusal => 75,
             ExitStatus::NotExecutable => 126,
             ExitStatus::NotFound => 127,
-            ExitStatus::Interrupted => 130,
             ExitStatus::Child(n) => u8::try_from(n).unwrap_or(70),
             ExitStatus::ChildSignal(sig) => match u8::try_from(sig) {
                 Ok(sig @ 1..128) => 128 + sig,
@@ -150,8 +148,8 @@ pub mod tests {
             [DoctorProblem, NotExecutable].map(ExitStatus::code),
             [1, 126]
         );
-        let statuses = [NotFound, Interrupted, Child(255), Child(256), Child(-1)];
-        assert_eq!(statuses.map(ExitStatus::code), [127, 130, 255, 70, 70]);
+        let statuses = [NotFound, Child(255), Child(256), Child(-1)];
+        assert_eq!(statuses.map(ExitStatus::code), [127, 255, 70, 70]);
         let statuses = [ChildSignal(9), ChildSignal(0), ChildSignal(128)];
         assert_eq!(statuses.map(ExitStatus::code), [137, 70, 70]);
     }
