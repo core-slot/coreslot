@@ -23,6 +23,9 @@ All notable changes to this project are recorded here. The format follows
 
 ### Changed
 
+- The idle wait of 0.13 is off: a head that does not fit the room starts at once when no coreslot job runs, as in
+  0.12, because the fall of free memory it waited on also counted the growth of coreslot's own containers in
+  Docker's VM, so every queued job waited about half a minute after such jobs ended.
 - A writer of `trim.json` now keeps the other holds' entries whole, keys included, so a trim of one job no longer
   drops another job's `to_mib`. An older client's trim still drops it, and that job falls back to trim's rule.
 

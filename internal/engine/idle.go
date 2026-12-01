@@ -11,9 +11,12 @@ import (
 // The idle wait (PROTOCOL.md section 12.1, step 4): a head that would start by the idle rule over
 // the room waits while memory outside coreslot grows, at most IdleWaitMax.
 const (
-	idleWindow  = 60 * time.Second  // the headroom readings a head judges the trend over
-	idleFallMiB = 1024              // a fall of the headroom within idleWindow above this is growth
-	IdleWaitMax = 300 * time.Second // from the head's first attempt over the room with no hold live
+	idleWindow  = 60 * time.Second // the headroom readings a head judges the trend over
+	idleFallMiB = 1024             // a fall of the headroom within idleWindow above this is growth
+	// IdleWaitMax bounds the wait from the head's first attempt over the room with no hold live. It is
+	// 0, the wait off: the headroom's fall also counts the growth of coreslot's own containers in
+	// Docker's VM, so a head waited for jobs that had just ended.
+	IdleWaitMax = 0 * time.Second
 )
 
 // idleTrend is a ticket's own headroom readings of the last idleWindow, on its monotonic clock, and

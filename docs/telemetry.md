@@ -182,7 +182,7 @@ snapshot that line reads. A failed snapshot leaves out the keys from `headroom_m
 | `w_s` | the expected wait, when computed |
 | `pass` | how a run started ahead of the head: `duration` (it ends within the head's expected wait), `turn` (out of turn), `short` (a short job past a yielding head) or `forced` (on a `coreslot start` request, whatever the room); absent for the head |
 | `yield_ended` | as on `waiting`, for a head that yielded before it started |
-| `idle_waited_s` | for a head that waited with reason `idle_growing`: how long, in seconds, from its first attempt with no hold live; absent otherwise |
+| `idle_waited_s` | for a head that waited with reason `idle_growing`: how long, in seconds, from its first attempt with no hold live; absent otherwise, and always since the wait is off (0.14) |
 
 ### A wait that ends without a start
 

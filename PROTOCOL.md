@@ -1281,11 +1281,9 @@ processes is measured at 0 and so charged its whole need; a client MUST write as
 whose descendants run the command. No hostile party is in view: the confirmation reads only the
 kernel, inside the section, and no hold body moves it beyond its own `need_mib`.
 
-> **Implementation note.** The Go CLI's head delays its idle start over the room while the
-> headroom it read itself at its attempts fell by more than 1 GiB within the last 60 s, or the
-> kernel's memory pressure, when it can be read, is not normal; at most 300 s from its first such
-> attempt, counted again after a hold was live. It keeps its readings in its own process; no file
-> carries them.
+> **Implementation note.** The Go CLI's head no longer delays its idle start (its bound is 0): the
+> headroom's fall it judged also counted the growth of coreslot's own containers in Docker's VM, so
+> a head waited for jobs that had just ended.
 
 A **forced start** (section 13.4) takes step 1 and then step 7 alone: no step 1c, no room, no idle rule, no
 re-election, no level gate, no confirmation, and no VM test. Its hold says its full need, its ticket's `arrival_ns`
