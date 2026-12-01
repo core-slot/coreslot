@@ -144,7 +144,12 @@ pub struct Usage {
     pub max_rss_kib: Option<u64>,
 }
 
-const _: () = assert!(size_of::<libc::rusage>() == 144);
+/// Two timevals and fourteen longs; musl's `struct rusage` ends with `long __reserved[16]` more.
+#[cfg(not(target_env = "musl"))]
+const RUSAGE_SIZE: usize = 144;
+#[cfg(target_env = "musl")]
+const RUSAGE_SIZE: usize = 144 + 16 * 8;
+const _: () = assert!(size_of::<libc::rusage>() == RUSAGE_SIZE);
 
 impl Usage {
     fn from_rusage(ru: &libc::rusage) -> Usage {
