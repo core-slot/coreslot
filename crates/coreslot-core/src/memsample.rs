@@ -1066,7 +1066,7 @@ mod tests {
         let Reading::Measured(tree) = s.tree(listed(me)) else {
             panic!("the third listing did not read");
         };
-        assert!(tree.footprint > Mib(0));
+        // A small process's footprint can round to 0 MiB on Linux: its own times show the read.
         assert!(
             tree.times
                 .iter()
@@ -1116,11 +1116,12 @@ mod tests {
         assert_eq!(alive, (Ok(true), Ok(false)));
     }
 
+    // The headroom reads and is within the total; a cgroup at its limit leaves it 0.
     #[test]
     fn host_readings_live() {
         let (total, room) = (mem_total().unwrap(), headroom().unwrap());
         assert!(
-            room > Mib(0) && room <= total,
+            total > Mib(0) && room <= total,
             "headroom {room:?} of {total:?}"
         );
         let a = read_host().unwrap();
