@@ -312,7 +312,7 @@ fn kill(child: &Child) {
 mod tests {
     use std::cell::Cell;
     use std::fs;
-    use std::os::unix::fs::PermissionsExt;
+    use std::process::Command;
     use std::time::Instant;
 
     use super::*;
@@ -323,10 +323,16 @@ mod tests {
 
     /// An executable shell script named `getent` in a directory of its own, standing in for
     /// getent; it receives getent's arguments, `passwd <uid>`.
+    ///
+    /// A child shell writes it, so this process never holds it open for writing. A thread of the
+    /// test executable that forks while the script is written here would give its child that
+    /// descriptor until the child execs, and running the script meanwhile fails with ETXTBSY.
     fn fake_getent(body: &str) -> PathBuf {
         let path = scratch("getent").join("getent");
-        fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        let write = r#"printf '%s' "$1" > "$2" && chmod 755 "$2""#;
+        let mut sh = Command::new("/bin/sh");
+        sh.args(["-c", write, "sh", &format!("#!/bin/sh\n{body}\n")]);
+        assert!(sh.arg(&path).status().unwrap().success());
         path
     }
 
