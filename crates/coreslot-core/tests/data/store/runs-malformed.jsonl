@@ -1,0 +1,3 @@
+{"time_ns":1791720000000000000,"label":"old:tests","waited_s":0.5,"ran_s":10,"user_s":20,"sys_s":2,"exit":0,"fail_open":""}
+x
+{"time_ns":1791720001000000000,"label":"cut:off","waited_s":[1,

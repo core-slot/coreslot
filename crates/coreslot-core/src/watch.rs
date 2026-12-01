@@ -61,6 +61,14 @@ pub enum Level {
     Floor,
 }
 
+impl Level {
+    /// The level's name as `status` and telemetry print it.
+    pub fn name(self) -> &'static str {
+        const NAMES: [&str; 5] = ["green", "unknown", "yellow", "red", "floor"];
+        NAMES.get(self as usize).copied().unwrap_or("unknown")
+    }
+}
+
 /// `watch.json` writes a level as its integer, 0 green to 4 floor; any other value is malformed.
 impl Serialize for Level {
     fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
@@ -512,6 +520,14 @@ mod tests {
     use serde_json::json;
 
     const TICK: u64 = 2_000_000_000;
+
+    /// Each level has its own name. Mutation: swap the names of red and floor.
+    #[test]
+    fn the_level_names() {
+        use Level::*;
+        let names = [Green, Unknown, Yellow, Red, Floor].map(Level::name);
+        assert_eq!(names, ["green", "unknown", "yellow", "red", "floor"]);
+    }
 
     fn named(seq: u32) -> HoldName {
         let no_label = Label::new(Vec::new()).unwrap();
