@@ -129,6 +129,12 @@ fn read_followed(path: &Path) -> Result<Option<Vec<u8>>, String> {
 
 /// The bytes of `config.toml` in the state directory `dir`, checked as an entry of the layout:
 /// a regular file, not a symlink, owned by the user and not group- or world-writable.
+///
+/// It stops another local user who can write that directory, or one above it, from choosing the
+/// reserve or the watch mode; its anchor is the owner and mode `fstat` reads on the file opened
+/// here without following a link, which that user cannot move because only the superuser can give
+/// a file to another owner and only its owner can change its mode. That user can still remove the
+/// file, which reads as the defaults, or link in one of this user's own files.
 fn read_entry(dir: &Path, path: &Path) -> Result<Option<Vec<u8>>, StateError> {
     let shown = || path.as_os_str().as_bytes().to_vec();
     let unusable = |e: io::Error| StateError::Unusable {

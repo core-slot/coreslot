@@ -45,6 +45,11 @@ pub enum Stray {
 
 /// The policy's checks on `st`, which describes `path`: the expected type and not a symlink,
 /// the real user's, and no permission bit of `closed`.
+///
+/// On the state directory it is the control [`Store::open`](crate::store::Store::open) states.
+/// On an entry below it, which no other user can reach, it stops no one: the type and the owner
+/// are correctness (a file of the superuser's, left by a `sudo` run, is one this user cannot lock
+/// or rewrite), and the group and world write bits are refused as PROTOCOL.md section 4.2 has it.
 pub(crate) fn check(path: &Path, st: &Stat, want_dir: bool, closed: u32) -> Result<(), StateError> {
     let (path, uid, want) = (bytes_of(path), st.uid, real_uid());
     let mode = st.mode & 0o7777;
