@@ -378,7 +378,7 @@ jobs:
             bins+=("target/${{ matrix.musl }}/release/coreslot")
           fi
           for bin in "${bins[@]}"; do
-            text="$(strings "$bin")"
+            text="$(strings -a "$bin")"
             if grep -q CORESLOT_TESTHOOK <<<"$text"; then
               echo "::error::$bin contains CORESLOT_TESTHOOK"
               exit 1
