@@ -319,10 +319,51 @@ pub(crate) mod tests {
                 kind: "test",
             })
         };
-        let err = state_error(crate::store::open_with(&s.0.join("a/b/state"), &mut refuse));
+        let err = state_error(crate::store::open_with(
+            &s.0.join("a/b/state"),
+            true,
+            &mut refuse,
+        ));
         assert!(matches!(err, StateError::RefusedFilesystem { .. }));
         assert_eq!(checked, vec![s.0.clone()]);
         assert!(!s.0.join("a").exists(), "created on a refused filesystem");
+    }
+
+    /// A read-only open of a machine where nothing has run creates nothing and says so; of a
+    /// directory that exists it checks what `open` checks and still creates nothing. Mutation:
+    /// create the directory in the read-only path.
+    #[test]
+    fn a_read_only_open_creates_nothing() {
+        let s = Scratch::new();
+        assert!(ok(Store::open_read_only(&s.0.join("a/state"))).is_none());
+        assert!(ok(Store::open_read_only(&s.state())).is_none());
+        assert_eq!(
+            std::fs::read_dir(&s.0).unwrap().count(),
+            0,
+            "created something"
+        );
+        put(&s.state(), "dir", 0o700);
+        let store = ok(Store::open_read_only(&s.state())).expect("an existing directory");
+        assert_eq!(
+            (store.path(), store.count_ignored()),
+            (s.state().as_path(), Ignored::default())
+        );
+        assert_eq!(
+            std::fs::read_dir(s.state()).unwrap().count(),
+            0,
+            "created admit.lock"
+        );
+        chmod(&s.state(), 0o750);
+        let err = state_error(Store::open_read_only(&s.state()));
+        assert!(matches!(err, StateError::Mode { mode: 0o750, .. }));
+        chmod(&s.state(), 0o700);
+        put(&s.state().join("queue"), "link", 0);
+        let err = state_error(Store::open_read_only(&s.state()));
+        assert!(matches!(err, StateError::Symlink { .. }));
+        assert!(matches!(
+            state_error(Store::open_read_only(Path::new("rel"))),
+            StateError::NotAbsolute { .. }
+        ));
     }
 
     /// A name outside the table is no entry of this format, whatever it is; `needs.toml` is

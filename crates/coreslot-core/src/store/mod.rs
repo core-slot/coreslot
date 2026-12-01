@@ -68,14 +68,16 @@ impl Store {
     /// layout is checked but `telemetry/`, which a recorder checks, and `needs.toml`, never
     /// checked. Nothing else is created before `FORMAT` has been read.
     pub fn open(state_dir: &Path) -> Result<Store, StateError> {
-        open_with(state_dir, &mut |d, path| match d.fs_kind() {
-            Ok(FsKind::Local) => Ok(()),
-            Ok(FsKind::Refused(kind)) => {
-                let path = bytes_of(path);
-                Err(StateError::RefusedFilesystem { path, kind })
-            }
-            Err(e) => Err(unusable(path, e)),
-        })
+        let opened = open_with(state_dir, true, &mut local_filesystem)?;
+        opened.ok_or_else(|| unusable(state_dir, "removed as it was created"))
+    }
+
+    /// `open` for a reader that must leave the machine as it found it (`status`, `doctor`, the
+    /// verbs that only read, the nested-run check): the same checks on whatever exists, and
+    /// nothing created, not even the state directory or `admit.lock`. `None` is a machine where
+    /// nothing has run: no state directory, which is no error.
+    pub fn open_read_only(state_dir: &Path) -> Result<Option<Store>, StateError> {
+        open_with(state_dir, false, &mut local_filesystem)
     }
 
     pub fn path(&self) -> &Path {
@@ -193,11 +195,24 @@ impl Store {
     }
 }
 
-/// `Store::open`, with the filesystem check passed in so that a test can see what it is asked.
+fn local_filesystem(d: &Dir, path: &Path) -> Result<(), StateError> {
+    match d.fs_kind() {
+        Ok(FsKind::Local) => Ok(()),
+        Ok(FsKind::Refused(kind)) => {
+            let path = bytes_of(path);
+            Err(StateError::RefusedFilesystem { path, kind })
+        }
+        Err(e) => Err(unusable(path, e)),
+    }
+}
+
+/// `Store::open` when `create`, else `Store::open_read_only`, with the filesystem check passed
+/// in so that a test can see what it is asked.
 pub(crate) fn open_with(
     state_dir: &Path,
+    create: bool,
     filesystem: &mut dyn FnMut(&Dir, &Path) -> Result<(), StateError>,
-) -> Result<Store, StateError> {
+) -> Result<Option<Store>, StateError> {
     if !state_dir.is_absolute() {
         let (what, path) = ("state directory ", bytes_of(state_dir));
         return Err(StateError::NotAbsolute { what, path });
@@ -216,6 +231,9 @@ pub(crate) fn open_with(
                 &Dir::open(&base.join(".")).map_err(|e| unusable(base, e))?,
                 base,
             )?;
+            if !create {
+                return Ok(None);
+            }
             let mut mkdir = std::fs::DirBuilder::new();
             let made = mkdir.recursive(true).mode(DIR_MODE).create(state_dir);
             made.map_err(|e| unusable(state_dir, e))?;
@@ -232,7 +250,7 @@ pub(crate) fn open_with(
             _ if matches!(row.entry, Entry::Telemetry | Entry::Needs) => {}
             Ok(st) => check(&path, &st, row.dir, ENTRY_CLOSED)?,
             Err(err) if err.kind() != NotFound => return Err(unusable(&path, err)),
-            Err(_) if row.entry == Entry::AdmitLock => {
+            Err(_) if create && row.entry == Entry::AdmitLock => {
                 let how = OpenHow {
                     write: false,
                     create_excl: true,
@@ -248,5 +266,5 @@ pub(crate) fn open_with(
         }
     }
     let path = state_dir.to_path_buf();
-    Ok(Store { root, path })
+    Ok(Some(Store { root, path }))
 }
