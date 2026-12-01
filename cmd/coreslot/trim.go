@@ -25,15 +25,18 @@ const trimAnswerPoll = 250 * time.Millisecond
 
 // trimCommand is `coreslot trim`: it asks the run of a live hold, named by the id `status` shows
 // (or the hold's full name) or by its label, to lower the hold's reservation to what its command
-// uses and to follow it. The request is written into trim.json inside the admission section;
-// the run reads it at its tick and answers in its hold's body, which trim then waits for outside
-// the section. A hold that reserves nothing has nothing to lower: exit 0, writing nothing. A
-// request that can do nothing (no such live hold, a command that has exited), a label that names no hold or several, a state directory that cannot
+// uses and to follow it, or with --to (by id alone) to keep at least a size. The request is
+// written into trim.json inside the admission section; the run reads it at its tick and answers in
+// its hold's body, which trim then waits for outside the section. A hold that reserves nothing has
+// nothing to lower: exit 0, writing nothing. A request that can do nothing (no such live hold, a
+// command that has exited), a label that names no hold or several, a state directory that cannot
 // be used or whose format this client does not implement, and an admission section held for
-// longer than cancelWait are refusals (exit 75). A run that does not answer is not one: exit 0.
+// longer than cancelWait are refusals (exit 75); a --to above the need asked is a usage error. A
+// run that does not answer is not one: exit 0.
 func trimCommand(args []string, io IO) int {
-	fs, label := trimFlags()
-	if err := fs.Parse(args); err != nil {
+	fs, label, toMiB := trimFlags()
+	pos, err := parseInterleaved(fs, args) // flags after the id too, as in trim <id> --to SIZE
+	if err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			fmt.Fprintln(io.Stdout, trimUsage)
 			return 0
@@ -43,15 +46,15 @@ func trimCommand(args []string, io IO) int {
 	}
 	byLabel := false
 	fs.Visit(func(f *flag.Flag) { byLabel = byLabel || f.Name == "label" })
-	if byLabel == (fs.NArg() > 0) || fs.NArg() > 1 {
-		fmt.Fprintf(io.Stderr, "coreslot: trim takes a hold id or --label\n%s\n", trimUsage)
+	if byLabel == (len(pos) > 0) || len(pos) > 1 || byLabel && *toMiB > 0 {
+		fmt.Fprintf(io.Stderr, "coreslot: trim takes a hold id or --label, and --to with an id alone\n%s\n", trimUsage)
 		return exitUsage
 	}
 	var id wire.ID
 	if !byLabel {
 		var ok bool
-		if id, ok = wire.ParseName(fs.Arg(0)); !ok {
-			fmt.Fprintf(io.Stderr, "coreslot: %q is not a hold id (the id coreslot status shows on a hold's line)\n", fs.Arg(0))
+		if id, ok = wire.ParseName(pos[0]); !ok {
+			fmt.Fprintf(io.Stderr, "coreslot: %q is not a hold id (the id coreslot status shows on a hold's line)\n", pos[0])
 			return exitUsage
 		}
 	}
@@ -99,7 +102,7 @@ func trimCommand(args []string, io IO) int {
 	// TrimContext gives up entering the section when ctx ends, writing nothing. Only that is a
 	// busy section: an error after a timely entry is reported as itself.
 	var busy *engine.SectionBusyError
-	switch err := e.TrimContext(ctx, id); {
+	switch err := e.TrimContext(ctx, id, *toMiB); {
 	case err == nil:
 	case errors.Is(err, engine.ErrNoHold):
 		fmt.Fprintf(io.Stderr, "coreslot: trim: no live hold %s (it has ended, or the id is not a hold's)\n", id)
@@ -110,6 +113,9 @@ func trimCommand(args []string, io IO) int {
 	case errors.Is(err, engine.ErrCommandExited):
 		fmt.Fprintf(io.Stderr, "coreslot: trim: the command of %s has exited; its run is releasing the hold\n", name)
 		return exitRefusal
+	case errors.Is(err, engine.ErrAboveAsked): // a convenience: the run's own clamp is the bound
+		fmt.Fprintf(io.Stderr, "coreslot: trim --to: at most the %s it asked for\n", spec.FormatMiB(askedMiB(before)))
+		return exitUsage
 	case errors.As(err, &busy), errors.Is(err, context.DeadlineExceeded):
 		fmt.Fprintf(io.Stderr, "coreslot: trim refused: %s; no request was written\n", sectionBusyText(e, cancelWait))
 		return exitRefusal
@@ -117,13 +123,13 @@ func trimCommand(args []string, io IO) int {
 		return commandFailed("trim", err, io)
 	}
 
-	if seen && before.Trimmed {
+	if seen && *toMiB == 0 && before.Trimmed && before.TargetMiB == 0 {
 		fmt.Fprintf(io.Stdout, "coreslot: %s already follows what it uses (reserves %s, asked %s)\n",
 			name, spec.FormatMiB(before.NeedMiB), spec.FormatMiB(askedMiB(before)))
 		containerLine(io.Stdout, before)
 		return 0
 	}
-	h, answered, gone := awaitTrim(e, id)
+	h, answered, gone := awaitTrim(e, id, *toMiB)
 	switch {
 	case gone:
 		fmt.Fprintf(io.Stdout, "coreslot: %s: asked, but the hold ended before its run answered\n", name)
@@ -133,7 +139,10 @@ func trimCommand(args []string, io IO) int {
 		return 0
 	}
 	name = labelText(h.Label)
-	if h.NeedMiB < askedMiB(h) {
+	if h.TargetMiB > 0 {
+		fmt.Fprintf(io.Stdout, "coreslot: %s reserves %s now and at least %s from now on, more if it uses more (asked %s)\n",
+			name, spec.FormatMiB(h.NeedMiB), spec.FormatMiB(h.TargetMiB), spec.FormatMiB(askedMiB(h)))
+	} else if h.NeedMiB < askedMiB(h) {
 		fmt.Fprintf(io.Stdout, "coreslot: %s reserves %s now (asked %s) and follows what it uses\n",
 			name, spec.FormatMiB(h.NeedMiB), spec.FormatMiB(askedMiB(h)))
 	} else {
@@ -145,14 +154,14 @@ func trimCommand(args []string, io IO) int {
 }
 
 // awaitTrim polls the hold id for up to trimAnswerWait until its run says it acted on the
-// request (trimmed), and returns it. gone is a hold that a snapshot no longer shows; a snapshot
-// that fails is read again.
-func awaitTrim(e *engine.Engine, id wire.ID) (h engine.HolderInfo, answered, gone bool) {
+// request, trimmed with the target toMiB clamped to the need asked (none for 0), and returns it.
+// gone is a hold that a snapshot no longer shows; a snapshot that fails is read again.
+func awaitTrim(e *engine.Engine, id wire.ID, toMiB int64) (h engine.HolderInfo, answered, gone bool) {
 	deadline := time.Now().Add(trimAnswerWait)
 	for {
 		if r, err := e.Snapshot(); err == nil {
 			got, ok := findHold(r, id)
-			if !ok || got.Trimmed {
+			if !ok || got.Trimmed && got.TargetMiB == min(toMiB, askedMiB(got)) {
 				return got, ok, !ok
 			}
 		}

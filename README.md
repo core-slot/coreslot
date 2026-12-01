@@ -427,8 +427,10 @@ even when it uses far less, and the queue waits on what it may still grow into. 
 `coreslot run` to reserve what the job has used lately (its largest reading of the last minute, or
 of `[watch] trim_window_s`) plus a margin of a tenth of its need, at least 256 MiB, instead of what
 it asked for. A job younger than that window keeps what it asked for until it is that old, and the
-reservation rises again as the job grows, never above what it asked for. It raises the room and
-nothing more: it does not change the queue's order, and nothing is admitted past the room. The
+reservation rises again as the job grows, never above what it asked for. `coreslot trim <hold-id>
+--to 6G` sets a value instead: once that window is full the job reserves at least 6 GiB, more while
+its use calls for more, up to what it asked for, and a size above that is exit 64. It raises the
+room and nothing more: it does not change the queue's order, and nothing is admitted past the room. The
 job's run must be a coreslot that knows the request; an older one never answers, and `trim` says
 so. It is your call and your risk: if the job grows back and memory runs short, a stop round stops
 the newest restartable job, which may be another one. There is no undo: a trim holds until the

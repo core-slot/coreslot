@@ -27,6 +27,9 @@ func holdID(t *testing.T, g *Grant) wire.ID {
 
 func trimPath(dir string) string { return filepath.Join(dir, store.TrimFile) }
 
+// trimRequested is whether trim.json asks to trim g's hold.
+func trimRequested(g *Grant) bool { found, _ := g.TrimRequest(); return found }
+
 // Each refusal names a request that could do nothing, and none writes trim.json; none is a state
 // error. Mutations: publishing before the checks writes the file in every case; leaving the new
 // sentinels out of StateReason makes each a state error.
@@ -64,7 +67,7 @@ func TestTrimRefusals(t *testing.T) {
 			dir := newStateDir(t, "")
 			e := newEngine(t, dir, newFakeClock())
 			id := c.setup(t, dir, e)
-			err := e.TrimContext(context.Background(), id)
+			err := e.TrimContext(context.Background(), id, 0)
 			if !errors.Is(err, c.want) {
 				t.Fatalf("TrimContext = %v; want %v", err, c.want)
 			}
@@ -86,7 +89,7 @@ func TestTrimForeignFormatWritesNothing(t *testing.T) {
 	g := hold(t, e, need(256))
 	writeFormat(t, dir, foreignFormat)
 	before := listing(t, dir)
-	err := e.TrimContext(context.Background(), holdID(t, g))
+	err := e.TrimContext(context.Background(), holdID(t, g), 0)
 	var fe *store.FormatError
 	if !errors.Is(err, ErrRefused) || !errors.As(err, &fe) || fe.N != store.Format+1 {
 		t.Fatalf("TrimContext = %v; want a refusal naming format %d", err, store.Format+1)
@@ -111,14 +114,14 @@ func TestTrimPublishesForLiveHold(t *testing.T) {
 		t.Fatal(err)
 	}
 	gen := readGen(t, e)
-	if err := e.TrimContext(context.Background(), holdID(t, g)); err != nil {
+	if err := e.TrimContext(context.Background(), holdID(t, g), 0); err != nil {
 		t.Fatal(err)
 	}
 	got, err := e.st.ReadTrim()
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := map[string]bool{deadID.String(): true, holdID(t, g).String(): true}
+	want := map[string]store.TrimEntry{deadID.String(): {}, holdID(t, g).String(): {}}
 	if !maps.Equal(got, want) {
 		t.Errorf("trim.json holds %v; want %v", got, want)
 	}
@@ -137,7 +140,7 @@ func TestTrimTornBodyByID(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, store.HoldsDir, g.HoldName()), []byte(`{"label":`), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := e.TrimContext(context.Background(), holdID(t, g)); err != nil {
+	if err := e.TrimContext(context.Background(), holdID(t, g), 0); err != nil {
 		t.Fatalf("TrimContext of a torn body = %v; want the request written", err)
 	}
 	if got, _ := e.st.ReadTrim(); len(got) != 1 {
@@ -153,22 +156,22 @@ func TestGrantTrimRequested(t *testing.T) {
 	e := newEngine(t, dir, newFakeClock())
 	g := hold(t, e, needLabel(256, "same"))
 	other := hold(t, e, needLabel(256, "same"))
-	if g.TrimRequested() {
+	if trimRequested(g) {
 		t.Fatal("a request found before any trim")
 	}
-	if err := e.TrimContext(context.Background(), holdID(t, g)); err != nil {
+	if err := e.TrimContext(context.Background(), holdID(t, g), 0); err != nil {
 		t.Fatal(err)
 	}
-	if !g.TrimRequested() {
-		t.Error("TrimRequested = false; want the request just written")
+	if !trimRequested(g) {
+		t.Error("TrimRequest = false; want the request just written")
 	}
-	if other.TrimRequested() {
+	if trimRequested(other) {
 		t.Error("the other hold found a request; want none")
 	}
 	if err := os.WriteFile(trimPath(dir), []byte(`not json`), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if g.TrimRequested() {
+	if trimRequested(g) {
 		t.Error("a request found in a malformed trim.json")
 	}
 }

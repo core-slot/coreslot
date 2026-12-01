@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/core-slot/coreslot/internal/spec"
 	"github.com/core-slot/coreslot/internal/wire"
 )
 
@@ -80,16 +81,23 @@ func watchFlags() (fs *flag.FlagSet, forD *time.Duration) {
 	return fs, fs.Duration("for", 0, "end the switch after this long, then the configuration's mode applies")
 }
 
-const trimUsage = `usage: coreslot trim <hold-id>
+const trimUsage = `usage: coreslot trim <hold-id> [--to SIZE]
        coreslot trim --label LABEL
 
 Asks a running job's coreslot run to lower the job's reservation to what its
-command uses, and to follow it from then on, up to what it asked for. The id is
-the one coreslot status shows on the hold's line.`
+command uses, and to follow it from then on, up to what it asked for; with --to
+(such as 6G or 6144M, at most what it asked for), to keep at least SIZE. The id
+is the one coreslot status shows on the hold's line.`
 
-func trimFlags() (fs *flag.FlagSet, label *string) {
-	fs = newFlagSet("coreslot trim")
-	return fs, fs.String("label", "", "trim the one live hold with this label")
+func trimFlags() (fs *flag.FlagSet, label *string, toMiB *int64) {
+	fs, toMiB = newFlagSet("coreslot trim"), new(int64)
+	fs.Func("to", "keep at least this size, up to what the job asked for", func(v string) (err error) {
+		if *toMiB, err = spec.ParseBytes(v); err == nil && *toMiB == 0 {
+			err = errors.New("want more than 0")
+		}
+		return err
+	})
+	return fs, fs.String("label", "", "trim the one live hold with this label"), toMiB
 }
 
 const doctorUsage = `usage: coreslot doctor [--clear] [--reset]`

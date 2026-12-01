@@ -16,6 +16,7 @@ type HolderInfo struct {
 	NeedMiB      int64  // what the hold reserves; 0 for a run outside the budget
 	AskedMiB     int64  // the need it was admitted with, when its body says; 0 when NeedMiB is it
 	Trimmed      bool   // its run acted on a request to trim it
+	TargetMiB    int64  // the target its run applies, 0 for none
 	Forced       bool   // admitted at once on a start request, whatever the room
 	Quiet        bool   // marked quiet: while it is live no other job is admitted
 	NoStop       bool   // marked do-not-stop: its run keeps it out of every stop round

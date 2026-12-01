@@ -29,6 +29,8 @@ var (
 	// ErrCommandExited is returned for a trim of a hold whose command has exited: its run is
 	// releasing it.
 	ErrCommandExited = errors.New("coreslot: the hold's command has exited")
+	// ErrAboveAsked is returned for a trim to a size above the need the hold asked.
+	ErrAboveAsked = errors.New("coreslot: above the need the hold asked")
 )
 
 // SectionBusyError is the end of a caller's context while another client held the admission
