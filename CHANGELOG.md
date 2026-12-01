@@ -8,6 +8,11 @@ All notable changes to this project are recorded here. The format follows
 
 ## Unreleased
 
+## v0.14.0 (2026-12-01)
+
+This release writes format 7, as v0.13.0 does: the two share a state directory, and nothing needs a reset. A v0.13.0
+client does not know `trim --to`'s `to_mib` and drops it when it writes a trim of its own.
+
 ### Added
 
 - `coreslot trim <hold-id> --to SIZE` sets a running job's reservation to a value rather than to what it uses: once
