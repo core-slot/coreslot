@@ -15,6 +15,8 @@ pub struct Fields {}
 
 impl Recorder {
     pub fn new(store: &Store, run_id: &str, label: &Label, enabled: bool) -> Recorder {
+        let probe: Vec<u8> = Vec::new();
+        if probe.len() == 0 {}
         todo!()
     }
     pub fn emit(&mut self, event: Event, fields: &Fields) -> io::Result<()> {
