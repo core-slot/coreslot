@@ -79,6 +79,11 @@ struct Line {
     container: bool,
 }
 
+/// A window within (0, 86400].
+fn in_window(w: &f64) -> bool {
+    *w > 0.0 && *w <= MAX_WINDOW_S
+}
+
 /// `Some(v)` when `v` is unknown or within `r`; `None` refuses the line.
 fn known<T: PartialOrd>(v: Option<T>, r: RangeInclusive<T>) -> Option<Option<T>> {
     match v {
@@ -106,7 +111,7 @@ fn decode(line: &[u8]) -> Option<RunRecord> {
         tick_share: known(l.tick_share, SHARE)?,
         mem_peak_kib: kib(l.mem_peak_kib)?,
         mem_sustained_kib: kib(l.mem_sustained_kib)?,
-        mem_window_s: l.mem_window_s.filter(|w| *w > 0.0 && *w <= MAX_WINDOW_S),
+        mem_window_s: l.mem_window_s.filter(in_window),
         stops: u32::try_from(l.stops).ok()?,
         exit: i32::try_from(l.exit).ok()?,
         fail_open: l.fail_open,
@@ -115,6 +120,25 @@ fn decode(line: &[u8]) -> Option<RunRecord> {
 }
 
 impl RunRecord {
+    /// Whether every figure is within the range `decode` reads; a NaN or an infinity is in none.
+    fn in_range(&self) -> bool {
+        let secs = |v: Option<f64>| v.is_none_or(|v| SECONDS.contains(&v));
+        let kib =
+            |v: Option<Kib>| v.is_none_or(|k| i64::try_from(k.0).is_ok_and(|k| KIB.contains(&k)));
+        let times = [
+            Some(self.waited_s),
+            Some(self.ran_s),
+            self.user_s,
+            self.sys_s,
+        ];
+        self.time_ns.0 >= 0
+            && times.into_iter().all(secs)
+            && self.tick_share.is_none_or(|v| SHARE.contains(&v))
+            && kib(self.mem_peak_kib)
+            && kib(self.mem_sustained_kib)
+            && self.mem_window_s.as_ref().is_none_or(in_window)
+    }
+
     /// The record as compact JSON, its keys in the order of the fields.
     fn encode(&self) -> Vec<u8> {
         let text = |s: &str| serde_json::to_string(s).unwrap_or_default();
@@ -150,15 +174,18 @@ impl RunRecord {
 
     /// The record as one line of at most `MAX_RUN_LINE` bytes, LF included, its fail-open reason
     /// shortened on a character boundary when that alone makes it fit. `None` for a record that
-    /// cannot fit, or that a reader would not read back as it is.
+    /// cannot fit, or with a figure out of its range.
     fn line(&self) -> Option<Vec<u8>> {
+        if !self.in_range() {
+            return None;
+        }
         let mut r = self.clone();
         loop {
             let mut b = r.encode();
             escape_json_line(&mut b);
             b.push(b'\n');
             if b.len() <= MAX_RUN_LINE {
-                return (decode(&b).as_ref() == Some(&r)).then_some(b);
+                return Some(b);
             }
             if r.fail_open.is_empty() {
                 return None;
@@ -318,7 +345,8 @@ mod tests {
     /// A line is at most 4 KiB, a long fail-open reason is cut to a valid prefix, and a record a
     /// reader would skip is not written. An append never rotates; the rotation at 10 MiB keeps
     /// one generation, and an append after a reset recreates `log/`. Mutations: write the line
-    /// without checking its size; rotate below 10 MiB; rotate inside the append.
+    /// without checking its size; drop the writer's window check; rotate below 10 MiB; rotate
+    /// inside the append.
     #[test]
     fn the_line_limit_and_rotation() {
         let s = Scratch::new();
@@ -385,6 +413,18 @@ mod tests {
         let (runs, skipped) = ok(store.read_runs());
         assert_eq!((&runs[..2], skipped), (&[plain.clone(), full][..], 0));
         assert_eq!((runs.len(), &runs[3]), (4, &plain));
+    }
+
+    /// A shortest 17-digit double, as 1/11 is written, reads back as it was. Mutation: parse
+    /// floats without serde_json's `float_roundtrip`, and it reads back one ulp off.
+    #[test]
+    fn a_17_digit_figure_reads_back() {
+        let s = Scratch::new();
+        let store = open(&s);
+        let mut r = record("x", "");
+        (r.ran_s, r.tick_share) = (1.0 / 11.0, Some(1.0 / 11.0));
+        ok(store.append_run(&r));
+        assert_eq!(ok(store.read_runs()), (vec![r], 0));
     }
 
     /// The fixture's line that does not decode and its cut line are skipped and counted, its old

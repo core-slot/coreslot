@@ -14,7 +14,7 @@ use crate::store::Store;
 use crate::store::layout::Entry;
 use crate::store::policy::unusable;
 use crate::store::section::Section;
-use crate::watch::{Detector, RunningHold};
+use crate::watch::{Detector, RunningHold, Thresholds};
 
 /// The bound on `watch.json`, which grows with the live holds.
 const MAX_WATCH_BYTES: usize = 1 << 20;
@@ -202,6 +202,29 @@ fn encode(w: &WatchState) -> Body {
     }
 }
 
+/// Whether `read` would read `w` back as it is: every value in the range `decode` and the
+/// detector's reader check, and every float finite, which JSON cannot spell otherwise.
+fn fits(w: &WatchState) -> bool {
+    let finite = |f: &[f64]| f.iter().all(|f| f.is_finite());
+    let hold = |h: &RunningHold| {
+        h.name.format().is_some()
+            && h.arrival_ns.0 >= 0
+            && mib(h.footprint.0).is_some()
+            && share(h.normal_share).is_some()
+            && share(h.stall_ewma).is_some()
+            && finite(&[h.typical_cpu_s])
+            && h.typical_cpu_s >= 0.0
+    };
+    let (d, r) = (&w.detector, &w.detector.rates);
+    w.sampled_ns.0 >= 0
+        && w.sample.is_none_or(|h| h.wall_ns.0 != 0)
+        && w.holds.iter().all(hold)
+        && mib(w.short.0).is_some()
+        && (0.0..=Thresholds::RED_SAMPLES).contains(&d.bucket)
+        && finite(&[d.excess, r.decomp_s, r.swapins_s, r.psi_some_us_s])
+        && d.kept.values().all(|k| finite(&[k.left_s, k.done]))
+}
+
 /// The state `body` holds; the empty state for one above 1 MiB, or that does not decode.
 fn read(body: &[u8]) -> WatchState {
     let decoded = (body.len() <= MAX_WATCH_BYTES).then(|| serde_json::from_slice(body).ok());
@@ -221,13 +244,16 @@ impl Store {
 }
 
 impl Section<'_> {
-    /// Replaces the shared watch state with a plain rename, without a `gen` bump. A state that
-    /// would not read back as it is, or that passes 1 MiB, is not written.
+    /// Replaces the shared watch state with a plain rename, without a `gen` bump. A state with a
+    /// value out of its range or a float that is not finite, or that passes 1 MiB, is not written.
     pub fn write_watch(&self, w: &WatchState) -> Result<(), StateError> {
-        let body = serde_json::to_vec(&encode(w)).unwrap_or_default();
-        if read(&body) != *w {
-            let path = self.store.path.join(Entry::WatchJson.row().name);
-            return Err(unusable(&path, "the state would not read back as it is"));
+        let path = self.store.path.join(Entry::WatchJson.row().name);
+        let body = serde_json::to_vec(&encode(w)).map_err(|e| unusable(&path, e))?;
+        if !fits(w) || body.len() > MAX_WATCH_BYTES {
+            return Err(unusable(
+                &path,
+                "a value is out of range, or the state passes 1 MiB",
+            ));
         }
         self.store.replace(Entry::WatchJson, OsStr::new(""), &body)
     }
@@ -265,11 +291,11 @@ mod tests {
     }
 
     /// The state round-trips through a plain rename, a second write replacing the first, with
-    /// the sample under Go's keys and the unknown keys kept; one that would not read back, or
-    /// passes 1 MiB, is not written. Whatever is wrong with the file reads as the empty state,
-    /// never an error. Mutations: publish without replacement (the second write is lost); drop
-    /// the top-level unknown keys; write without reading back; drop the size check; read a
-    /// negative `sampled_ns`.
+    /// the sample under Go's keys and the unknown keys kept; one with a value out of range or not
+    /// finite, or past 1 MiB, is not written. Whatever is wrong with the file reads as the empty
+    /// state, never an error. Mutations: publish without replacement (the second write is lost);
+    /// drop the top-level unknown keys; drop the writer's share check, its finiteness check of the
+    /// detector or its size check; read a negative `sampled_ns`.
     #[test]
     fn the_state_round_trips_and_an_unreadable_one_is_empty() {
         let s = Scratch::new();
@@ -293,11 +319,13 @@ mod tests {
         };
         ok(sec.write_watch(&none));
         assert_eq!(store.read_watch(), none);
-        let (mut nan, mut big) = (state(), state());
-        nan.holds[0].normal_share = f64::NAN;
+        let (mut nan, mut inf, mut big) = (state(), state(), state());
+        (nan.holds[0].normal_share, inf.detector.excess) = (f64::NAN, f64::INFINITY);
         big.other
             .insert("pad".into(), "x".repeat(MAX_WATCH_BYTES).into());
-        assert!(sec.write_watch(&nan).is_err() && sec.write_watch(&big).is_err());
+        for bad in [nan, inf, big] {
+            assert!(sec.write_watch(&bad).is_err());
+        }
         assert_eq!(store.read_watch(), none, "a refused state was written");
 
         let p = s.state().join("watch.json");
@@ -323,5 +351,18 @@ mod tests {
         std::fs::remove_file(&p).unwrap();
         std::fs::create_dir(&p).unwrap();
         assert_eq!(store.read_watch(), WatchState::default());
+    }
+
+    /// A shortest 17-digit double, as 1/11 is written, reads back as it was. Mutation: parse
+    /// floats without serde_json's `float_roundtrip`, and it reads back one ulp off.
+    #[test]
+    fn a_17_digit_float_round_trips() {
+        let s = Scratch::new();
+        let store = open(&s);
+        let sec = entered(store.enter(WAIT));
+        let mut w = state();
+        (w.holds[0].normal_share, w.detector.excess) = (1.0 / 11.0, 1.0 / 11.0);
+        ok(sec.write_watch(&w));
+        assert_eq!(store.read_watch(), w);
     }
 }

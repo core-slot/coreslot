@@ -13,7 +13,7 @@ testhooks = ["coreslot-sys/testhooks"]
 [dependencies]
 coreslot-sys.workspace = true
 serde.workspace = true
-serde_json.workspace = true
+serde_json = { workspace = true, features = ["float_roundtrip"] }
 toml.workspace = true
 
 [lints]
