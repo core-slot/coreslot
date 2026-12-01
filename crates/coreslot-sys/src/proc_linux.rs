@@ -334,14 +334,18 @@ mod tests {
             .stdout(Stdio::piped())
             .spawn()
             .expect("spawns");
-        let out = child.stdout.take().expect("its output");
-        let touched = BufReader::new(out)
+        // The reader lives until the child ends: its test harness still writes its summary.
+        let mut out = BufReader::new(child.stdout.take().expect("its output"));
+        let touched = out
+            .by_ref()
             .lines()
             .any(|l| l.is_ok_and(|l| l == "touched"));
         let usage = proc_usage(i32::try_from(child.id()).expect("a pid"));
         drop(child.stdin.take());
-        let _ = child.wait();
+        let _ = out.read_to_end(&mut Vec::new());
+        let status = child.wait().expect("waits for the child");
         assert!(touched, "the child never said it touched its memory");
+        assert!(status.success(), "the child failed: {status}");
         let kib = usage.expect("reads the child's usage").footprint_kib;
         assert!(kib >= 64 << 10, "footprint {kib} KiB, want at least 64 MiB");
     }
