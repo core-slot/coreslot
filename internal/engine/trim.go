@@ -3,20 +3,22 @@
 package engine
 
 import (
+	"cmp"
 	"context"
 
 	"github.com/core-slot/coreslot/internal/wire"
 )
 
 // TrimContext asks the run of the live hold id to lower its reservation to what the run uses and
-// to follow it: inside the section it writes a request for id into trim.json, which the run reads
-// at its tick. It refuses, writing nothing, a request that could do nothing: ErrNoHold when no
-// live hold has that id, ErrNothingReserved for a hold that reserves nothing (a run outside the
-// budget) and ErrCommandExited for one whose command has exited. A live hold whose body reads
-// torn is found by its name and not refused. In a state directory whose format this client does
-// not implement nothing is written and it returns an error matching ErrRefused. Its wait for the
-// section ends with ctx, as CancelContext's does.
-func (e *Engine) TrimContext(ctx context.Context, id wire.ID) error {
+// to follow it, or with toMiB above 0 to keep at least toMiB: inside the section it writes a
+// request for id into trim.json, which the run reads at its tick. It refuses, writing nothing, a
+// request that could do nothing: ErrNoHold when no live hold has that id, ErrNothingReserved for a
+// hold that reserves nothing (a run outside the budget) and ErrCommandExited for one whose command
+// has exited; then ErrAboveAsked for a toMiB above the need the hold asked. A live hold whose body
+// reads torn is found by its name and not refused, nor bounded. In a state directory whose format
+// this client does not implement nothing is written and it returns an error matching ErrRefused.
+// Its wait for the section ends with ctx, as CancelContext's does.
+func (e *Engine) TrimContext(ctx context.Context, id wire.ID, toMiB int64) error {
 	sec, err := e.enterUntil(ctx)
 	if err != nil {
 		return err
@@ -35,12 +37,12 @@ func (e *Engine) TrimContext(ctx context.Context, id wire.ID) error {
 		return err
 	}
 	listed := map[string]bool{}
-	var target *wire.Hold
+	var target *liveHold
 	for _, h := range live {
 		hid, _ := wire.ParseName(h.name)
 		listed[hid.String()] = true
 		if hid == id {
-			target = &h.body
+			target = &h
 		}
 	}
 	for _, name := range dead {
@@ -50,23 +52,28 @@ func (e *Engine) TrimContext(ctx context.Context, id wire.ID) error {
 	switch {
 	case target == nil:
 		return ErrNoHold
-	case target.NeedMiB == 0:
+	case target.body.NeedMiB == 0:
 		return ErrNothingReserved
-	case target.ChildExited:
+	case target.body.ChildExited:
 		return ErrCommandExited
+	// A convenience in front of the run's own clamp, which is the bound; a body that does not
+	// parse gives no need asked, and its request is written unbounded.
+	case toMiB > cmp.Or(target.body.AskedMiB, target.body.NeedMiB) && !target.unparsed:
+		return ErrAboveAsked
 	}
 	// Writing trim.json does not bump gen: no admission reads it.
-	return sec.RequestTrim(id, listed)
+	return sec.RequestTrim(id, listed, toMiB)
 }
 
-// TrimRequested reports whether trim.json asks to trim this grant's own hold, read outside the
-// section. A grant without a hold, a missing or unreadable file and a file without an entry for
-// the hold all report no request.
-func (g *Grant) TrimRequested() bool {
+// TrimRequest reports whether trim.json asks to trim this grant's own hold, read outside the
+// section, and the request's target, 0 for none. A grant without a hold, a missing or unreadable
+// file and a file without an entry for the hold all report no request.
+func (g *Grant) TrimRequest() (found bool, target int64) {
 	id, ok := wire.ParseName(g.holdName)
 	if !ok {
-		return false
+		return false, 0
 	}
 	reqs, err := g.e.st.ReadTrim()
-	return err == nil && reqs[id.String()]
+	req, found := reqs[id.String()]
+	return err == nil && found, req.Target
 }

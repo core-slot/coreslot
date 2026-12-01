@@ -54,11 +54,11 @@ func answerTrim(t *testing.T, g *engine.Grant, f func(h *wire.Hold)) {
 	go func() {
 		defer close(done)
 		for ctx.Err() == nil {
-			if g.TrimRequested() && f == nil {
+			if trimRequested(g) && f == nil {
 				g.Close()
 				return
 			}
-			if g.TrimRequested() {
+			if trimRequested(g) {
 				if err := g.UpdateHold(f); err != nil {
 					t.Errorf("answering the trim: %v", err)
 				}
@@ -69,17 +69,22 @@ func answerTrim(t *testing.T, g *engine.Grant, f func(h *wire.Hold)) {
 	}()
 }
 
+// trimRequested is whether trim.json asks to trim g's hold.
+func trimRequested(g *engine.Grant) bool { found, _ := g.TrimRequest(); return found }
+
 func trimFileExists(dir string) bool {
 	_, err := os.Lstat(filepath.Join(dir, store.TrimFile))
 	return err == nil
 }
 
-// trim takes exactly one hold, by id or by --label; anything else is a usage error that prints the
-// usage. Mutation: accept both an id and --label → exit 75 or 0 for that case, red.
+// trim takes exactly one hold, by id or by --label, and --to a size of at least 1 MiB with an id
+// alone; anything else is a usage error that prints the usage. Mutations: accept both an id and
+// --label → exit 75 or 0 for that case, red; accept --to with --label → exit 75, red.
 func TestTrimUsage(t *testing.T) {
 	dir := budgetDir(t, 512)
 	id := wire.ID{OrderKey: 1, PID: 2, Seq: 3}.String()
-	for _, args := range [][]string{{"trim"}, {"trim", id, "--label", "x"}, {"trim", "--label", "x", id}, {"trim", id, id}, {"trim", "not-an-id"}} {
+	for _, args := range [][]string{{"trim"}, {"trim", id, "--label", "x"}, {"trim", "--label", "x", id}, {"trim", id, id}, {"trim", "not-an-id"},
+		{"trim", "--label", "x", "--to", "3G"}, {"trim", id, "--to", "0M"}, {"trim", id, "--to", "3T"}} {
 		r := cli(t, baseEnv(dir), args...)
 		if r.code != 64 {
 			t.Errorf("%q: exit %d, want 64 (stderr %q)", args, r.code, r.stderr)
@@ -228,10 +233,10 @@ func TestTrimByLabelAmbiguous(t *testing.T) {
 	if code, _, stderr := trimIn(t, dir, "--label", "solo"); code != 0 {
 		t.Fatalf("--label solo: exit %d (stderr %q)", code, stderr)
 	}
-	if !solo.TrimRequested() {
+	if !trimRequested(solo) {
 		t.Error("--label solo wrote no request for solo's hold")
 	}
-	if a.TrimRequested() {
+	if trimRequested(a) {
 		t.Error("--label solo asked a twin to trim")
 	}
 }
@@ -297,6 +302,80 @@ func TestTrimAnswers(t *testing.T) {
 	}
 }
 
+// trim <id> --to SIZE, the id first. Asked 8 GiB, it refuses above that with
+// 64 and writes nothing; it writes {"to_mib":N} and waits for the target, past a hold already
+// trimmed; a plain trim after a target writes {} and waits for the target to go; a hold that
+// reserves nothing is exit 0 before any bound; a body that does not parse is written unbounded and
+// the wait ends on the run's clamped target. Mutations: no bound → 9216 written, exit 0, red;
+// fs.Parse in place of parseInterleaved → 64 for every id-first case, red; the old early return on
+// trimmed → "already follows" for the plain case, red; wait for trimmed alone → the target case
+// prints the plain answer, red; the bound before the check of what it reserves → 64, red; the
+// bound on a torn body → 64, red; wait for target_mib equal to N → the torn case does not answer, red.
+func TestTrimTo(t *testing.T) {
+	answered := func(need, target int64) func(h *wire.Hold) {
+		return func(h *wire.Hold) {
+			h.Trimmed, h.AskedMiB, h.NeedMiB, h.TargetMiB, h.SampledNS = true, 8192, need, target, store.NowNS()
+		}
+	}
+	for _, c := range []struct {
+		name, to       string
+		torn, open     bool
+		before, answer func(h *wire.Hold)
+		code           int
+		entry          string // trim.json's entry for the hold; "" for no file
+		want           string // stderr for exit 64, stdout otherwise
+	}{
+		{name: "above asked", to: "9216M", code: 64, want: "coreslot: trim --to: at most the 8 GiB it asked for\n"},
+		{name: "target", to: "3072M", before: answered(1843, 0), answer: answered(3072, 3072), entry: `{"to_mib":3072}`,
+			want: "coreslot: x reserves 3 GiB now and at least 3 GiB from now on, more if it uses more (asked 8 GiB)\n"},
+		{name: "plain after a target", before: answered(3072, 3072), answer: answered(1843, 0), entry: `{}`,
+			want: "coreslot: x reserves 1.8 GiB now (asked 8 GiB) and follows what it uses\n"},
+		{name: "reserves nothing", to: "3072M", open: true, want: "coreslot: open reserves nothing (it runs outside the budget): nothing to lower\n"},
+		{name: "torn body", to: "9216M", torn: true, answer: answered(8192, 8192), entry: `{"to_mib":9216}`,
+			want: "coreslot: x reserves 8 GiB now and at least 8 GiB from now on, more if it uses more (asked 8 GiB)\n"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			shortTrimWait(t, 1500*time.Millisecond)
+			dir := budgetDir(t, 16384)
+			writeConfig(t, dir, "[memory]\nreserve = \"0\"\n")
+			e := openLib(t, dir)
+			g := hold(t, e, "x", 8192)
+			if c.open {
+				var err error
+				if g, err = e.FailOpen(spec.Request{Label: "open", NeedMiB: 256}, "test"); err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { g.Close() })
+			}
+			if c.before != nil {
+				if err := g.UpdateHold(c.before); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if c.torn {
+				if err := os.WriteFile(filepath.Join(dir, store.HoldsDir, g.HoldName()), []byte(`{"label":`), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if c.answer != nil {
+				answerTrim(t, g, c.answer)
+			}
+			args := []string{holdIDOf(t, g)}
+			if c.to != "" {
+				args = append(args, "--to", c.to)
+			}
+			code, stdout, stderr := trimIn(t, dir, args...)
+			if got := map[bool]string{true: stderr, false: stdout}[code == 64]; code != c.code || got != c.want {
+				t.Errorf("exit %d, stdout %q, stderr %q; want %d and %q", code, stdout, stderr, c.code, c.want)
+			}
+			raw, err := os.ReadFile(filepath.Join(dir, store.TrimFile))
+			if want := fmt.Sprintf(`{"holds":{%q:%s}}`, holdIDOf(t, g), c.entry); c.entry == "" && err == nil || c.entry != "" && string(raw) != want {
+				t.Errorf("trim.json %q, %v; want %q", raw, err, map[bool]string{true: "none", false: want}[c.entry == ""])
+			}
+		})
+	}
+}
+
 // A hold's line ends with its id, as a ticket's does; a trimmed one shows what it asked for and
 // says it was trimmed. The document carries id, asked_mib (need_mib when the body has none) and
 // trimmed on every hold. Mutations: print asked_mib as the body's alone → 0 for b, red; drop the
@@ -318,9 +397,10 @@ func TestStatusShowsHoldIDAskedTrimmed(t *testing.T) {
 	}
 	var doc struct {
 		Holds []struct {
-			ID       string `json:"id"`
-			AskedMiB *int64 `json:"asked_mib"`
-			Trimmed  *bool  `json:"trimmed"`
+			ID        string `json:"id"`
+			AskedMiB  *int64 `json:"asked_mib"`
+			Trimmed   *bool  `json:"trimmed"`
+			TargetMiB *int64 `json:"target_mib"`
 		} `json:"holds"`
 	}
 	if err := json.Unmarshal([]byte(statusJSON(t, rep)), &doc); err != nil {
@@ -338,6 +418,13 @@ func TestStatusShowsHoldIDAskedTrimmed(t *testing.T) {
 		if got.ID != want.id || got.AskedMiB == nil || *got.AskedMiB != want.asked || got.Trimmed == nil || *got.Trimmed != want.trimmed {
 			t.Errorf("hold %d: %s; want id %q asked_mib %d trimmed %v", i, statusJSON(t, rep), want.id, want.asked, want.trimmed)
 		}
+	}
+	// target_mib is present while a target is set, absent otherwise. Mutation: leave it out of
+	// the document's hold → absent for a, red; drop omitempty → present for b, red.
+	rep.Holds[0].TargetMiB = 3072
+	doc.Holds = nil
+	if err := json.Unmarshal([]byte(statusJSON(t, rep)), &doc); err != nil || doc.Holds[0].TargetMiB == nil || *doc.Holds[0].TargetMiB != 3072 || doc.Holds[1].TargetMiB != nil {
+		t.Errorf("status --json: %s, %v; want target_mib 3072 on a alone", statusJSON(t, rep), err)
 	}
 }
 

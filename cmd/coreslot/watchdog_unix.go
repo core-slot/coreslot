@@ -96,8 +96,9 @@ func (r *run) watchChild(ctx context.Context, sup *supervisor, g *engine.Grant, 
 	p.container = r.o.containerCommand()
 	var tail *state.Tail // the attempt's readings; nil for a run that reserves nothing
 	var trim struct {
-		found bool // a request names the hold: it holds for the attempt
-		said  bool // a write of the trimmed need succeeded and the run said so
+		found          bool  // a request names the hold: it holds for the attempt
+		said           bool  // a write of the trimmed need succeeded and the run said so
+		target, saidAt int64 // the request's target, clamped, 0 for none; the target last said
 	}
 	readings := func(s int64) int { return int(time.Duration(s) * time.Second / memSampleEvery) }
 	follow, reset := false, false // reset: the run followed and became container work
@@ -184,10 +185,21 @@ func (r *run) watchChild(ctx context.Context, sup *supervisor, g *engine.Grant, 
 			// sample done.
 			go sampleDocker(ctx, r.fwd, r.gate)
 		}
-		// The request is read after the tick has measured, until one is found.
-		if tail != nil && !trim.found {
-			if trim.found = g.TrimRequested(); trim.found {
-				tail.Shorten(readings(r.trimWindowS))
+		// The request is read after the tick has measured, at every tick: a later one replaces it.
+		if tail != nil {
+			if found, target := g.TrimRequest(); found {
+				if !trim.found {
+					tail.Shorten(readings(r.trimWindowS))
+				}
+				// The bound 1..A on a target, and need_mib never 0, has an anchor: the holder's own
+				// write of its body, which no other process makes (PROTOCOL.md section 7.4). A writer
+				// of trim.json (a script, a hand-edited file, an older or another client, a CLI that
+				// could not parse the body) that puts a to_mib outside 1..A cannot move it, since the
+				// holder takes such a value as A here, or as no target (ReadTrim), before it writes
+				// need_mib. The CLI's 64 is a hint in front of this clamp. The target itself is a
+				// convenience, as a trim is: any process of the user can write trim.json, and a
+				// request changes only what that user's own job reserves.
+				trim.found, trim.target = true, min(target, g.GrantMiB())
 			}
 		}
 		if follow && p.container {
@@ -195,7 +207,7 @@ func (r *run) watchChild(ctx context.Context, sup *supervisor, g *engine.Grant, 
 		}
 		var need int64
 		if follow || trim.found {
-			need = tail.Need()
+			need = max(trim.target, tail.Need())
 		}
 		if g.NoStop() {
 			noStop.on = true
@@ -215,12 +227,12 @@ func (r *run) watchChild(ctx context.Context, sup *supervisor, g *engine.Grant, 
 				h.NeedMiB, h.AskedMiB = g.GrantMiB(), 0
 			}
 			if follow || trim.found { // every update, as the footprint it follows
-				h.NeedMiB, h.AskedMiB, h.Trimmed = need, g.GrantMiB(), trim.found
+				h.NeedMiB, h.AskedMiB, h.Trimmed, h.TargetMiB = need, g.GrantMiB(), trim.found, trim.target
 			}
 		})
-		if wrote && trim.found && !trim.said {
-			trim.said = true
-			r.sayTrimmed(g, need, kib>>10)
+		if wrote && trim.found && (!trim.said || trim.saidAt != trim.target) {
+			r.sayTrimmed(g, need, trim.target, kib>>10, !trim.said)
+			trim.said, trim.saidAt = true, trim.target
 		}
 		if !wrote {
 			continue
@@ -257,11 +269,18 @@ func (r *run) follows(g *engine.Grant) bool {
 }
 
 // sayTrimmed says that the attempt's hold now reserves needMiB, lowered by hand with `coreslot
-// trim`, and follows its command's footprint, and records it: once, at the first write of it.
-func (r *run) sayTrimmed(g *engine.Grant, needMiB, footprintMiB int64) {
-	r.notice("the reservation of %s was lowered by hand with coreslot trim: it follows what the command uses, up to the %s it asked for (%s now)",
-		commandText(r.o.argv), spec.FormatMiB(g.GrantMiB()), spec.FormatMiB(needMiB))
-	r.record.trimmed(g.HoldName(), g.GrantMiB(), needMiB, footprintMiB)
+// trim`, and follows its command's footprint, or with targetMiB above 0 keeps at least that: at
+// the first write of it, which it records (first), and again at the first write of each new target.
+func (r *run) sayTrimmed(g *engine.Grant, needMiB, targetMiB, footprintMiB int64, first bool) {
+	how := "lowered by hand with coreslot trim: it follows what the command uses"
+	if targetMiB > 0 {
+		how = "set to " + spec.FormatMiB(targetMiB) + " with coreslot trim: it keeps at least that"
+	}
+	r.notice("the reservation of %s was %s, up to the %s it asked for (%s now)",
+		commandText(r.o.argv), how, spec.FormatMiB(g.GrantMiB()), spec.FormatMiB(needMiB))
+	if first { // the record's trim event is once per attempt
+		r.record.trimmed(g.HoldName(), g.GrantMiB(), needMiB, footprintMiB)
+	}
 }
 
 // keptNotice says so when det's last round kept the hold, unless the round at lastNS, the last

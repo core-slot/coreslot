@@ -615,6 +615,7 @@ its reservation, and passes that descriptor to its command as fd 3 (section 17).
 | `no_cpu_s` | integer | optional; `≥ 0`; how long its process tree has used next to no CPU, in seconds of the machine's awake time: 300 for each whole 5-minute window in a row in which each tick's listing (section 23.1) read at least one process of the tree and showed none that the tick before had not (a child born and reaped between two ticks leaves no time a tick sees, so a tree that keeps making processes never counts, and a wait loop that forks, such as `until nc -z db 5432; do sleep 1; done`, is never marked), so that an attempt's first window never counts either, the tree's `d_user_ns`, `d_sys_ns` and `d_page_wait_ns` together came to under 1 % of the window, and no container client (section 23.5) was in the tree at the window's end; a writer omits it below 1800. It informs `status` alone, which shows it only on a running hold (section 23.3): a wait that is not stuck, such as a slow network read, looks the same, and so does work outside the tree or in a part of it that cannot be read (a container whose client has closed, a build daemon, a child run as another user), so nothing else reads it and it never makes a hold dead or a victim |
 | `asked_mib` | integer | optional; `0..1073741824`; the need asked, written with `need_mib` by a holder whose run follows what it uses or that acted on a request to trim its hold (section 12.5); absent means `0`, which says that `need_mib` is the need asked, and a writer omits it then. A hold its run no longer measures reserves at least this (section 12.1) |
 | `trimmed` | boolean | optional; `true` once the holder acted on a request to trim its hold (section 12.5): `need_mib` then follows its footprint; absent means `false`, and a writer omits it then. No admission reads it |
+| `target_mib` | integer | optional; `1..1073741824` when present; the target its holder applies (section 12.5), written with `need_mib`, `asked_mib` and `trimmed` while the request the holder acts on carries one; absent otherwise, and a writer omits it then. It informs `status` and the waiting client; no admission reads it |
 | `docker_footprint_mib` | integer | optional; `0..1073741824`; while the run's forwarder sees its containers (section 17), how much they have grown since the run first touched each, as the run's last sample of them read it (section 23.1), `0` included; absent for a run without a forwarder, before its forwarder relays a first connection, and once the run has lost sight of them. It informs `status` alone |
 | `docker_note` | string | optional; at most 64 bytes of `[a-z0-9:. -]`; why the run's Docker work has no forwarder or is no longer counted: `no-forwarder: ` followed by `config`, `nested`, `state-dir`, `remote-host`, `needs-entry`, `switch`, `upstream`, `context`, `address` or `start` (section 17), `ungated: blind` once a run with a forwarder has lost sight of its containers, or `ungated: no-reading` or `ungated: oversized` for a gated request admitted without its Docker need (section 12.6). Only a run with a Docker interest (section 17) writes a `no-forwarder` note; absent when there is nothing to say, and a writer omits it then. It informs `status` alone, and a reader MUST accept a word it does not know |
 | `docker_need_mib` | integer | optional; `1..1073741824` when present; the Docker need the hold was admitted on (section 12.6), written while its run sees its containers; absent for any other hold, and a writer omits it then |
@@ -638,7 +639,7 @@ command's `container`, which hold for the attempt, except that finding a client 
 stands, which the first write after the command's start carries too, a gated hold's three Docker
 keys (section 23.1), with which it is published (section 12.6), and, while its run follows what
 it uses or once the holder has acted on a request to trim its hold, `need_mib` and `asked_mib`,
-with `trimmed` after a trim (section 12.5). Only
+with `trimmed` after a trim and `target_mib` while a target holds (section 12.5). Only
 the holder writes its body, at publication and then in place: one write at offset 0
 of the whole body, padded with spaces to the length it replaces, so that the file and its lock keep
 their inode and the file never shrinks (I1). It keeps `label`, `pid` and
@@ -762,17 +763,18 @@ asks for no trim writes none, and its absence is normal. It is one JSON object:
 | Key | Type | Content |
 |---|---|---|
 | `holds` | object | one request per hold, by the hold's id: the first three fields of its name (section 7.1) |
-| `holds.<id>` | object | the request; it carries nothing, and a writer writes `{}` |
+| `holds.<id>` | object | the request: `{}` for a plain trim, or `{"to_mib": N}` for a target (section 12.5) |
 
 It is not a strict body. A missing file, one above 64 KiB, and one that is not a JSON object with
 an object under `holds` read as no request. Within `holds`, an entry whose key is not a hold id or
-whose value is not an object is skipped alone, and the others still count. Keys inside an entry and
-unknown keys are ignored. The file itself is checked as in section 4.2.
+whose value is not an object is skipped alone, and the others still count. Unknown keys, inside an
+entry or elsewhere, are ignored; an entry's `to_mib` is read by its holder alone (section 12.5).
+The file itself is checked as in section 4.2.
 
 It is written only inside the section and replaced with a plain `rename` (section 11), without a
 `gen` bump: no admission reads it. A writer adds the entry of the hold it asks for and keeps the
-ids of the other holds whose names `holds/` lists (it need not keep the keys inside their entries);
-it drops the rest. An entry of a hold that has ended therefore stays until a request is written
+entries of the other holds whose names `holds/` lists as it read them, keys included; it drops the
+rest. An entry of a hold that has ended therefore stays until a request is written
 once `holds/` no longer lists it, or a reset (section 4.4); nobody reads it. A rewrite that would
 make the file larger than 64 KiB is not written. A holder reads it outside the section, for its own hold's id (section 23.1).
 
@@ -1381,6 +1383,15 @@ it at every tick after (section 23.1). It MUST NOT raise `need_mib` above the ne
 know the request ignores it. A request names one hold, and so one attempt: a restarted run (section
 24) comes back under a new hold that no request names.
 
+A request MAY carry `to_mib`, a **target** `T`. A holder whose need asked `A` is at least 1 and that
+finds a target for its own hold writes, from that tick to the attempt's end, `target_mib = T` at
+once and, as the trim rule of the implementation note below does, `need_mib = A` until the window
+of readings that rule uses for that run is full and then `need_mib = min(A, max(T, recent + m))`
+(`recent` and `m` as that rule has them), with `asked_mib` and `trimmed`. A `to_mib` above `A` is
+taken as `A`. A `to_mib` that is not an integer, or is below 1, is no target: the entry acts as a
+plain trim. A target replaces trim's formula and a run's following of what it uses; a later request
+replaces it. A holder that does not know `to_mib` ignores the key and acts on a plain trim.
+
 A holder MAY also lower `need_mib` without a request, to follow what its run uses (below). It then
 writes `asked_mib` in every rewrite and no `trimmed`. A reader of a hold, admission and the watchdog
 included, takes what it reserves by section 12.1's rule, which every client must apply.
@@ -1388,7 +1399,13 @@ included, takes what it reserves by section 12.1's rule, which every client must
 > **Implementation note.** `coreslot trim <hold-id>`, or `coreslot trim --label LABEL` for the one
 > live hold reserving memory with that label, writes the request (its exit statuses are section
 > 19's; a live hold whose body does not parse is not refused), then waits outside the section
-> (section 22) for the hold to show `trimmed` and says what the hold reserves. From the tick that
+> (section 22) for the hold to show `trimmed` and says what the hold reserves. `coreslot trim
+> <hold-id> --to SIZE` (SIZE as `--mem` reads it) writes `{"to_mib": N}` instead: inside the
+> section, after the refusals of a plain trim and the exit 0 of a hold that reserves nothing, it
+> takes `A` as the body's `asked_mib`, else its `need_mib`, and refuses a SIZE above `A` with 64,
+> writing nothing; a body that does not parse gets the request unbounded, and the holder's clamp
+> decides. It then waits for `target_mib` to show N, or the need asked when that is lower; a plain
+> trim of a hold that shows `target_mib` waits for it to go. From the tick that
 > finds the request (section 23.1) to the attempt's end, the run writes `need_mib = A` until the
 > attempt's window of readings is full and then `min(A, recent + m)`: `A` the need asked,
 > `recent` the largest reading of the window, the newest included, and `m = max(256 MiB, A / 10)`.
@@ -1801,7 +1818,7 @@ itself.
 | child's own | the command ran (`128 + signal` when killed) |
 | 130 | interrupted while waiting (`Ctrl-C`) |
 | 75 | refusal (section 14), including giving up after 3 stops (section 24); `--refusal-code` changes it for commands whose own 75 matters; `cancel`: the request was not published (no such waiting ticket, an ambiguous label, a state error, a format it does not implement, or the admission section held for longer than its bound); `start`: the request was not published, for the same reasons, while a run that does not answer within the wait is exit 0; `move`: nothing was moved, for the same reasons or because the ticket it is placed by is not waiting; `trim`: no request was written (no such live hold, a hold whose command has exited, a label that names no live hold reserving memory or several, no state directory yet, a state error, a format it does not implement, or the admission section held for longer than its bound), while a hold that reserves nothing, which has nothing to lower, and a run that does not answer within the wait are exit 0; `stop`: nothing was sent (no such live hold, a hold that is not `victim` or whose command has exited, a `pid` not known to be its run's process or a process table that cannot be read, a signal that fails because the process exited meanwhile or is not the user's, no state directory yet, a state error, or a format it does not implement); `watch`: the mode was not changed (no state directory yet, a state error, a format it does not implement, or the admission section held for longer than its bound); `quiet` and `no-stop`: nothing was marked (no live ticket or hold with that id, a state error, a format it does not implement, or the admission section held for longer than its bound), and with `--off` no such mark was found on the id or on a live hold of its ticket's run; `doctor --clear`: the record is kept because `FORMAT` is malformed or names a format it does not implement; `doctor --reset`: nothing is removed because something is live (a hold, a ticket, a client inside the admission section) |
-| 64 | usage error |
+| 64 | usage error, including `trim --to` with a SIZE above the need the hold asked (no request is written) |
 | 126 / 127 | the command is not executable / not found |
 | 70 | internal error: something other than a state error, a refusal or a usage error stopped the command from running |
 | 3 | `status`: runs fail open, because degraded mode is recorded or a state error (an unusable directory, a malformed `FORMAT` or one naming a format this client does not implement, an invalid configuration) stands; `doctor`: degraded mode is recorded and nothing else is wrong |
@@ -2364,10 +2381,11 @@ start until it exits, in both modes of section 23.6. Each tick:
    writes them once, when its command starts, before its first tick, except `victim`, which a
    do-not-stop mark of its hold holds false: the run reads the mark before every write of its hold
    and writes `victim` in each (section 23.5). For a hold that reserves
-   memory it also reads `trim.json` (section 7.13), outside the section, until it finds a request
-   for its hold; once it has, a run that acts on it writes `need_mib`, `asked_mib` and `trimmed`
-   (section 12.5) in every rewrite of the attempt, as a run that follows what it uses writes
-   `need_mib` and `asked_mib` in every rewrite.
+   memory it also reads `trim.json` (section 7.13), outside the section, at every tick, for its own
+   hold's entry, and acts on the entry it finds (section 12.5); once it has found one, a run that
+   acts on it writes `need_mib`, `asked_mib` and `trimmed`, and `target_mib` while a target holds,
+   in every rewrite of the attempt, as a run that follows what it uses writes `need_mib` and
+   `asked_mib` in every rewrite.
 2. **Samples.** It enters the section briefly (section 8; a tick that cannot enter within a short
    bound leaves its part of that period to the others) and reads `watch.json`. If the stored sample
    is at least 1.5 s old (a period less a quarter, so that runs ticking every 2 s never leave the

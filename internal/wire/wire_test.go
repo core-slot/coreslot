@@ -468,7 +468,7 @@ func TestLargestBodiesFit(t *testing.T) {
 	h := Hold{Label: lbl, PID: math.MaxInt, StartNS: math.MaxInt64, ArrivalNS: math.MaxInt64, NeedMiB: spec.MaxNeedMiB,
 		TypicalS: math.MaxInt64, Stops: math.MaxInt, FootprintMiB: spec.MaxNeedMiB, DUserNS: math.MaxInt64, DSysNS: math.MaxInt64,
 		DPageWaitNS: math.MaxInt64, NormalShare: 1, SampledNS: math.MaxInt64, Victim: true, Learned: true, ChildExited: true,
-		Container: true, AskedMiB: spec.MaxNeedMiB, Trimmed: true,
+		Container: true, AskedMiB: spec.MaxNeedMiB, Trimmed: true, TargetMiB: spec.MaxNeedMiB,
 		DockerNeedMiB: spec.MaxNeedMiB, DockerGrowthMiB: spec.MaxNeedMiB, DockerSampledNS: math.MaxInt64}
 	b, err := Encode(h)
 	if err != nil {
@@ -556,10 +556,23 @@ func TestHoldTrimKeys(t *testing.T) {
 	if back, err := DecodeHold(b); err != nil || back != h {
 		t.Errorf("a trimmed hold reads back as %+v, %v; want %+v", back, err, h)
 	}
-	for _, refused := range []Hold{{AskedMiB: -1}, {AskedMiB: spec.MaxNeedMiB + 1}} {
+	for _, refused := range []Hold{{AskedMiB: -1}, {AskedMiB: spec.MaxNeedMiB + 1}, {TargetMiB: spec.MaxNeedMiB + 1}} {
 		if b, err := Encode(refused); err == nil {
-			t.Errorf("Encode accepted asked_mib %d: %s", refused.AskedMiB, b)
+			t.Errorf("Encode accepted asked_mib %d target_mib %d: %s", refused.AskedMiB, refused.TargetMiB, b)
 		}
+	}
+	// target_mib follows trimmed and reads back; a present 0 is malformed. Mutations: read it with
+	// optional's zero → a present 0 accepted, red; leave it out of validate → the value above the
+	// bound encoded, red.
+	h.TargetMiB = 3072
+	if b, err = Encode(h); err != nil || !bytes.HasSuffix(b, []byte(`"trimmed":true,"target_mib":3072}`)) {
+		t.Fatalf("a hold with a target encodes to %s, %v", b, err)
+	}
+	if back, err := DecodeHold(b); err != nil || back != h {
+		t.Errorf("a hold with a target reads back as %+v, %v; want %+v", back, err, h)
+	}
+	if _, err := DecodeHold(bytes.Replace(b, []byte(`3072}`), []byte(`0}`), 1)); !errors.Is(err, ErrMalformed) {
+		t.Errorf("a present target_mib 0 decodes: %v; want ErrMalformed", err)
 	}
 }
 

@@ -29,6 +29,8 @@ var (
 	// ErrCommandExited is returned for a trim of a hold whose command has exited: its run is
 	// releasing it.
 	ErrCommandExited = errors.New("coreslot: the hold's command has exited")
+	// ErrAboveAsked is returned for a trim to a size above the need the hold asked.
+	ErrAboveAsked = errors.New("coreslot: above the need the hold asked")
 	// ErrNotStoppable is returned for a stop of a hold that is not a victim or whose command exited.
 	ErrNotStoppable = errors.New("coreslot: not stoppable (no victim, or its command has exited)")
 	// ErrNotOwner is returned for a stop when the hold's pid is not known to be its run's process.

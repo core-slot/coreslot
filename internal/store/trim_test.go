@@ -3,11 +3,13 @@
 package store
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"maps"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -26,7 +28,17 @@ func writeTrim(t *testing.T, dir, body string) {
 	}
 }
 
+// readTrim is the ids trim.json asks to trim.
 func readTrim(t *testing.T, s *Store) map[string]bool {
+	t.Helper()
+	got := map[string]bool{}
+	for id := range readTargets(t, s) {
+		got[id] = true
+	}
+	return got
+}
+
+func readTargets(t *testing.T, s *Store) map[string]TrimEntry {
 	t.Helper()
 	got, err := s.ReadTrim()
 	if err != nil {
@@ -83,6 +95,48 @@ func TestReadTrimLenient(t *testing.T) {
 
 func ptr(s string) *string { return &s }
 
+// An entry's to_mib is its target when it is an integer of at least 1; anything else is a plain
+// trim, and other keys beside it are ignored. Mutation: decode to_mib as a number and truncate it →
+// 1.5 reads as a target of 1, red.
+func TestReadTrimTarget(t *testing.T) {
+	for entry, want := range map[string]int64{`{"to_mib":3072}`: 3072, `{"to_mib":3072,"later":[1]}`: 3072,
+		`{}`: 0, `{"to_mib":0}`: 0, `{"to_mib":-1}`: 0, `{"to_mib":"3G"}`: 0, `{"to_mib":1.5}`: 0, `{"to_mib":null}`: 0,
+		`{"to_mib":9223372036854775808}`: 0} {
+		dir := newDir(t)
+		s := open(t, dir)
+		writeTrim(t, dir, fmt.Sprintf(`{"holds":{%q:%s}}`, trimID(1), entry))
+		if got := readTargets(t, s); !maps.Equal(got, map[string]TrimEntry{trimID(1).String(): {want}}) {
+			t.Errorf("%s: ReadTrim = %v; want target %d", entry, got, want)
+		}
+	}
+}
+
+// A request for one hold, plain or with a target, keeps another listed hold's entry as it was
+// read, keys included (compared decoded: a rewrite may compact it). Mutation: rebuild the others'
+// entries as {} → x's to_mib is lost, red.
+func TestRequestTrimKeepsOtherEntries(t *testing.T) {
+	dir := newDir(t)
+	s := open(t, dir)
+	x, y := trimID(1), trimID(2)
+	writeTrim(t, dir, fmt.Sprintf(`{"holds":{%q: {"to_mib": 3072, "later": [1]}}}`, x))
+	listed := map[string]bool{x.String(): true, y.String(): true}
+	sec := enter(t, s)
+	for to, entry := range map[int64]string{0: `{}`, 4096: `{"to_mib":4096}`} {
+		if err := sec.RequestTrim(y, listed, to); err != nil {
+			t.Fatal(err)
+		}
+		var got, want any
+		b, err := os.ReadFile(filepath.Join(dir, TrimFile))
+		if err != nil || json.Unmarshal(b, &got) != nil {
+			t.Fatalf("trim.json %q: %v", b, err)
+		}
+		_ = json.Unmarshal(fmt.Appendf(nil, `{"holds":{%q:{"to_mib":3072,"later":[1]},%q:%s}}`, x, y, entry), &want)
+		if !reflect.DeepEqual(got, want) {
+			t.Errorf("--to %d for y: trim.json %s; want %v", to, b, want)
+		}
+	}
+}
+
 // A rewrite keeps the requests of holds still listed and adds the new one; a hold no longer listed
 // loses its entry. Mutation: appending without pruning keeps b.
 func TestRequestTrimKeepsListedDropsGone(t *testing.T) {
@@ -91,7 +145,7 @@ func TestRequestTrimKeepsListedDropsGone(t *testing.T) {
 	a, b, c := trimID(1), trimID(2), trimID(3)
 	writeTrim(t, dir, fmt.Sprintf(`{"holds":{%q:{},%q:{}}}`, a, b))
 	sec := enter(t, s)
-	if err := sec.RequestTrim(c, map[string]bool{a.String(): true, c.String(): true}); err != nil {
+	if err := sec.RequestTrim(c, map[string]bool{a.String(): true, c.String(): true}, 0); err != nil {
 		t.Fatal(err)
 	}
 	want := map[string]bool{a.String(): true, c.String(): true}
@@ -115,7 +169,7 @@ func TestRequestTrimFull(t *testing.T) {
 	for n := 1; ; n++ {
 		id := trimID(n)
 		listed[id.String()] = true
-		err := sec.RequestTrim(id, listed)
+		err := sec.RequestTrim(id, listed, 0)
 		if errors.Is(err, ErrTrimFull) {
 			after, rerr := os.ReadFile(filepath.Join(dir, TrimFile))
 			if rerr != nil || string(after) != string(before) || len(after) > maxTrimBytes {
@@ -143,7 +197,7 @@ func TestRequestTrimOutsideSectionFails(t *testing.T) {
 	s := open(t, dir)
 	sec := enter(t, s)
 	sec.Leave()
-	if err := sec.RequestTrim(trimID(1), nil); !errors.Is(err, errLeft) {
+	if err := sec.RequestTrim(trimID(1), nil, 0); !errors.Is(err, errLeft) {
 		t.Errorf("RequestTrim after Leave: %v; want errLeft", err)
 	}
 	if _, err := os.Lstat(filepath.Join(dir, TrimFile)); !errors.Is(err, os.ErrNotExist) {
@@ -182,7 +236,7 @@ func TestOpenChecksTrimFile(t *testing.T) {
 func TestResetRemovesTrimFile(t *testing.T) {
 	dir := newDir(t)
 	_, sec := resetFixture(t, dir)
-	if err := sec.RequestTrim(trimID(1), nil); err != nil {
+	if err := sec.RequestTrim(trimID(1), nil, 0); err != nil {
 		t.Fatal(err)
 	}
 	if live, done, err := sec.Reset(); err != nil || !live.Empty() || done.Removed != 8 {
