@@ -1009,6 +1009,12 @@ pub(crate) mod tests {
     /// waiter waits behind the head.
     #[test]
     fn known_defect_a_stop_between_the_election_and_the_section_counts_as_watched() {
+        // Its waiter enters the section with a zero bound: alone, so that no concurrent spawn
+        // still holds the description of a section it just left.
+        let name = "engine::ticket::tests::known_defect_a_stop_between_the_election_and_the_section_counts_as_watched";
+        if !alone(name) {
+            return;
+        }
         let s = Scratch::new();
         let e = engine(&s, "");
         let _ahead = enqueue(&e, 128, 0);
