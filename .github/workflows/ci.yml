@@ -25,16 +25,11 @@ concurrency:
   # A merge to main is never canceled by a later push; superseded pull request runs are.
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
-env:
-  # Pinned tools. Bump deliberately, in a reviewed change.
-  GO_LICENSES_VERSION: v2.0.1 # github.com/google/go-licenses/v2, released 2025-09-08
-
 jobs:
-  # The Go product is the tag v0.14.0; what stays of the Go tree is the conformance suite, which
-  # runs against the Rust binary built with its test hooks. The job keeps the name and matrix of the
-  # Go test jobs it replaced, which branch protection requires by name.
-  test:
-    name: ${{ matrix.os }} / go ${{ matrix.go }}
+  # What stays of the Go tree is the conformance suite, which runs against the Rust binary built
+  # with its test hooks; and the Claude Code hook's tests, on both systems.
+  conformance:
+    name: conformance / ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 40
     permissions:
@@ -43,16 +38,13 @@ jobs:
       fail-fast: false
       matrix:
         os: [macos-latest, ubuntu-24.04, ubuntu-24.04-arm]
-        # "1.26" is go.mod's minimum; "stable" is the latest release.
-        go: ["1.26", stable]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
-          go-version: ${{ matrix.go }}
-          check-latest: true
+          go-version: stable
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.11"
@@ -81,126 +73,11 @@ jobs:
         working-directory: integrations/claude-code
         run: python3 -m unittest
 
-  # The release archives build, and the Linux binary from them runs: the same GoReleaser
-  # configuration and version the release workflow uses, without publishing anything.
-  snapshot-linux:
-    name: release snapshot (Linux)
-    runs-on: ubuntu-24.04
-    timeout-minutes: 20
-    permissions:
-      contents: read
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          fetch-depth: 0
-          persist-credentials: false
-      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
-        with:
-          go-version: stable
-      - name: Install GoReleaser, attestation verified
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: scripts/install-goreleaser.sh
-      - name: GoReleaser
-        run: goreleaser release --snapshot --clean
-      - name: The snapshot binaries carry no test hooks
-        # The release build is never the coreslot_testhooks build: no binary records a -tags
-        # setting in its build information or contains the hooks' variable prefix. Four
-        # binaries, one per target in .goreleaser.yaml, so a lost build cannot pass unchecked.
-        shell: bash
-        run: |
-          bins=(dist/coreslot_*/coreslot)
-          if [ "${#bins[@]}" -ne 4 ] || [ ! -f "${bins[0]}" ]; then
-            echo "::error::want 4 snapshot binaries, found: ${bins[*]}"
-            exit 1
-          fi
-          for bin in "${bins[@]}"; do
-            info="$(go version -m "$bin")"
-            if grep -E '^[[:space:]]+build[[:space:]]+-tags=' <<<"$info"; then
-              echo "::error::$bin was built with build tags"
-              exit 1
-            fi
-            found=0
-            grep -qa CORESLOT_TESTHOOK "$bin" || found=$?
-            if [ "$found" -ne 1 ]; then
-              echo "::error::$bin contains CORESLOT_TESTHOOK, or grep failed (status $found)"
-              exit 1
-            fi
-            echo "$bin: no build tags, no test hooks"
-          done
-      - name: The linux/amd64 snapshot binary runs
-        env:
-          # A separate budget whose path contains a space, like the default macOS one.
-          CORESLOT_STATE_DIR: ${{ runner.temp }}/coreslot state
-        run: |
-          [ "$(uname -m)" = x86_64 ] || { echo "::error::runner is $(uname -m), not x86_64"; exit 1; }
-          bin=$(ls dist/coreslot_linux_amd64*/coreslot)
-          "$bin" version
-          "$bin" doctor
-          "$bin" run --restart=yes -- true
-          "$bin" doctor
-
-  # The same for the macOS binary, the platform the snapshot cannot cover from Linux.
-  snapshot-macos:
-    name: release snapshot (macOS)
-    runs-on: macos-latest
-    timeout-minutes: 20
-    permissions:
-      contents: read
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          fetch-depth: 0
-          persist-credentials: false
-      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
-        with:
-          go-version: stable
-      - name: Install GoReleaser, attestation verified
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: scripts/install-goreleaser.sh
-      - name: GoReleaser
-        run: goreleaser release --snapshot --clean
-      - name: The snapshot binaries carry no test hooks
-        # The release build is never the coreslot_testhooks build: no binary records a -tags
-        # setting in its build information or contains the hooks' variable prefix. Four
-        # binaries, one per target in .goreleaser.yaml, so a lost build cannot pass unchecked.
-        shell: bash
-        run: |
-          bins=(dist/coreslot_*/coreslot)
-          if [ "${#bins[@]}" -ne 4 ] || [ ! -f "${bins[0]}" ]; then
-            echo "::error::want 4 snapshot binaries, found: ${bins[*]}"
-            exit 1
-          fi
-          for bin in "${bins[@]}"; do
-            info="$(go version -m "$bin")"
-            if grep -E '^[[:space:]]+build[[:space:]]+-tags=' <<<"$info"; then
-              echo "::error::$bin was built with build tags"
-              exit 1
-            fi
-            found=0
-            grep -qa CORESLOT_TESTHOOK "$bin" || found=$?
-            if [ "$found" -ne 1 ]; then
-              echo "::error::$bin contains CORESLOT_TESTHOOK, or grep failed (status $found)"
-              exit 1
-            fi
-            echo "$bin: no build tags, no test hooks"
-          done
-      - name: The darwin/arm64 snapshot binary runs
-        env:
-          # A separate budget whose path contains a space, like the default macOS one.
-          CORESLOT_STATE_DIR: ${{ runner.temp }}/coreslot state
-        run: |
-          [ "$(uname -m)" = arm64 ] || { echo "::error::runner is $(uname -m), not arm64"; exit 1; }
-          bin=$(ls dist/coreslot_darwin_arm64*/coreslot)
-          "$bin" version
-          "$bin" doctor
-          "$bin" run --restart=yes -- true
-          "$bin" doctor
-
-  # THIRD_PARTY_LICENSES.md's inventory is what go-licenses reports for both release systems.
-  licenses:
-    name: license inventory
+  # The repository's own checks: the Go that remains vets, its files keep their hygiene (no local
+  # path, no Markdown name that resolves to nothing), and THIRD_PARTY_LICENSES.md is what
+  # scripts/licenses.py prints from cargo metadata.
+  repository:
+    name: repository checks
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -212,20 +89,23 @@ jobs:
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
           go-version: stable
-      - name: Install go-licenses
-        run: go install "github.com/google/go-licenses/v2@${GO_LICENSES_VERSION}"
-      - name: THIRD_PARTY_LICENSES.md matches go-licenses report
+      - name: Toolchain from rust-toolchain.toml
         run: |
-          for os in darwin linux; do
-            GOOS=$os go-licenses report --ignore github.com/core-slot/coreslot ./... \
-              > "$RUNNER_TEMP/licenses-$os.csv"
-          done
-          sort -u "$RUNNER_TEMP"/licenses-*.csv > "$RUNNER_TEMP/licenses.csv"
-          awk '/^```csv$/ { f = 1; next } /^```$/ { f = 0 } f' THIRD_PARTY_LICENSES.md \
-            | diff -u - "$RUNNER_TEMP/licenses.csv"
+          rustup toolchain install
+          rustup show active-toolchain
+      - name: go vet
+        run: go vet -tags coreslot_testhooks ./...
+      - name: Hygiene
+        run: go test ./internal/repocheck/
+      - name: THIRD_PARTY_LICENSES.md matches scripts/licenses.py
+        run: |
+          python3 -I scripts/licenses.py > "$RUNNER_TEMP/third-party-licenses"
+          diff -u THIRD_PARTY_LICENSES.md "$RUNNER_TEMP/third-party-licenses"
 
-  # The Rust workspace: formatting, lints, tests with and without the test hooks, the release
-  # build (on Linux also the static musl build), the dependency report, and no hook in a release.
+  # The Rust workspace: formatting, lints, tests with and without the test hooks (PROTOCOL.md's
+  # contract inventory against the store's layout among them), the release build (on Linux also
+  # the static musl build), no hook in a release, a run of the binary a release ships, and the
+  # dependency report.
   rust:
     name: rust / ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
@@ -302,6 +182,19 @@ jobs:
             fi
             echo "$bin: no test hooks"
           done
+
+      - name: The release binary runs
+        env:
+          # An empty override directory whose path contains a space, like the default macOS one.
+          CORESLOT_STATE_DIR: ${{ runner.temp }}/coreslot state
+          # The build a release ships: on Linux the static musl one.
+          BIN: target/${{ matrix.musl }}/release/coreslot
+        run: |
+          mkdir -m 700 "$CORESLOT_STATE_DIR"
+          "$BIN" version
+          "$BIN" doctor
+          "$BIN" run --restart=yes --mem 64M -- true
+          "$BIN" doctor
 
       - name: Install cargo-deny, checksum verified
         # The checksum stops a replaced release asset from running in CI; its anchor is the digest

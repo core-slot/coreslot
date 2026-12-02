@@ -15,10 +15,11 @@ pub struct Stopped {
 }
 
 impl Engine {
-    /// The signal goes only to the process the listing just confirmed. It stops a stale or forged
-    /// hold from aiming the signal at another process; its anchor is the kernel's own process
-    /// listing read here immediately before the signal, which a reused pid cannot move because a
-    /// process that started later than the hold fails the start-time test.
+    /// The signal goes only to the process the listing just confirmed. It stops a stale hold,
+    /// whose run ended and whose pid another process took, from aiming the signal at that process;
+    /// its anchor is the kernel's own process listing read here immediately before the signal,
+    /// which a reused pid cannot move because a process that started later than the hold fails the
+    /// start-time test. It does not stop a forged hold, whose writer writes the start time too.
     ///
     /// Outside the section, for the live hold with the id of `hold` (its display is not read):
     /// refused unless its body marks it a victim (a do-not-stop hold is none) whose command has

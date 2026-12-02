@@ -254,7 +254,10 @@ impl Child {
         }
         let forked = io::Error::last_os_error();
         drop((report, copies, spawning));
-        let pid = Pid::from_raw(pid).ok_or(forked)?;
+        // A failed fork returns -1, which `Pid::from_raw` takes: a handle on -1 would reap any
+        // child, and its signals would reach every process the user owns.
+        let pid = (pid > 0).then(|| Pid::from_raw(pid)).flatten();
+        let pid = pid.ok_or(forked)?;
 
         let mut msg = Vec::new();
         // A read that fails leaves the child running: the handle still owns and reaps it.

@@ -42,7 +42,27 @@ fn helper() {
         Some("shield") => shield(),
         Some("burn") => burn(),
         Some("reap") => reap(),
+        Some("nofork") => nofork(),
         _ => panic!("unknown helper mode {mode:?}"),
+    }
+}
+
+/// Spawns `true` with this user limited to one process, so that its fork fails: how the spawn
+/// refused, or the pid it gave when it did not. Root is not limited, and says so.
+fn nofork() {
+    if rustix::process::geteuid().is_root() {
+        return println!("helper: root");
+    }
+    let one = rustix::process::Rlimit {
+        current: Some(1),
+        maximum: Some(1),
+    };
+    rustix::process::setrlimit(rustix::process::Resource::Nproc, one).unwrap();
+    let env = system_env();
+    match Child::spawn(&spec("true", &[], &env, &[])) {
+        Err(SpawnError::Other(e)) => println!("helper: refused {:?}", e.kind()),
+        Err(_) => println!("helper: refused otherwise"),
+        Ok(child) => println!("helper: spawned pid {}", child.pid()),
     }
 }
 
@@ -430,6 +450,17 @@ fn a_child_gets_the_inherited_mask_and_the_group_it_was_given() {
     let line =
         |own| format!("sigpipe {sigpipe} sigint {sigint} usr2 {usr2} fg false own_group {own}");
     assert_eq!(lines, [line(true), line(false)]);
+}
+
+/// A fork that fails is the spawn's error, so no handle holds pid -1: its wait would reap any
+/// child, and its signals would reach every process the user owns. The helper's fork fails on a
+/// limit of one process. Mutation: take fork's -1 as the pid (the helper spawns pid -1).
+#[test]
+fn a_failed_fork_is_the_spawns_error() {
+    let lines = through_shell("nofork", "", None);
+    if lines != ["root"] {
+        assert_eq!(lines, ["refused WouldBlock"]);
+    }
 }
 
 #[test]

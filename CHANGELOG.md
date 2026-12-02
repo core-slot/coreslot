@@ -2,11 +2,64 @@
 
 All notable changes to this project are recorded here. The format follows
 [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/), and versions follow
-[Semantic Versioning](https://semver.org/spec/v2.0.0.html) as the
-[compatibility policy](docs/compatibility.md) applies it: the module stays at `v0` until
-`v1.0.0`, which freezes the on-disk format then current and the CLI surface.
+[Semantic Versioning](https://semver.org/spec/v2.0.0.html): until `v1.0.0` a minor release may
+change anything, and this file says what it changed; `v1.0.0` freezes the on-disk format then
+current and the CLI surface.
 
 ## Unreleased
+
+## v0.15.0
+
+This release is coreslot rewritten in Rust, and it writes format 8. It does not use a format-7
+directory: its runs start unbudgeted with a notice (`--strict` refuses) until `coreslot doctor --reset`, which
+refuses while a hold or a ticket is live and otherwise recreates the directory as format 8, keeping the run log and
+the local record. Do not run 0.14.0 and 0.15.0 on one machine.
+
+### Added
+
+- `status --json` gives each running container of `docker.containers[]` its `pool`: the container's `local-ci-pool`
+  label, empty when it has none, cut to 128 bytes.
+
+### Removed
+
+- The Docker forwarder: `coreslot forward`, `~/.coreslot-fw/`, the `DOCKER_HOST` a run set for its command, the needs
+  file's `docker_forward`, and the holds' `docker_footprint_mib` and `docker_note`.
+- The wait for room in Docker Desktop's VM: the needs file's `docker_mem`, `vmwait/` and its notes, the `docker_need_mib`,
+  `docker_growth_mib` and `docker_sampled_ns` of tickets and holds, and `status`'s VM wait.
+- Docker's VM on Apple's hypervisor and the search for `podman` sockets: `status --docker` and the local record read
+  Docker Desktop's VM on Docker VMM alone.
+- The yield: a long head no longer lets short jobs go first. `yield.json`, the ticket's `typical_s`, `status --json`'s
+  `yield`, and the local record's `yielding`, `until_ns`, `yield_ended` and `short` pass go with it.
+- Options no caller used: `status --observe`, `start --label`, `start --no-wait`, `trim --label`, `watch --for`,
+  `run --independent`, `run --same-group` and `run --refusal-code`. A refusal always exits 75.
+- Configuration no machine set: the `[watch]` thresholds and waits (`yellow_points`, `red_points`, `red_samples`,
+  `gate_pages_s`, `floor`, `spacing_s`, `calm_s`, `post_kill_s`, `trim_window_s`), now fixed at their defaults,
+  `[watch] sample_log`, `[docker]` and `[platform] windows_warning`. A file that sets them reads as if it did not.
+- Outputs nobody read: `CORESLOT_GRANTED_MEM`, the local record's `containers` line, and `status --json`'s
+  `state_dir_exists`, `format_present`, `dead_holds`, `observed_s`, `section.held`, the holder's `entered_ns` and
+  `alive`, `watch.excess_points`, the tickets' `stalled`, and the `docker.reason` values `config`, `nested` and
+  `remote-host`.
+- Older formats and systems: the reset's upgrade of a format-3 to format-6 directory (a reset now keeps the run log
+  of any format), `log/watch.jsonl`, and Windows, where coreslot no longer builds.
+- The documents on a remote run's budget and on the compatibility policy (README's status paragraph says what may
+  change), the Homebrew tap, and the build for Intel Macs.
+
+### Changed
+
+- **Format 8**: format 7 without the Docker budget, the forwarder, the yield and the keys that went with them.
+- The state directory must have no permission bit for group or others; a looser one is a state error, and
+  `coreslot doctor` names the `chmod` that closes it. The entries below it keep their check.
+- A reader of the run log skips and counts a line with a value outside its range.
+- `trim.json` and `watch-mode` match their keys exactly, and a rewrite keeps the keys it does not know. A
+  `watch-mode` override has no end time: `coreslot watch config` removes it, and `watch.mode_until_ns` is 0.
+- `coreslot doctor --reset` keeps `log/` and `telemetry/` whatever the format was, and removes the `vmwait/`,
+  `yield.json` and `res/` an older format left.
+- `coreslot doctor --reset` exits 0 when it went ahead, rather than with the problems it had just removed.
+- Options are written `--name value` or `--name=value`, a boolean bare, and `--` ends them; one-dash long options and
+  Go's spellings of booleans and integers are refused. A duration is a number and a unit, `h`, `m`, `s` or `ms`, with
+  an optional fraction (`90s`, `1h30m`, `1.5s`). An error in an option or in a TOML file is the parser's own text.
+- Several messages, `status` lines and local-record fields read differently: each refusal, wait reason and size is
+  printed by one renderer.
 
 ## v0.14.0 (2026-12-01)
 
