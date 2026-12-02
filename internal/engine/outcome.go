@@ -45,14 +45,11 @@ type Outcome struct {
 	HeadroomOK                       bool
 	WatchGate                        string  // checked, stale, unknown, no_holds
 	Noted                            bool    // the ticket has its note: it fits on the host and waits for Docker's VM
-	DockerUngated                    string  // why a request with a Docker need is not gated (Grant.DockerUngated)
+	DockerUngated                    string  // why a request with a Docker need is not gated
 	YieldUntilNS                     int64   // a yielding head's deadline
 	YieldEnded                       string  // why the head's yield ended: record, deadline, clock, overrun, headship, no_taker
 	IdleWaitedS                      float64 // how long the head waited for memory outside coreslot to stop growing; 0 when it did not
 }
-
-// Admission is the outcome of the attempt that admitted the grant; zero for a grant no attempt made.
-func (g *Grant) Admission() Outcome { return g.admission }
 
 // watchGate says what the watch state could tell an attempt with holds live.
 func watchGate(ok bool, level watch.Level) string {

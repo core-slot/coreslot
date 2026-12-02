@@ -3,7 +3,6 @@ package wire
 import (
 	"bytes"
 	"encoding/json"
-	"unicode/utf8"
 )
 
 // Gen is the body of $S/gen (PROTOCOL.md section 7.8). Gen is never negative: a negative value is
@@ -23,12 +22,6 @@ type Degraded struct {
 type genJSON struct {
 	Gen          int64 `json:"gen"`
 	ReconciledNS int64 `json:"reconciled_ns"`
-}
-
-type degradedJSON struct {
-	Reason  string `json:"reason"`
-	FirstNS int64  `json:"first_ns"`
-	Count   int64  `json:"count"`
 }
 
 // DecodeGen parses a gen body under the rules of section 7.2.
@@ -75,15 +68,6 @@ func EncodeGen(g Gen) ([]byte, error) {
 		return nil, malformed("gen %d is negative", g.Gen)
 	}
 	return encodeCompact(genJSON(g))
-}
-
-// EncodeDegraded returns the degraded record's body. A reason that makes the body exceed
-// MaxBodyBytes, or that is not valid UTF-8, is refused with ErrMalformed; the caller shortens it.
-func EncodeDegraded(d Degraded) ([]byte, error) {
-	if !utf8.ValidString(d.Reason) {
-		return nil, malformed("reason is not valid UTF-8")
-	}
-	return encodeCompact(degradedJSON(d))
 }
 
 // encodeCompact writes v as compact JSON without HTML escaping and without the trailing newline,

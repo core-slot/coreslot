@@ -53,21 +53,6 @@ func descendants(root int, parents map[int]int) []int {
 	return out
 }
 
-// treeSum adds the memory read gives over root and its descendants in parents and returns the
-// times it gave, by pid: one read per process. A process that cannot be read (it exited after the
-// listing) is skipped; ok is false when not one of them could be read.
-func treeSum(root int, parents map[int]int, read func(pid int) (kib int64, t TreeTimes, ok bool)) (int64, map[int]TreeTimes, bool) {
-	var sum int64
-	times := map[int]TreeTimes{}
-	for _, pid := range descendants(root, parents) {
-		if kib, t, ok := read(pid); ok {
-			sum += kib
-			times[pid] = t
-		}
-	}
-	return sum, times, len(times) > 0
-}
-
 // Root is a tree to measure: a run's pid and the start time its hold carries, which tells a
 // reused pid (Alive).
 type Root struct {
@@ -171,34 +156,4 @@ func cgroupLimit(selfCgroup string, read func(path string) (string, error)) (mib
 		}
 	}
 	return mib, ok
-}
-
-// ContainerProgram reports whether name, a process's name, is a container client: docker,
-// docker-compose or podman, matched exactly.
-func ContainerProgram(name string) bool {
-	return name == "docker" || name == "docker-compose" || name == "podman"
-}
-
-// containerSocket reports whether p, the path a unix socket is connected to, is a container
-// engine's: its basename is docker.sock.
-func containerSocket(p string) bool { return path.Base(p) == "docker.sock" }
-
-// ContainerClient reports whether root or a descendant is named by ContainerProgram or, on macOS,
-// holds a unix socket connected to one containerSocket accepts. A process that cannot be read is
-// skipped.
-func ContainerClient(root int) bool {
-	procs, ok := Listing()
-	if !ok {
-		return false
-	}
-	parents := make(map[int]int, len(procs))
-	for pid, p := range procs {
-		parents[pid] = p.PPID
-	}
-	for _, pid := range descendants(root, parents) {
-		if ContainerProgram(procs[pid].Name) || holdsDockerSocket(pid) {
-			return true
-		}
-	}
-	return false
 }

@@ -595,42 +595,13 @@ func (g *Grant) publishHold(sec *store.Section, req spec.Request, arrivalNS, nee
 // GrantMiB is the memory the command was granted, in MiB: the need.
 func (g *Grant) GrantMiB() int64 { return g.grantMiB }
 
-// ArrivalNS is the wall clock at the run's first arrival in the queue, as its hold carries it.
-func (g *Grant) ArrivalNS() int64 {
-	g.mu.Lock()
-	defer g.mu.Unlock()
-	return g.body.ArrivalNS
-}
-
-// HoldName is the hold's file name in holds/; empty without a hold.
-func (g *Grant) HoldName() string { return g.holdName }
-
 // Files are the descriptors for a child, for exec.Cmd.ExtraFiles: the hold (fd 3), nil when there
 // is none so that fd 3 stays closed (PROTOCOL.md section 17).
 func (g *Grant) Files() []*os.File { return []*os.File{g.hold} }
 
 // Env is the CORESLOT_* environment matching Files; the caller removes every inherited context
-// variable (IsContext) before appending it (PROTOCOL.md section 17).
+// variable before appending it (PROTOCOL.md section 17).
 func (g *Grant) Env() []string { return ChildEnv(g.grantMiB, g.holdName, g.failOpen) }
-
-// UpdateHold rewrites the grant's hold body with what fn changes in it, in place and without the
-// section (store.RewriteHold); the label, pid and start time the name carries stay. It fails once
-// the grant is closed or when it has no hold.
-func (g *Grant) UpdateHold(fn func(*wire.Hold)) error {
-	g.mu.Lock()
-	defer g.mu.Unlock()
-	if g.closed || g.hold == nil {
-		return errors.New("engine: the grant holds no hold to update")
-	}
-	h := g.body
-	fn(&h)
-	h.Label, h.PID, h.StartNS = g.body.Label, g.body.PID, g.body.StartNS
-	if err := store.RewriteHold(g.hold, filepath.Join(g.e.st.Dir(), store.HoldsDir, g.holdName), h); err != nil {
-		return err
-	}
-	g.body = h
-	return nil
-}
 
 // Close closes this process's copy of the hold's descriptor; it never unlocks, so a child that
 // inherited a copy keeps the grant until it exits. Then, if it can enter the section within 2 s,

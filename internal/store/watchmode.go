@@ -35,20 +35,3 @@ func (s *Store) ReadWatchMode() (mode string, untilNS int64, ok bool, err error)
 	}
 	return f.Mode, f.UntilNS, true, nil
 }
-
-// SetWatchMode replaces this machine's override inside the section, or removes it for mode "".
-func (sec *Section) SetWatchMode(mode string, untilNS int64) error {
-	switch mode {
-	case "":
-		_, err := sec.removeEntry("", WatchModeFile)
-		return err
-	case "observe", "enforce":
-	default:
-		return errors.New("store: watch mode " + mode + ": want observe or enforce")
-	}
-	body, err := json.Marshal(watchModeFile{Mode: mode, SetNS: NowNS(), UntilNS: max(untilNS, 0)})
-	if err != nil {
-		return err
-	}
-	return sec.replaceFile(WatchModeFile, body)
-}
