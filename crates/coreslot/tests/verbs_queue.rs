@@ -713,9 +713,6 @@ fn with_unreadable(entry: &str, args: &[&str]) -> Option<String> {
 /// The reference client refused a cancel over an unreadable `queue/`, `gen` or `degraded` with
 /// 75 and the I/O error's own text: `coreslot: cancel refused: open <path>: permission denied`.
 #[test]
-#[ignore = "differs from the reference client: an unreadable queue directory, gen or degraded \
-            file should print \"open <path>: permission denied\"; the state error text prints \
-            the I/O error instead"]
 fn an_unreadable_entry_is_refused_with_the_io_error() {
     let id = "00000000000000000001-0000000002-000003";
     for (entry, args) in [
