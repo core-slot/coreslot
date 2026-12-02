@@ -16,7 +16,8 @@ of the repository is. No contributor agreement or sign-off line is needed.
   complete, and is called out in the description and in [`CHANGELOG.md`](CHANGELOG.md).
 - **No new dependencies** beyond those `Cargo.toml` names without the maintainer's agreement. A
   dependency change updates `Cargo.lock`, passes `cargo deny check` ([`deny.toml`](deny.toml)) and
-  regenerates [`THIRD_PARTY_LICENSES.md`](THIRD_PARTY_LICENSES.md).
+  regenerates [`THIRD_PARTY_LICENSES.md`](THIRD_PARTY_LICENSES.md) from `cargo metadata` with
+  `python3 -I scripts/licenses.py > THIRD_PARTY_LICENSES.md`; CI fails when the two differ.
 - **Nothing leaves the machine.** coreslot sends nothing anywhere, opens no network connection
   itself and writes nothing outside the user's state directory. The optional local record is off by
   default. `status --docker` reads the local Docker socket when asked; coreslot connects only to
@@ -46,7 +47,8 @@ cargo build --release --locked      # target/release/coreslot
 
 ## Test
 
-The checks CI runs, in the order it runs them:
+CI ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)) runs three jobs. `rust / <os>`, on
+`macos-latest`, `ubuntu-24.04` and `ubuntu-24.04-arm`, runs in this order:
 
 ```sh
 cargo fmt --check
@@ -54,12 +56,19 @@ cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo clippy --workspace --all-targets --locked --features testhooks -- -D warnings
 cargo test --workspace --locked
 cargo test --workspace --locked --features testhooks
-cargo build --release --locked      # and CI checks that the binary holds no test hook
+cargo build --release --locked      # on Linux also --target <arch>-unknown-linux-musl
 cargo-deny check bans licenses sources
-(cd integrations/claude-code && python3 -m unittest)
+cargo-deny check advisories         # a report: it does not fail the job
 ```
 
-`cargo-deny` is pinned, with its checksum, in [`.github/workflows/ci.yml`](.github/workflows/ci.yml).
+and between the build and `cargo-deny` checks that the release binary holds no test hook and runs
+its `version`, `doctor` and `run --restart=yes --mem 64M -- true`. `cargo-deny` is pinned, with its
+checksum, in the workflow. `conformance / <os>`, on the same three systems, runs
+`go vet -tags coreslot_testhooks ./conformance/...`, the suite against the hook build (below) and
+the Claude Code hook's `python3 -m unittest` in `integrations/claude-code`. `repository checks`
+runs `go vet -tags coreslot_testhooks ./...`, `go test ./internal/repocheck/` (no local path, no
+Markdown name that resolves to nothing) and compares `THIRD_PARTY_LICENSES.md` with
+`scripts/licenses.py`'s output. The Go parts need a Go toolchain.
 
 - **Test hooks.** Pause points for deterministic traces, a clock offset, machine readings and the
   other substitutes of `crates/coreslot-core/src/hooks.rs` compile only with the `testhooks`
@@ -71,7 +80,7 @@ cargo-deny check bans licenses sources
   the hooks, named by `CORESLOT_BIN`:
 
   ```sh
-  cargo build --locked --features testhooks
+  cargo build --locked -p coreslot --features testhooks
   CORESLOT_BIN="$PWD/target/debug/coreslot" go test -tags coreslot_testhooks -short ./conformance/
   ```
 
@@ -100,7 +109,11 @@ mutation that reddens each new invariant test. Add an entry in the unreleased se
 ## Releases
 
 Releases are cut by the maintainer by pushing a `v*` tag on a commit of `main` whose crate version
-it names. The release workflow refuses a tag whose commit is not on `main`, builds each archive with
-`cargo build --release --locked` on a runner of its own (macOS arm64, and Linux x86_64 and arm64 as
-static musl binaries), writes `checksums.txt`, attests the archives' build provenance in a job of
-its own, verifies both, and only then publishes the GitHub release.
+it names. The release workflow refuses a tag whose commit is not on `main` or that names another
+version, reruns CI on it, builds each archive with
+`cargo build --release --locked --target <target>` on a runner of its own (`aarch64-apple-darwin`
+on `macos-latest`, `x86_64-unknown-linux-musl` on `ubuntu-24.04`, `aarch64-unknown-linux-musl` on
+`ubuntu-24.04-arm`), checks that the binary prints `coreslot <version> (protocol formats: 8)`,
+writes `checksums.txt`, attests the archives' build provenance in a job of
+its own, verifies both, and only then publishes the GitHub release. A manual run of the workflow
+is a dry run: it does all of that but publish.

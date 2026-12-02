@@ -135,6 +135,7 @@ Written once the ticket is published; an enqueue that fails writes nothing.
 | `mem_mib` | the machine's memory |
 | `mode` | the watchdog's mode on this machine, `enforce` or `observe`: `[watch] mode`, or the override `coreslot watch` sets; absent when the configuration cannot be read |
 | `reserve_mib` | the reserve; absent likewise |
+| `nested_miss` | why an inherited `CORESLOT_HOLD` did not count: `malformed`, `not_ancestor`, `dead`, `unresolved`; absent without one |
 | `watch_config` | the watchdog's thresholds and waits, which are fixed ([`PROTOCOL.md` section 22](../PROTOCOL.md#22-timing-constants)): `yellow_points`, `red_points`, `red_samples`, `gate_pages_s`, `floor_mib`, `calm_s`, `post_kill_s`, `spacing_s`; absent likewise |
 
 ### `waiting`
