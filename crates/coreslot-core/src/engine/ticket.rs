@@ -94,7 +94,7 @@ impl Engine {
         clock: Clock,
         bound: Duration,
     ) -> Result<Ticket<'_>, Refusal> {
-        let sec = self.store().enter(bound).map_err(refused)?;
+        let sec = self.store().enter(bound)?;
         sec.reconcile().map_err(Refusal::Strict)?;
         let arrival = WallNs(clock.wall.0.max(0));
         let body = Body {
@@ -198,7 +198,7 @@ impl<'e> Ticket<'e> {
                 }
             }
             Err(Busy::Held) => {}
-            Err(b) => return Err(refused(b)),
+            Err(b) => return Err(Refusal::from(b)),
         }
         if head {
             self.backoff = (self.backoff * 2).clamp(HEAD_FIRST_BACKOFF, HEAD_MAX_BACKOFF);
@@ -451,7 +451,7 @@ impl<'e> Ticket<'e> {
         let sec = match self.engine.store().enter(Duration::ZERO) {
             Ok(sec) => sec,
             Err(Busy::Held) => return Ok(()),
-            Err(b) => return Err(refused(b)),
+            Err(b) => return Err(Refusal::from(b)),
         };
         let bumped = sec.reconcile().and_then(|_| sec.bump_gen());
         bumped.map_err(Refusal::Strict)?;
@@ -500,15 +500,6 @@ fn requested(st: &Store, e: Entry, id: &TicketId) -> Result<bool, StateError> {
     let read = (&mut f).take(limit).read_to_end(&mut body);
     read.map_err(|err| unusable(&st.path().join(e.row().name).join(&name), err))?;
     Ok(Cancel::decode(&body).is_ok())
-}
-
-/// The refusal of an entry that found no section.
-fn refused(b: Busy) -> Refusal {
-    match b {
-        Busy::Held => Refusal::SectionHeld,
-        Busy::OtherFormat(n) => Refusal::OtherFormat(n),
-        Busy::State(e) => Refusal::Strict(e),
-    }
 }
 
 fn after(t: MonoNs, d: Duration) -> MonoNs {

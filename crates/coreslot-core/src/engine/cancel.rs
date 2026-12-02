@@ -10,10 +10,11 @@ use crate::engine::report::TicketView;
 use crate::spec::{Label, TicketId, WallNs};
 use crate::store::layout::Entry;
 use crate::store::policy::unusable;
-use crate::store::section::{Busy, Section};
+use crate::store::section::Section;
 use crate::wire::files::Cancel;
 
 /// How a verb names a ticket: by its id, or by the label of the one waiting ticket that has it.
+#[derive(Clone)]
 pub enum TicketRef {
     Id(TicketId),
     Label(Label),
@@ -71,11 +72,7 @@ impl Engine {
         now: Clock,
         bound: Duration,
     ) -> Result<(Section<'_>, Vec<TicketView>), Refusal> {
-        let sec = self.store().enter(bound).map_err(|b| match b {
-            Busy::Held => Refusal::SectionHeld,
-            Busy::OtherFormat(n) => Refusal::OtherFormat(n),
-            Busy::State(e) => Refusal::Strict(e),
-        })?;
+        let sec = self.store().enter(bound)?;
         sec.reconcile().map_err(Refusal::Strict)?;
         let snap = self.snapshot(None, now).map_err(Refusal::Strict)?;
         Ok((sec, snap.tickets))
@@ -100,7 +97,7 @@ pub(crate) fn matched(queue: &[TicketView], target: &TicketRef) -> Result<Ticket
     };
     ids.sort_by_key(TicketId::format);
     match ids.as_slice() {
-        [] => Err(Refusal::NoSuchTicket),
+        [] => Err(Refusal::NoSuchTicket(target.clone())),
         [id] => Ok(*id),
         _ => Err(Refusal::Ambiguous(ids)),
     }
@@ -172,13 +169,13 @@ pub(crate) mod tests {
         );
         let label = |l: &str| TicketRef::Label(Label::new(l.as_bytes().to_vec()).unwrap());
         let ambiguous = Refusal::Ambiguous(vec![id(1), id(2)]).text();
-        let none = Refusal::NoSuchTicket.text();
+        let none = |r: &TicketRef| Refusal::NoSuchTicket(r.clone()).text();
         let rows = [
             (TicketRef::Id(id(0)), Ok(id(0))),
             (TicketRef::Id(id(0)), Ok(id(0))),
-            (TicketRef::Id(other), Err(none.clone())),
+            (TicketRef::Id(other), Err(none(&TicketRef::Id(other)))),
             (label("b"), Err(ambiguous)),
-            (label("c"), Err(none)),
+            (label("c"), Err(none(&label("c")))),
             (label("a"), Ok(id(0))),
         ];
         for (n, (target, want)) in rows.into_iter().enumerate() {
@@ -212,7 +209,7 @@ pub(crate) mod tests {
                 e.move_ticket(TicketRef::Id(id), Place::First, at(0), zero)
                     .map(drop)
             },
-            &|| e.start_now(&id, at(0), zero).map(drop),
+            &|| e.start_now(TicketRef::Id(id), at(0), zero).map(drop),
             &|| {
                 e.mark(Target(id), MarkKind::Quiet, true, at(0), zero)
                     .map(drop)

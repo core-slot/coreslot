@@ -1,11 +1,54 @@
-#![allow(unused_variables)]
+//! This machine's override of the watchdog's mode (PROTOCOL.md section 7.15).
+
+use std::time::Duration;
 
 use crate::config::Mode;
 use crate::engine::Engine;
 use crate::engine::errors::Refusal;
 
 impl Engine {
-    pub fn set_watch_mode(&self, mode: Mode) -> Result<(), Refusal> {
-        todo!()
+    /// Sets this machine's override of the watchdog's mode to `mode` in the section, entered
+    /// within `bound`, until it is set again; every reader of the mode reads it through
+    /// `Engine::config`. It bumps no `gen`. A section held for the whole bound and another format
+    /// refuse, having written nothing.
+    pub fn set_watch_mode(&self, mode: Mode, bound: Duration) -> Result<(), Refusal> {
+        let sec = self.store().enter(bound)?;
+        sec.reconcile()?;
+        Ok(sec.set_watch_mode(Some(mode))?)
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use crate::engine::ticket::tests::engine;
+    use crate::store::policy::tests::{Scratch, ok};
+    use crate::store::section::tests::{WAIT, entered};
+    use crate::wire::files::Format;
+
+    /// The override the verb writes is the mode every reader gets, over the configuration's, in
+    /// either direction, with no `gen` bump; a held section and another format refuse and leave
+    /// the mode as it was. Mutation: write no override (remove it), and the configuration's mode
+    /// is read.
+    #[test]
+    fn the_override_is_the_mode_every_reader_gets() {
+        let s = Scratch::new();
+        let e = engine(&s, "[watch]\nmode = \"observe\"\n");
+        let generation = ok(e.store().r#gen());
+        let mode = || e.config().map(|c| c.mode).map_err(|e| e.text());
+        for want in [Mode::Enforce, Mode::Observe, Mode::Enforce] {
+            e.set_watch_mode(want, WAIT).map_err(|r| r.text()).unwrap();
+            assert_eq!(mode(), Ok(want));
+        }
+        assert_eq!(ok(e.store().r#gen()).n, generation.n);
+        let sec = entered(e.store().enter(WAIT));
+        let held = e.set_watch_mode(Mode::Observe, Duration::ZERO);
+        assert!(matches!(held, Err(Refusal::SectionHeld)));
+        drop(sec);
+        std::fs::write(s.state().join("FORMAT"), Format { n: 9 }.encode()).unwrap();
+        let other = e.set_watch_mode(Mode::Observe, WAIT);
+        assert!(matches!(other, Err(Refusal::OtherFormat(9))));
+        assert_eq!(mode(), Ok(Mode::Enforce));
     }
 }

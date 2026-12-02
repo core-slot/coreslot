@@ -50,14 +50,15 @@ impl Engine {
             .filter(|t| t.name.id != id)
             .map(|t| t.order_key);
         let (first, last) = (others.clone().min(), others.max());
-        let own = key(id).ok_or(Refusal::NoSuchTicket)?;
+        let none = |r| Refusal::NoSuchTicket(TicketRef::Id(r));
+        let own = key(id).ok_or(none(id))?;
         let after = |k: u64| k.min(MAX_KEY - 1) + 1;
         let to = match place {
             Place::First => first.map_or(own, |k| k.saturating_sub(1)),
             Place::Last => last.map_or(own, after),
-            Place::Before(r) | Place::After(r) if r == id => return Err(Refusal::NoSuchTicket),
-            Place::Before(r) => key(r).ok_or(Refusal::NoSuchTicket)?.saturating_sub(1),
-            Place::After(r) => after(key(r).ok_or(Refusal::NoSuchTicket)?),
+            Place::Before(r) | Place::After(r) if r == id => return Err(none(r)),
+            Place::Before(r) => key(r).ok_or(none(r))?.saturating_sub(1),
+            Place::After(r) => after(key(r).ok_or(none(r))?),
         };
         let order_key = to.min(MAX_KEY);
         sec.write_order(&id, order_key).map_err(Refusal::Strict)?;
@@ -116,7 +117,10 @@ mod tests {
             ..a
         };
         for (t, place) in [(gone, First), (a, Before(gone)), (a, After(a))] {
-            assert!(matches!(moved(&e, t, place), Err(Refusal::NoSuchTicket)));
+            let r = moved(&e, t, place);
+            assert!(
+                matches!(r, Err(Refusal::NoSuchTicket(TicketRef::Id(g))) if g == gone || g == a)
+            );
         }
         assert_eq!(order(&e), "bac");
         assert_eq!(

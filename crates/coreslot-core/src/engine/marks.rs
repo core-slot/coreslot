@@ -52,7 +52,7 @@ impl Engine {
             || queue.iter().any(|t| t.position > 0 && t.name.id == id);
         if on {
             if !live {
-                return Err(Refusal::NoSuchTicket);
+                return Err(Refusal::NotLive(id));
             }
             let already = sec.mark(e, &id).map_err(Refusal::Strict)?;
             return Ok(Marked::Set { already });
@@ -67,7 +67,7 @@ impl Engine {
             removed += usize::from(sec.unmark(e, &id).map_err(Refusal::Strict)?);
         }
         match removed {
-            0 => Err(Refusal::NoSuchTicket),
+            0 => Err(Refusal::NoMark(id)),
             n => Ok(Marked::Removed(n)),
         }
     }
@@ -115,7 +115,7 @@ mod tests {
             ..t
         };
         for id in [dead, nothing] {
-            assert_eq!(mark(&e, id, Quiet, true), Err(Refusal::NoSuchTicket.text()));
+            assert_eq!(mark(&e, id, Quiet, true), Err(Refusal::NotLive(id).text()));
         }
         assert_eq!(ok(e.store().marks(Entry::Quiet)), [t]);
         assert_eq!(ok(e.store().marks(Entry::NoStop)), [live]);
@@ -141,7 +141,7 @@ mod tests {
         ok(sec.mark(Entry::Quiet, &other));
         drop(sec);
         assert_eq!(mark(&e, id, MarkKind::Quiet, false), Ok(Marked::Removed(1)));
-        let none = Err(Refusal::NoSuchTicket.text());
+        let none = Err(Refusal::NoMark(id).text());
         assert_eq!(mark(&e, id, MarkKind::Quiet, false), none);
         assert_eq!(ok(e.store().marks(Entry::Quiet)), [other]);
     }
