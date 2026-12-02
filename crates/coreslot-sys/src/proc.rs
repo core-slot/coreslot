@@ -6,6 +6,8 @@ pub use crate::proc_linux::*;
 pub struct ProcEntry {
     pub pid: i32,
     pub ppid: i32,
+    /// The effective uid. Only macOS's listing reads it: no reader on Linux needs it.
+    #[cfg(target_os = "macos")]
     pub uid: u32,
     pub start_ns: i64,
     pub name: [u8; 32],
