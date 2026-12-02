@@ -1144,6 +1144,60 @@ pub(crate) mod tests {
         assert_eq!(generation(&e), g0 + 1, "a gap of 11 s");
     }
 
+    /// A ticket ahead that died, or left `queue/`, with no `gen` bump is passed over at the
+    /// waiter's next election, which reads it afresh: dead by its probe, gone by its open.
+    /// Mutations: never apply the probe's liveness, and the waiter waits behind the dead ticket;
+    /// keep a gone ticket, and it waits behind the removed one.
+    #[test]
+    fn a_ticket_ahead_dead_or_gone_without_a_gen_bump_is_passed_at_the_next_election() {
+        for gone in [false, true] {
+            let s = Scratch::new();
+            let e = engine(&s, "");
+            let mut w = enqueue(&e, 128, 0);
+            let body = crate::store::publish::tests::ticket(1);
+            let (name, lock) = ok(e.store().publish_ticket(&body, 1));
+            assert_eq!(waiting(step(&mut w, 0)), (2, WaitReason::BehindTicket));
+            let path = s.state().join("queue").join(name.format());
+            // Gone: its file is removed and its lock kept; dead: its lock is dropped.
+            let kept = if gone {
+                std::fs::remove_file(path).unwrap();
+                Some(lock)
+            } else {
+                drop(lock);
+                None
+            };
+            assert_eq!(admitted(step(&mut w, 1_000)).how, How::Idle, "gone {gone}");
+            drop(kept);
+        }
+    }
+
+    /// A stopped ticket at the front, watched through the front window while a live ticket
+    /// nearer the waiter ends each election, is STALLED once that one leaves: the window read its
+    /// unchanged mtime all along. Mutation: skip the window's `lstat`, and the window watches
+    /// mtime 0, so the stopped ticket's first examination restarts its timer.
+    #[test]
+    fn the_front_window_watches_the_real_mtime() {
+        let s = Scratch::new();
+        let e = engine(&s, "");
+        let near = enqueue(&e, 128, 0);
+        let mut w = enqueue(&e, 128, 0);
+        let body = crate::store::publish::tests::ticket(1);
+        let (_stopped, _lock) = ok(e.store().publish_ticket(&body, 1));
+        let path = s.state().join("queue").join(near.name.format());
+        for ms in (0..=10).map(|s| s * 1_000) {
+            let at = std::time::UNIX_EPOCH + Duration::from_millis(1_000_000 + ms);
+            let f = std::fs::File::options().write(true).open(&path).unwrap();
+            f.set_modified(at).unwrap();
+            assert_eq!(
+                waiting(step(&mut w, ms)),
+                (3, WaitReason::BehindTicket),
+                "{ms}"
+            );
+        }
+        ok(near.withdraw());
+        assert_eq!(admitted(step(&mut w, 11_000)).how, How::Idle);
+    }
+
     /// A waiter third in the queue whose election comes round with `gen` unchanged opens `gen`
     /// and the ticket just ahead of it and nothing else, decoding no ticket; the head held back
     /// by a quiet job lists the queue once per step, inside the section, and reads the
