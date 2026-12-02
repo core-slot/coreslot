@@ -59,8 +59,8 @@ func danglingMarkdown(file, line string, files, bases map[string]bool) []string 
 // resolves (relative, from the root, bare, with an anchor) or sits in a URL is not.
 func TestMarkdownNameMatcher(t *testing.T) {
 	unbar := func(s string) string { return strings.ReplaceAll(s, "|", "") }
-	files := map[string]bool{"PROTOCOL.md": true, "docs/compatibility.md": true, "README.md": true}
-	bases := map[string]bool{"PROTOCOL.md": true, "compatibility.md": true, "README.md": true}
+	files := map[string]bool{"PROTOCOL.md": true, "docs/status-json.md": true, "README.md": true}
+	bases := map[string]bool{"PROTOCOL.md": true, "status-json.md": true, "README.md": true}
 	mustCatch := []string{
 		"see TOD|O.m|d",
 		"the x-guid|e.m|d file",
@@ -68,7 +68,7 @@ func TestMarkdownNameMatcher(t *testing.T) {
 		"`docs/arch|itecture.m|d`",
 		"see HISTOR|Y.M|D",
 		"see notes/setu|p.markdow|n",
-		"[compat](../compatibility.m|d), which climbs out of docs/ to the root",
+		"[status](../status-json.m|d), which climbs out of docs/ to the root",
 	}
 	inDocs := unbar("docs/x.m|d") // a file under docs/, for the relative links
 	for _, c := range mustCatch {
@@ -79,7 +79,7 @@ func TestMarkdownNameMatcher(t *testing.T) {
 	mustPass := []string{
 		"PROTOCOL.md section 12.2: a request above the size waits",
 		"[policy](../PROTOCOL.m|d#151-what-every-format-keeps) and `README.md`",
-		"[compat](compatibility.m|d)",
+		"[status](status-json.m|d)",
 		"README.md, https://example.com/x/NOTE|S.m|d",
 		"go 1.26.0",
 	}
