@@ -265,9 +265,11 @@ pub fn refusal(io: &mut Io, command: &str, r: &Refusal, engine: Option<&Engine>)
             });
             format!("coreslot: {text}{tail}")
         }
-        Strict(_) | OtherFormat(_) if command == "run" => {
-            format!("coreslot: {text}; refusing (--strict)")
+        // A run says "state error" before the system's error too.
+        Strict(e) if command == "run" => {
+            format!("coreslot: state error: {}; refusing (--strict)", e.text())
         }
+        OtherFormat(_) if command == "run" => format!("coreslot: {text}; refusing (--strict)"),
         Strict(_) | OtherFormat(_) | Live { .. } => refused(&text),
         SectionHeld if command == "doctor --reset" => {
             let section = read(None).map(|s| s.section).filter(|s| s.held);
@@ -608,10 +610,13 @@ observe mode switched by hand until switched back, the configuration says enforc
 75 run: coreslot: not admitted within 250ms (--timeout); refusing
 75 run: coreslot: the request was cancelled
 75 run: coreslot: state error: /s: gone; refusing (--strict)
+75 run: coreslot: state error: open /s/queue: permission denied; refusing (--strict)
 75 run: coreslot: state format 9 is not supported; run coreslot doctor --reset; refusing (--strict)
 75 run: coreslot: gave up after 3 memory stops (run HOLD-a_b)
 75 cancel: coreslot: cancel refused: state format 9 is not supported; run coreslot doctor --reset
 75 cancel: coreslot: cancel refused: state error: /s: gone
+75 cancel: coreslot: cancel refused: open /s/queue: permission denied
+75 stop: coreslot: stop refused: state error: /s is open to group or others (mode 0770)
 75 cancel: coreslot: cancel refused: the admission section stayed held for 1s; no cancel request was published
 75 quiet --off: coreslot: quiet --off refused: the admission section stayed held for 1s; nothing was changed
 75 watch: coreslot: watch refused: the admission section stayed held for 1s; the mode was not changed
@@ -635,6 +640,8 @@ observe mode switched by hand until switched back, the configuration says enforc
 75 doctor --reset: coreslot: doctor --reset refused: 1 live ticket (pid 7, a)
 75 doctor --reset: coreslot: doctor --reset refused: another client is inside the admission section
 1 doctor --reset: coreslot: doctor --reset: state error: /s: gone
+1 doctor --reset: coreslot: doctor --reset: open /s/queue: permission denied
+1 doctor --clear: coreslot: doctor --clear: open /s/gen: permission denied
 64 trim: coreslot: trim --to: want more than 0
 64 trim: coreslot: trim --to: at most the 2 GiB it asked for
 64 move: coreslot: move: a ticket cannot be moved next to itself
@@ -646,7 +653,8 @@ MOVE_USAGE
     /// with PROTOCOL.md section 19's status: 75, a usage error 64 and doctor's problem 1, through
     /// the refusal's text and exit class. Mutations: give every command cancel's tail for a
     /// held section, and the quiet row reddens; print a label without the escaper, and the label
-    /// rows redden; drop the label from an ambiguous label's text, and its rows redden.
+    /// rows redden; drop the label from an ambiguous label's text, and its rows redden; say
+    /// `state error: ` before an entry that cannot be opened, and its verb and doctor rows redden.
     #[test]
     fn each_refusal_prints_its_line_once() {
         use Refusal::*;
@@ -659,6 +667,16 @@ MOVE_USAGE
         let gone = || StateError::Unusable {
             path: b"/s".to_vec(),
             detail: "gone".into(),
+        };
+        // What the store gives for an entry it cannot open, and for a directory open to others.
+        let denied = |p: &[u8]| StateError::Io {
+            op: "open",
+            path: p.to_vec(),
+            detail: "permission denied".into(),
+        };
+        let open = || StateError::Mode {
+            path: b"/s".to_vec(),
+            mode: 0o770,
         };
         let job = |pid, l: &[u8]| LiveJob {
             pid: Pid::new(pid).unwrap(),
@@ -684,10 +702,13 @@ MOVE_USAGE
             ("run", Timeout(ms(250))),
             ("run", Cancelled),
             ("run", Strict(gone())),
+            ("run", Strict(denied(b"/s/queue"))),
             ("run", OtherFormat(9)),
             ("run", GaveUp(h())),
             ("cancel", OtherFormat(9)),
             ("cancel", Strict(gone())),
+            ("cancel", Strict(denied(b"/s/queue"))),
+            ("stop", Strict(open())),
             ("cancel", SectionHeld),
             ("quiet --off", SectionHeld),
             ("watch", SectionHeld),
@@ -720,6 +741,8 @@ MOVE_USAGE
             ("doctor --reset", live(vec![], vec![job(7, b"a")])),
             ("doctor --reset", SectionHeld),
             ("doctor --reset", DoctorState(gone())),
+            ("doctor --reset", DoctorState(denied(b"/s/queue"))),
+            ("doctor --clear", DoctorState(denied(b"/s/gen"))),
             ("trim", Usage(Misuse::TrimToZero)),
             ("trim", Usage(Misuse::TrimAboveAsked(Mib(2048)))),
             ("move", Usage(Misuse::NextToItself)),
