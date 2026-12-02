@@ -606,13 +606,15 @@ mod tests {
         }
     }
 
-    // Mutation: stop the walk at the root's children (no grandchildren), and 6 is missing.
+    // The pids come sorted, as the container check's binary search needs, here where the walk
+    // meets 7 before 5, a child of 7's lower sibling. Mutations: stop the walk at the root's
+    // children (no grandchildren), and 6 is missing; drop the sort, and 5 follows 7.
     #[test]
     fn descendants_walk_the_whole_tree() {
-        let procs: Vec<_> = [(2, 1), (3, 2), (4, 2), (5, 1), (6, 3)]
+        let procs: Vec<_> = [(2, 1), (3, 2), (4, 2), (5, 3), (6, 3), (7, 2), (8, 1)]
             .map(|(pid, ppid)| entry(pid, ppid, 0, b"x"))
             .into();
-        assert_eq!(descendants(2, &children(&procs)), [2, 3, 4, 6]);
+        assert_eq!(descendants(2, &children(&procs)), [2, 3, 4, 5, 6, 7]);
     }
 
     // A process that exited after the listing cannot be read: it is skipped, and the rest still
