@@ -453,10 +453,30 @@ pub fn choose(
         }
     }
     let floor = d.level == Level::Floor;
-    let stop = stop_list(holds, floor, short, &mut d.kept, now);
+    let (stop, kept) = round_list(d, holds, short, now);
     d.stop = stop.iter().filter_map(HoldName::format).collect();
-    (d.last_round_ns, d.observed, d.round_floor) = (Some(now), observe, floor);
+    (d.kept, d.last_round_ns, d.observed, d.round_floor) = (kept, Some(now), observe, floor);
     Ok(StopRound { stop, floor })
+}
+
+/// The holds a round at host time `now` would stop, at `d`'s level, as [`choose`] lists them,
+/// keep rule included, without starting the round: it writes nothing into `d`. `status` shows its
+/// first as the next victim.
+pub fn stop_preview(d: &Detector, holds: &[RunningHold], short: Mib, now: HostNs) -> Vec<HoldName> {
+    round_list(d, holds, short, now).0
+}
+
+/// The list of a round at `d`'s level and the keep records it would leave: the one path of
+/// [`choose`] and [`stop_preview`].
+fn round_list(
+    d: &Detector,
+    holds: &[RunningHold],
+    short: Mib,
+    now: HostNs,
+) -> (Vec<HoldName>, BTreeMap<String, Kept>) {
+    let mut kept = d.kept.clone();
+    let stop = stop_list(holds, d.level == Level::Floor, short, &mut kept, now);
+    (stop, kept)
 }
 
 /// Whether `next`, the hold a round that keeps `kept` stops in its place, alone frees `need` and at
@@ -1050,6 +1070,20 @@ mod tests {
             let holds = [near(1, 1), young(2, 2, 1, next), sized(near(3, 3), 4096)];
             assert_eq!(round(&holds, 0, false), (stop, kept));
         }
+    }
+
+    /// The preview lists what a round would, the keep included, and leaves the detector as it
+    /// was. Mutation: the preview calls `stop_list` at the floor (no keep), and lists 3, not 2.
+    #[test]
+    fn the_preview_lists_what_a_round_would_and_records_nothing() {
+        let holds = [near(1, 1), young(2, 2, 1, 512), near(3, 3)];
+        let mut d = Detector::default();
+        d.level = Level::Red;
+        let before = d.clone();
+        let preview = stop_preview(&d, &holds, Mib(100), HostNs(77));
+        assert_eq!((seqs(&preview), &d), (vec![2], &before));
+        let round = choose(&mut d, &holds, Mib(100), HostNs(77), 0, false).unwrap();
+        assert_eq!((round.stop, kept_seqs(&d.kept)), (preview, vec![3]));
     }
 
     /// Mutation: pruning by the running holds instead drops a hold that missed a tick.

@@ -1,13 +1,60 @@
-#![allow(unused_variables)]
+//! A start request (PROTOCOL.md sections 7.16 and 13.4).
+
+use std::time::Duration;
 
 use crate::engine::Engine;
+use crate::engine::cancel::TicketRef;
+use crate::engine::decide::Clock;
 use crate::engine::errors::Refusal;
 use crate::spec::TicketId;
-
-pub struct StartRequested {}
+use crate::store::layout::Entry;
 
 impl Engine {
-    pub fn start_now(&self, id: &TicketId) -> Result<StartRequested, Refusal> {
-        todo!()
+    /// Publishes a start request for the ticket `id`, as `cancel` publishes a cancel request and
+    /// with its refusals: a body the ticket's own run reads as well-formed, which on its next
+    /// step admits itself at once with a forced hold, unless a cancel request is found first.
+    pub fn start_now(&self, id: &TicketId, now: Clock, bound: Duration) -> Result<(), Refusal> {
+        self.request(Entry::Start, &TicketRef::Id(*id), now, bound)
+            .map(drop)
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::indexing_slicing)]
+mod tests {
+    use super::*;
+    use crate::engine::cancel::tests::{go, labelled, queue};
+    use crate::engine::decide::How;
+    use crate::engine::errors::Verb;
+    use crate::engine::ticket::Step;
+    use crate::engine::ticket::tests::{admitted, at, engine, step};
+    use crate::store::policy::tests::{Scratch, ok};
+    use crate::store::section::tests::WAIT;
+
+    /// A start request reaches a waiter behind the head, which never attempts admission: its
+    /// next step admits it with a forced hold, and the request goes with its ticket. A ticket
+    /// that is not in the queue, one of its pid included, is refused with nothing published.
+    /// Mutation: publish `{}` as the body, which the waiter ignores as malformed.
+    #[test]
+    fn a_start_request_admits_a_waiter_behind_the_head() {
+        let s = Scratch::new();
+        let e = engine(&s, "");
+        let _head = labelled(&e, "a", 0);
+        let mut w = labelled(&e, "b", 1000);
+        let id = queue(&e)[1].1;
+        assert!(matches!(step(&mut w, 1000), Ok(Step::Waiting(_))));
+        let gone = TicketId {
+            seq: id.seq ^ 1,
+            ..id
+        };
+        assert!(matches!(
+            e.start_now(&gone, at(1000), WAIT),
+            Err(Refusal::NoSuchTicket { verb: Verb::Start, target: TicketRef::Id(g) }) if g == gone
+        ));
+        assert_eq!(ok(e.store().names(Entry::Start)).len(), 0);
+        go(e.start_now(&id, at(1000), WAIT));
+        go(e.start_now(&id, at(1000), WAIT));
+        assert_eq!(admitted(step(&mut w, 1010)).how, How::Forced);
+        assert_eq!(ok(e.store().names(Entry::Start)).len(), 0);
     }
 }

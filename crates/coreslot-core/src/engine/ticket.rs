@@ -1,44 +1,990 @@
-#![allow(unused_variables)]
+//! A ticket's life (PROTOCOL.md sections 10, 12.1 and 13): its enqueue, its refreshes, its
+//! election once per second, its admission attempts inside the section, and its cancellation or
+//! withdrawal. The decision itself is `decide`'s: a step reads what it needs and acts on it.
 
+use std::ffi::OsString;
+use std::io::Read;
+use std::os::fd::AsFd;
 use std::time::Duration;
 
+use coreslot_sys::fs::{OpenHow, touch};
+
+use crate::config;
 use crate::engine::Engine;
-use crate::engine::decide::Clock;
+use crate::engine::confirm::{Confirm, confirm_room};
+use crate::engine::decide::{Clock, Decision, History, How, Observer, STALL_AFTER_NS, decide};
 use crate::engine::errors::Refusal;
+use crate::engine::gate::{AdmissionPath, Gate, calm_left, machine_gate};
 use crate::engine::grant::Grant;
-use crate::engine::report::{HoldView, WaitReason};
+use crate::engine::report::{Snapshot, WaitReason, hold_view, mem_view};
 use crate::errors::StateError;
+use crate::hooks::{self, point};
 use crate::memsample::Sampler;
-use crate::spec::Request;
+use crate::spec::{Mib, MonoNs, Ns, Pid, Request, TicketId, WallNs};
+use crate::store::Store;
+use crate::store::holds::LiveHold;
+use crate::store::layout::Entry;
+use crate::store::policy::{FILE_MODE, Stray, unusable};
+use crate::store::publish::TicketLock;
+use crate::store::section::{Busy, Section};
+use crate::store::side::{Job, hold_id};
+use crate::store::watch::WatchState;
+use crate::wire::bodies::{Hold, Ticket as Body};
+use crate::wire::files::Cancel;
+use crate::wire::names::{TicketName, order_key};
+use crate::wire::strict::MAX_BODY_BYTES;
 
-pub struct Ticket {}
+/// The longest a waiter goes between two refreshes of its ticket. A step refreshes once half of
+/// it has passed, and the head again before an entry that may wait once a quarter has.
+const REFRESH_EVERY: Duration = Duration::from_secs(2);
+/// How often a waiter holds the election.
+const ELECT_EVERY: Duration = Duration::from_secs(1);
+/// The head's admission retry backs off from the first up to the second.
+const HEAD_FIRST_BACKOFF: Duration = Duration::from_millis(250);
+const HEAD_MAX_BACKOFF: Duration = Duration::from_millis(500);
+/// The longest a step waits to enter the section, a quarter of `REFRESH_EVERY`, so that its
+/// waiter keeps refreshing while another client holds the section.
+const SECTION_WAIT: Duration = Duration::from_millis(500);
 
+/// A request waiting in the queue: its ticket's lock, which keeps it live, and what its waiter
+/// has observed.
+pub struct Ticket<'e> {
+    engine: &'e Engine,
+    /// `None` once the ticket left the queue.
+    lock: Option<TicketLock>,
+    name: TicketName,
+    request: Request,
+    arrival: WallNs,
+    history: History,
+    /// The clocks of the last refresh.
+    refreshed: (MonoNs, WallNs),
+    /// A refresh gap above the stall time is owed a `gen` bump.
+    need_bump: bool,
+    next_election: MonoNs,
+    backoff: Duration,
+    /// The monotonic clock of the last step, from which `due` counts.
+    stepped: MonoNs,
+    /// Why the last attempt, or the election that made none, left the ticket waiting, and the
+    /// head's expected wait when the passing rule knew it.
+    last: (WaitReason, Option<Duration>),
+}
+
+/// A ticket still waiting: its position by its last election, why its last step did not admit
+/// it, and the head's expected wait when the passing rule knew it. The holders are not listed: a
+/// caller that shows them reads `Engine::snapshot`.
 pub struct Waiting {
     pub position: u32,
     pub reason: WaitReason,
     pub expected: Option<Duration>,
-    pub holders: Vec<HoldView>,
 }
 
-pub enum Step {
-    Admitted(Grant),
+pub enum Step<'e> {
+    Admitted(Grant<'e>),
     Waiting(Waiting),
 }
 
 impl Engine {
-    pub fn enqueue(&self, req: &Request) -> Result<Ticket, Refusal> {
-        todo!()
+    /// Publishes a ticket for `req` (PROTOCOL.md section 10.1): in the section, entered within
+    /// `bound`, it reconciles when that is due, reads `clock`, publishes the ticket arriving at
+    /// `req`'s first arrival or else at the wall time read there, keeps its lock, and bumps `gen`.
+    /// A section held for the whole bound refuses, and so does another format, having published
+    /// nothing.
+    pub fn enqueue(
+        &self,
+        req: &Request,
+        clock: &mut dyn FnMut() -> Clock,
+        bound: Duration,
+    ) -> Result<Ticket<'_>, Refusal> {
+        let sec = self.store().enter(bound)?;
+        sec.reconcile().map_err(Refusal::Strict)?;
+        let clock = clock();
+        let arrival = WallNs(req.arrival.unwrap_or(clock.wall).0.max(0));
+        let body = Body {
+            label: req.label.clone(),
+            need: req.need,
+            created_ns: arrival,
+            restart: req.restart,
+        };
+        let published = self.store().publish_ticket(&body, order_key(arrival));
+        let (name, lock) = published.map_err(Refusal::Strict)?;
+        // A failed bump drops the lock: the ticket is dead at once, for reconciliation.
+        sec.bump_gen().map_err(Refusal::Strict)?;
+        Ok(Ticket {
+            engine: self,
+            lock: Some(lock),
+            name,
+            request: req.clone(),
+            arrival,
+            history: History::default(),
+            refreshed: (clock.mono, arrival),
+            need_bump: false,
+            next_election: MonoNs(0),
+            backoff: Duration::ZERO,
+            stepped: clock.mono,
+            last: (WaitReason::BehindTicket, None),
+        })
     }
 }
 
-impl Ticket {
-    pub fn step(&mut self, clock: Clock, sampler: &mut Sampler) -> Result<Step, StateError> {
-        todo!()
+impl<'e> Ticket<'e> {
+    /// One step of waiting (PROTOCOL.md section 10), reading `clock` once for its election and
+    /// again once inside the section. It refreshes the ticket when half of `REFRESH_EVERY` has
+    /// passed, bumping `gen` after a gap above the stall time, and reads the queue. A
+    /// well-formed cancel request refuses; a start request enters the section for a forced
+    /// start. Otherwise, once its election is due, it elects; a waiter behind a live ticket
+    /// without a typical run time or a container request waits a second, and any other enters
+    /// the section and attempts admission there: the head within `SECTION_WAIT`, backing off from
+    /// 0.25 s to 0.5 s while it is not admitted, a waiter that may pass it once per election, at
+    /// once. Once the ticket left the queue every step refuses as cancelled.
+    pub fn step(
+        &mut self,
+        clock: &mut dyn FnMut() -> Clock,
+        sampler: &mut Sampler,
+    ) -> Result<Step<'e>, Refusal> {
+        let now = clock();
+        self.stepped = now.mono;
+        if self.lock.is_none() {
+            return Err(Refusal::Cancelled);
+        }
+        if since(now.mono, self.refreshed.0) >= REFRESH_EVERY / 2 {
+            self.refresh(now)?;
+            if self.need_bump {
+                self.bump()?;
+            }
+        }
+        let (snap, forced) = self.queue(now)?;
+        let cancelled = snap.cancel_requests.contains(&self.name.id);
+        if !forced && !cancelled && now.mono < self.next_election {
+            return Ok(Step::Waiting(self.waiting()));
+        }
+        let obs = observer(&snap, self.name.id, &self.request, forced, None);
+        let (d, history) = decide(&snap, &obs, std::mem::take(&mut self.history));
+        self.history = history;
+        let head = !forced && self.history.position() == 1;
+        if !head && !forced {
+            self.backoff = Duration::ZERO;
+            self.next_election = after(now.mono, ELECT_EVERY);
+        }
+        match d {
+            Decision::Cancelled => return Err(self.cancelled(None)),
+            Decision::Wait(WaitReason::BehindTicket, w) => {
+                self.last = (WaitReason::BehindTicket, w);
+                return Ok(Step::Waiting(self.waiting()));
+            }
+            _ => {}
+        }
+        if head && since(now.mono, self.refreshed.0) >= REFRESH_EVERY / 4 {
+            self.refresh(now)?;
+        }
+        let busy = if head {
+            WaitReason::SectionBusy
+        } else {
+            WaitReason::BehindTicket
+        };
+        self.last = (busy, None);
+        let (st, bound) = (
+            self.engine.store(),
+            SECTION_WAIT * u32::from(head || forced),
+        );
+        let entered = if forced {
+            st.enter(bound)
+        } else {
+            st.enter_to_admit(bound)
+        };
+        match entered {
+            Ok(sec) => {
+                let inside = clock();
+                self.stepped = inside.mono;
+                if let Some(g) = self.attempt(&sec, forced, inside, sampler)? {
+                    return Ok(Step::Admitted(g));
+                }
+            }
+            Err(Busy::Held) => {}
+            Err(b) => return Err(Refusal::from(b)),
+        }
+        if head {
+            self.backoff = (self.backoff * 2).clamp(HEAD_FIRST_BACKOFF, HEAD_MAX_BACKOFF);
+            self.next_election = after(now.mono, self.backoff);
+        }
+        Ok(Step::Waiting(self.waiting()))
     }
+
+    /// How long after the last step's clock the ticket next has work due: its next election or
+    /// head attempt, or its next refresh, whichever comes first; 0 before its first step and once
+    /// it left the queue.
     pub fn due(&self) -> Duration {
-        todo!()
+        if self.lock.is_none() {
+            return Duration::ZERO;
+        }
+        let refresh = after(self.refreshed.0, REFRESH_EVERY / 2);
+        since(self.next_election.min(refresh), self.stepped)
     }
-    pub fn withdraw(self) -> Result<(), StateError> {
-        todo!()
+
+    /// Withdraws the ticket (PROTOCOL.md section 13.2): it drops the lock, so that the ticket is
+    /// dead at once, and leaves as a cancelled ticket does in a section entered at once; a held
+    /// section leaves it to reconciliation. Withdrawing a ticket that left the queue does nothing.
+    pub fn withdraw(mut self) -> Result<(), StateError> {
+        self.close()
+    }
+
+    /// The attempt in the section `sec` (PROTOCOL.md section 12.1) at `clock`: the queue read
+    /// there and, but for a forced start, the configuration, the machine and the live holds; the
+    /// decision, with the room confirmed only once it would admit where the reference client
+    /// measures; then step 7 when it admits.
+    fn attempt(
+        &mut self,
+        sec: &Section<'_>,
+        forced: bool,
+        clock: Clock,
+        sampler: &mut Sampler,
+    ) -> Result<Option<Grant<'e>>, Refusal> {
+        let (mut snap, _) = self.queue(clock)?;
+        if !forced {
+            // An invalid configuration or an unknown memory is the attempt's state error.
+            let reading = self
+                .engine
+                .config()
+                .and_then(|c| Ok((c, config::machine()?)));
+            let (cfg, m) = reading.map_err(Refusal::Strict)?;
+            let live = sec.live_holds().map_err(Refusal::Strict)?.0;
+            let quiet = self.engine.store().marks(Entry::Quiet);
+            let quiet = quiet.map_err(Refusal::Strict)?;
+            let view = |h: &LiveHold| {
+                let marked = hold_id(&h.name).is_some_and(|id| quiet.contains(&id));
+                hold_view(h, clock.wall, m.total, None, (marked, false))
+            };
+            snap.holds = live.iter().map(view).collect();
+            snap.mem = Some(mem_view(&cfg, &m, &live, clock.wall));
+            snap.live = live;
+        }
+        let watch = self.engine.store().read_watch();
+        let mut obs = observer(&snap, self.name.id, &self.request, forced, Some(&watch));
+        let (d, h) = decide_confirmed(&snap, &mut obs, &self.history, sampler);
+        self.history = h;
+        match d {
+            Decision::Cancelled => Err(self.cancelled(Some(sec))),
+            Decision::Wait(reason, w) => {
+                self.last = (reason, w);
+                Ok(None)
+            }
+            Decision::Admit(how, w) => self
+                .admit(sec, (how, w), obs.gate, watch, clock.wall)
+                .map(Some),
+        }
+    }
+
+    /// The queue as a waiter reads it at `clock`, with only a well-formed cancel request for
+    /// this ticket kept, and whether a well-formed start request names it: a malformed one is
+    /// never trusted (PROTOCOL.md section 7.2).
+    fn queue(&self, clock: Clock) -> Result<(Snapshot, bool), Refusal> {
+        let (st, id) = (self.engine.store(), self.name.id);
+        let mut snap = (self.engine.snapshot(None, clock)).map_err(Refusal::Strict)?;
+        let cancelled = requested(st, Entry::Cancel, &id).map_err(Refusal::Strict)?;
+        snap.cancel_requests.retain(|c| *c != id || cancelled);
+        let forced = requested(st, Entry::Start, &id).map_err(Refusal::Strict)?;
+        Ok((snap, forced))
+    }
+
+    /// Step 7 (PROTOCOL.md section 12.1): the start recorded for spacing when the gate asks it,
+    /// the hold published, the ticket's marks moved to it, and the ticket and its side files
+    /// removed, with a `gen` bump. The grant carries how and with which `W` it was admitted.
+    fn admit(
+        &mut self,
+        sec: &Section<'_>,
+        (how, expected): (How, Option<Duration>),
+        gate: Gate,
+        mut watch: WatchState,
+        now: WallNs,
+    ) -> Result<Grant<'e>, Refusal> {
+        if let Gate::Go {
+            record_admit: Some(at),
+        } = gate
+        {
+            watch.detector.last_admit_ns = Some(at);
+            // A start it could not record only spaces the next one less.
+            let _ = sec.write_watch(&watch);
+        }
+        let req = &self.request;
+        let pid = Pid::new(i64::from(std::process::id())).ok_or_else(|| {
+            let detail = "the process id is out of range".into();
+            Refusal::Strict(StateError::Machine { detail })
+        })?;
+        let body = Hold {
+            label: req.label.clone(),
+            pid,
+            start_ns: WallNs(now.0.max(0)),
+            arrival_ns: self.arrival,
+            need: req.need,
+            typical_s: req.typical_s,
+            stops: 0,
+            footprint: Mib(0),
+            d_user_ns: Ns(0),
+            d_sys_ns: Ns(0),
+            d_page_wait_ns: Ns(0),
+            normal_share: 0.0,
+            sampled_ns: WallNs(0),
+            victim: false,
+            learned: false,
+            child_exited: false,
+            cpu_ns: Ns(0),
+            typical_cpu_s: 0.0,
+            stall_ewma: 0.0,
+            container: false,
+            no_cpu_s: 0,
+            asked: Mib(0),
+            trimmed: false,
+            target: None,
+            forced: how == How::Forced,
+        };
+        let (name, hold) = sec.publish_hold(&body).map_err(Refusal::Strict)?;
+        // A mark lost to a state error fails open, and what stays of the ticket is dead.
+        let _ = sec.move_marks(&self.name.id, &name);
+        self.lock = None;
+        let _ = leave(sec, &self.name, Job::Admitted(&self.name.id));
+        Ok(Grant {
+            hold,
+            name,
+            how,
+            need: req.need,
+            arrival_ns: self.arrival,
+            expected,
+            engine: self.engine,
+        })
+    }
+
+    /// A cancel request found (PROTOCOL.md section 13.1): the ticket leaves as a withdrawn one,
+    /// inside `sec` when the attempt found it there.
+    fn cancelled(&mut self, sec: Option<&Section<'_>>) -> Refusal {
+        match sec {
+            Some(sec) => {
+                self.lock = None;
+                let _ = leave(sec, &self.name, Job::Withdrawn(&self.name.id));
+            }
+            None => _ = self.close(),
+        }
+        Refusal::Cancelled
+    }
+
+    /// Drops the lock, then in a section entered at once reconciles when that is due and leaves
+    /// as a withdrawn ticket; a held section or another format leaves the dead ticket behind.
+    fn close(&mut self) -> Result<(), StateError> {
+        if self.lock.take().is_none() {
+            return Ok(());
+        }
+        match self.engine.store().enter(Duration::ZERO) {
+            Ok(sec) => {
+                sec.reconcile()?;
+                leave(&sec, &self.name, Job::Withdrawn(&self.name.id))
+            }
+            Err(Busy::State(e)) => Err(e),
+            Err(_) => Ok(()),
+        }
+    }
+
+    /// Sets the ticket's mtime to now through its lock (PROTOCOL.md section 10.2), and notes a
+    /// gap since the last refresh above the stall time on either clock.
+    fn refresh(&mut self, clock: Clock) -> Result<(), Refusal> {
+        if let Some(lock) = &self.lock {
+            let queue = self.engine.store().path().join(Entry::Queue.row().name);
+            let path = queue.join(self.name.format());
+            touch(lock.as_fd()).map_err(|e| Refusal::Strict(unusable(&path, e)))?;
+        }
+        point("ticket.refreshed");
+        let (mono, wall) = self.refreshed;
+        let wall_gap = i128::from(clock.wall.0) - i128::from(wall.0);
+        let stall = Duration::from_nanos(STALL_AFTER_NS);
+        self.need_bump |= since(clock.mono, mono) > stall || wall_gap > i128::from(STALL_AFTER_NS);
+        self.refreshed = (clock.mono, clock.wall);
+        Ok(())
+    }
+
+    /// The `gen` bump a long refresh gap owes, so that every waiter rescans, in a section
+    /// entered at once; a held section leaves it to the next refresh.
+    fn bump(&mut self) -> Result<(), Refusal> {
+        let sec = match self.engine.store().enter(Duration::ZERO) {
+            Ok(sec) => sec,
+            Err(Busy::Held) => return Ok(()),
+            Err(b) => return Err(Refusal::from(b)),
+        };
+        let bumped = sec.reconcile().and_then(|_| sec.bump_gen());
+        bumped.map_err(Refusal::Strict)?;
+        self.need_bump = false;
+        Ok(())
+    }
+
+    fn waiting(&self) -> Waiting {
+        let (reason, expected) = self.last;
+        Waiting {
+            position: self.history.position(),
+            reason,
+            expected,
+        }
+    }
+}
+
+/// Removes the ticket `name`, whose lock is gone, and the side files `job`'s step removes, then
+/// bumps `gen` whatever was removed (an extra wake is harmless); the first error once all three
+/// were tried.
+fn leave(sec: &Section<'_>, name: &TicketName, job: Job<'_>) -> Result<(), StateError> {
+    let removed = sec.remove(Entry::Queue, &OsString::from(name.format()));
+    let side = sec.remove_side_files(job);
+    removed.and(side).and(sec.bump_gen())
+}
+
+/// Whether a well-formed request of `e`, a cancel or a start request, names the ticket `id`; a
+/// missing, stray or malformed one does not.
+fn requested(st: &Store, e: Entry, id: &TicketId) -> Result<bool, StateError> {
+    let name = OsString::from(id.format());
+    let how = OpenHow {
+        write: false,
+        create_excl: false,
+        append: false,
+        mode: FILE_MODE,
+    };
+    let mut f = match st.open_entry(e, &name, how) {
+        Ok(o) => o.file,
+        Err(Stray::State(err)) => return Err(err),
+        Err(_) => return Ok(false),
+    };
+    let mut body = Vec::new();
+    let limit = u64::try_from(MAX_BODY_BYTES)
+        .unwrap_or(u64::MAX)
+        .saturating_add(1);
+    let read = (&mut f).take(limit).read_to_end(&mut body);
+    read.map_err(|err| unusable(&st.path().join(e.row().name).join(&name), err))?;
+    Ok(Cancel::decode(&body).is_ok())
+}
+
+fn after(t: MonoNs, d: Duration) -> MonoNs {
+    MonoNs(t.0.saturating_add(u64::try_from(d.as_nanos()).unwrap_or(u64::MAX)))
+}
+
+fn since(now: MonoNs, then: MonoNs) -> Duration {
+    Duration::from_nanos(now.0.saturating_sub(then.0))
+}
+
+/// What `decide` reads besides the snapshot for the waiter `me` asking `req`, at the snapshot's
+/// clock. Without `watch` (outside the section) only the election is acted on, so the gate, the
+/// calm and the pressure are read with it alone.
+pub fn observer(
+    snap: &Snapshot,
+    me: TicketId,
+    req: &Request,
+    forced: bool,
+    watch: Option<&WatchState>,
+) -> Observer {
+    let now = snap.now.wall;
+    let (gate, calm, pressure) = match watch {
+        None => (Gate::Go { record_admit: None }, Duration::ZERO, None),
+        Some(w) => {
+            let mem = snap.mem.as_ref();
+            let room = mem.and_then(|m| if req.real_memory { m.real_room } else { m.room });
+            let path = match () {
+                () if forced => AdmissionPath::Forced,
+                () if snap.live.is_empty() => AdmissionPath::Idle,
+                () if req.restart => AdmissionPath::Restart {
+                    need: req.need,
+                    room,
+                },
+                () => AdmissionPath::Head,
+            };
+            (
+                machine_gate(path, w, now),
+                calm_left(w, now),
+                pressure_normal(),
+            )
+        }
+    };
+    Observer {
+        me,
+        request: req.clone(),
+        forced,
+        confirm: Confirm::NotChecked,
+        gate,
+        pressure_normal: pressure,
+        calm_left: calm,
+        in_section: watch.is_some(),
+    }
+}
+
+/// The decision for `obs` on `snap` after `history`, with the room confirmed only where the
+/// reference client measures it: once it would admit by turn, by duration or out of turn, with
+/// the memory read. The confirmation is left in `obs`.
+pub fn decide_confirmed(
+    snap: &Snapshot,
+    obs: &mut Observer,
+    history: &History,
+    sampler: &mut Sampler,
+) -> (Decision, History) {
+    let (d, h) = decide(snap, obs, history.clone());
+    let confirms = matches!(
+        d,
+        Decision::Admit(How::Turn | How::Duration | How::OutOfTurn, _)
+    );
+    match (confirms, &snap.mem) {
+        (true, Some(m)) => {
+            let (need, now) = (obs.request.need, snap.now.wall);
+            obs.confirm = confirm_room(sampler, &snap.live, need, m.reserve, now, m.total);
+            decide(snap, obs, history.clone())
+        }
+        _ => (d, h),
+    }
+}
+
+/// Whether the kernel's memory pressure level is normal: the test hook's reading `PressureLevel`
+/// first, else the kernel's (macOS: 1 normal, 2 warning, 4 critical). A level of 0, Linux's,
+/// and one that cannot be read are `None`.
+fn pressure_normal() -> Option<bool> {
+    let level = match hooks::reading("PressureLevel") {
+        Some(l) => u32::try_from(l).ok(),
+        None => coreslot_sys::host::pressure_level().ok(),
+    };
+    level.filter(|&l| l != 0).map(|l| l == 1)
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::indexing_slicing)]
+pub(crate) mod tests {
+    use std::ffi::OsString;
+
+    use super::*;
+    use crate::engine::decide::How;
+    use crate::engine::tests::paths_in;
+    use crate::memsample::HostSample;
+    use crate::spec::{HostNs, Label, Mib};
+    use crate::store::layout::Entry;
+    use crate::store::policy::tests::{Scratch, ok};
+    use crate::store::publish::HoldLock;
+    use crate::store::section::tests::{START, WAIT, alone, entered, hold};
+    use crate::store::side::hold_id;
+    use crate::store::watch::WatchState;
+    use crate::watch::{Detector, Level};
+    use crate::wire::files::Cancel;
+
+    const MS: u64 = 1_000_000;
+
+    /// An engine over a new state directory, with `config` as its configuration when not empty.
+    pub(crate) fn engine(s: &Scratch, config: &str) -> Engine {
+        let Ok(e) = Engine::with_paths(paths_in(s)) else {
+            panic!("the engine did not open");
+        };
+        if !config.is_empty() {
+            std::fs::write(&e.paths().config_file, config).unwrap();
+        }
+        e
+    }
+
+    /// The clocks `ms` milliseconds into a test.
+    pub(crate) fn at(ms: u64) -> Clock {
+        let ns = ms * MS;
+        Clock {
+            wall: WallNs(START + i64::try_from(ns).unwrap()),
+            mono: MonoNs(1_000_000 * MS + ns),
+            host: HostNs(ns),
+        }
+    }
+
+    fn request(need: u64) -> Request {
+        Request {
+            need: Mib(need),
+            label: Label::new(b"build x/y".to_vec()).unwrap(),
+            restart: false,
+            real_memory: false,
+            typical_s: 0,
+            arrival: None,
+        }
+    }
+
+    pub(crate) fn enqueue(e: &Engine, need: u64, ms: u64) -> Ticket<'_> {
+        match e.enqueue(&request(need), &mut || at(ms), WAIT) {
+            Ok(t) => t,
+            Err(r) => panic!("{}", r.text()),
+        }
+    }
+
+    pub(crate) fn step<'e>(t: &mut Ticket<'e>, ms: u64) -> Result<Step<'e>, String> {
+        t.step(&mut || at(ms), &mut Sampler::new())
+            .map_err(|r| r.text())
+    }
+
+    pub(crate) fn admitted(s: Result<Step<'_>, String>) -> Grant<'_> {
+        match s {
+            Ok(Step::Admitted(g)) => g,
+            Ok(Step::Waiting(w)) => panic!("waiting: {}", w.reason.text()),
+            Err(e) => panic!("{e}"),
+        }
+    }
+
+    fn waiting(s: Result<Step<'_>, String>) -> (u32, WaitReason) {
+        match s {
+            Ok(Step::Waiting(w)) => (w.position, w.reason),
+            Ok(Step::Admitted(g)) => panic!("admitted: {:?}", g.how),
+            Err(e) => panic!("{e}"),
+        }
+    }
+
+    /// Steps `t` whenever it is due from `from` until `to` ms, and returns each step's time and
+    /// what it found.
+    fn drive(t: &mut Ticket<'_>, from: u64, to: u64) -> Vec<(u64, (u32, WaitReason))> {
+        let (mut now, mut steps) = (from, Vec::new());
+        while now < to {
+            steps.push((now, waiting(step(t, now))));
+            now += u64::try_from(t.due().as_millis()).unwrap();
+        }
+        steps
+    }
+
+    /// Another run's live hold needing `need`, marked quiet when `quiet`, live while the returned
+    /// lock is.
+    fn other_hold(e: &Engine, need: u64, quiet: bool) -> HoldLock {
+        let sec = entered(e.store().enter(WAIT));
+        let (name, lock) = ok(sec.publish_hold(&hold(0, need)));
+        if quiet {
+            ok(sec.mark(Entry::Quiet, &hold_id(&name).unwrap()));
+        }
+        lock
+    }
+
+    /// A fresh green sample at `ms` whose yellow cleared a second before, with no start recorded
+    /// since: the next start with a hold live goes and is recorded for spacing. It returns
+    /// `watch.json` as written.
+    fn spacing_window(e: &Engine, ms: u64) -> Vec<u8> {
+        let host = HostNs(1_000_000 * MS);
+        let sample = HostSample {
+            decomp: 0,
+            swap_ins: 0,
+            psi_some_us: None,
+            swap_used: Mib(0),
+            swap_free: Mib(0),
+            vm_volume_free: None,
+            mem_available: None,
+            wall_ns: host,
+            awake_ns: MonoNs(1),
+        };
+        let detector = Detector {
+            level: Level::Green,
+            yellow_cleared_ns: Some(HostNs(host.0 - 1_000 * MS)),
+            ..Detector::default()
+        };
+        let w = WatchState {
+            sampled_ns: at(ms).wall,
+            sample: Some(sample),
+            detector,
+            ..WatchState::default()
+        };
+        ok(entered(e.store().enter(WAIT)).write_watch(&w));
+        std::fs::read(e.store().path().join("watch.json")).unwrap()
+    }
+
+    fn names(e: &Engine, d: Entry) -> Vec<OsString> {
+        ok(e.store().names(d))
+    }
+
+    fn generation(e: &Engine) -> u64 {
+        ok(e.store().r#gen()).n
+    }
+
+    /// The head with no hold live starts by the idle rule (PROTOCOL.md section 12.1 step 7): its
+    /// hold says its need and its ticket's arrival, its marks move to the hold, its ticket and
+    /// order override go, and `gen` is bumped. Released, the hold and its marks go and `gen` is
+    /// bumped again. Mutation: leave the ticket's order file behind at admission.
+    #[test]
+    fn an_idle_head_is_admitted_and_nothing_of_its_ticket_stays() {
+        if !alone("engine::ticket::tests::an_idle_head_is_admitted_and_nothing_of_its_ticket_stays")
+        {
+            return;
+        }
+        let s = Scratch::new();
+        let e = engine(&s, "");
+        let g0 = generation(&e);
+        let mut t = enqueue(&e, 384, 0);
+        assert_eq!(generation(&e), g0 + 1, "the enqueue bumps gen");
+        let id = t.name.id;
+        let sec = entered(e.store().enter(WAIT));
+        ok(sec.write_order(&id, id.order_key));
+        ok(sec.mark(Entry::Quiet, &id));
+        drop(sec);
+        let g = admitted(step(&mut t, 0));
+        assert_eq!(
+            (g.how, g.need, g.arrival_ns),
+            (How::Idle, Mib(384), at(0).wall)
+        );
+        let holds = ok(e.store().live_holds_unlocked());
+        let body = holds[0].body.as_ref().unwrap();
+        assert_eq!(
+            (body.need, body.arrival_ns, body.forced),
+            (Mib(384), at(0).wall, false)
+        );
+        assert_eq!(
+            names(&e, Entry::Queue),
+            [] as [OsString; 0],
+            "the ticket stays"
+        );
+        assert_eq!(
+            names(&e, Entry::Order),
+            [] as [OsString; 0],
+            "the override stays"
+        );
+        let moved = ok(e.store().marks(Entry::Quiet));
+        assert_eq!(
+            moved,
+            [hold_id(&g.name).unwrap()],
+            "the mark is not the hold's"
+        );
+        assert_eq!(generation(&e), g0 + 2, "the admission bumps gen");
+        ok(g.release());
+        assert_eq!(
+            names(&e, Entry::Holds),
+            [] as [OsString; 0],
+            "the hold stays"
+        );
+        assert_eq!(ok(e.store().marks(Entry::Quiet)), []);
+        assert_eq!(generation(&e), g0 + 3, "the release bumps gen");
+    }
+
+    /// A start request admits the ticket at once past a quiet job, and its hold says `forced`; a
+    /// forced start records no start for spacing, while an ordinary one with a hold live in the
+    /// same window does. Mutations: take the forced start's gate on the head's path, and its row
+    /// writes `watch.json`; record no start, and the ordinary row reddens.
+    #[test]
+    fn a_forced_start_records_no_start_for_spacing_and_an_ordinary_one_does() {
+        for forced in [true, false] {
+            let s = Scratch::new();
+            let e = engine(&s, "[memory]\nreserve = 0\n");
+            let _other = other_hold(&e, 1, forced);
+            let mut t = enqueue(&e, 1, 0);
+            let id = t.name.id;
+            let body = Cancel {
+                requested_ns: at(0).wall,
+                requester_pid: 1,
+            };
+            if forced {
+                let body = body.encode().unwrap();
+                ok(e.store().publish_request(Entry::Start, &id, &body));
+            }
+            let before = spacing_window(&e, 0);
+            let g = admitted(step(&mut t, 0));
+            let after = std::fs::read(e.store().path().join("watch.json")).unwrap();
+            let holds = ok(e.store().live_holds_unlocked());
+            let mine = holds.iter().find(|h| h.name == g.name).unwrap();
+            assert_eq!(mine.body.as_ref().map(|b| b.forced), Some(forced));
+            if forced {
+                assert_eq!(g.how, How::Forced);
+                assert!(after == before, "a forced start wrote watch.json");
+                assert_eq!(names(&e, Entry::Start), [] as [OsString; 0]);
+            } else {
+                assert_eq!(g.how, How::Turn);
+                let recorded = e.store().read_watch().detector.last_admit_ns;
+                assert_eq!(recorded, Some(HostNs(1_000_000 * MS)), "no start recorded");
+            }
+        }
+    }
+
+    /// A cancel request found on a step ends the wait as a refusal, ahead of a start request, and
+    /// a withdrawal ends it too: either removes the ticket, its cancel and start requests, its
+    /// order override and its marks, and bumps `gen` once. Mutation: remove the ticket alone.
+    #[test]
+    fn a_cancelled_or_withdrawn_ticket_leaves_nothing() {
+        if !alone("engine::ticket::tests::a_cancelled_or_withdrawn_ticket_leaves_nothing") {
+            return;
+        }
+        for cancel in [true, false] {
+            let s = Scratch::new();
+            let e = engine(&s, "");
+            let mut t = enqueue(&e, 128, 0);
+            let id = t.name.id;
+            let body = Cancel {
+                requested_ns: at(0).wall,
+                requester_pid: 1,
+            };
+            let body = body.encode().unwrap();
+            let sec = entered(e.store().enter(WAIT));
+            ok(sec.write_order(&id, 5));
+            ok(sec.mark(Entry::Quiet, &id));
+            ok(sec.mark(Entry::NoStop, &id));
+            drop(sec);
+            ok(e.store().publish_request(Entry::Start, &id, &body));
+            let g0 = generation(&e);
+            if cancel {
+                ok(e.store().publish_request(Entry::Cancel, &id, &body));
+                let refused = step(&mut t, 0).err();
+                assert_eq!(refused, Some(Refusal::Cancelled.text()));
+            } else {
+                t.withdraw().unwrap_or_else(|e| panic!("{}", e.text()));
+            }
+            let dirs = [Entry::Queue, Entry::Cancel, Entry::Start, Entry::Order];
+            for d in dirs.into_iter().chain([Entry::Quiet, Entry::NoStop]) {
+                assert_eq!(names(&e, d), [] as [OsString; 0], "{d:?}, cancel {cancel}");
+            }
+            assert_eq!(generation(&e), g0 + 1, "cancel {cancel}");
+        }
+    }
+
+    /// A waiter without a typical run time behind a live ticket, stepped when due, steps once per
+    /// second and waits behind it, second in the queue, reading no hold and entering no section:
+    /// with `holds/` unreadable it still waits, and `admit.lock` names no new entry. The election
+    /// of the next second finds the ticket ahead withdrawn and starts. Mutations: elect every 2 s;
+    /// list the holds in the election.
+    #[test]
+    fn a_waiter_behind_a_live_ticket_elects_once_per_second_and_reads_no_hold() {
+        use std::os::unix::fs::PermissionsExt;
+        let s = Scratch::new();
+        let e = engine(&s, "");
+        drop(other_hold(&e, 128, false)); // holds/ exists, its one hold dead
+        let ahead = enqueue(&e, 128, 0);
+        let mut w = enqueue(&e, 128, 0);
+        let (holds, lock) = (s.state().join("holds"), s.state().join("admit.lock"));
+        let mode = |m| std::fs::set_permissions(&holds, std::fs::Permissions::from_mode(m));
+        let entered = std::fs::read(&lock).unwrap();
+        mode(0).unwrap();
+        let steps = drive(&mut w, 0, 5_000);
+        mode(0o700).unwrap();
+        let want: Vec<_> = (0..5)
+            .map(|i| (i * 1_000, (2, WaitReason::BehindTicket)))
+            .collect();
+        assert_eq!(steps, want);
+        assert_eq!(
+            std::fs::read(&lock).unwrap(),
+            entered,
+            "a section was entered"
+        );
+        ok(ahead.withdraw());
+        assert_eq!(admitted(step(&mut w, 5_000)).how, How::Idle);
+    }
+
+    /// Known defect, kept on purpose as the reference client has it: a waiter stopped between its
+    /// election and its section counts the stop as time it watched the head. The clock moves 30 s
+    /// between the step's two readings, the head ahead never refreshed, and the waiter, watching
+    /// it for 39 s, calls it STALLED and starts. Mutation: read the clock once per step, and the
+    /// waiter waits behind the head.
+    #[test]
+    fn known_defect_a_stop_between_the_election_and_the_section_counts_as_watched() {
+        let s = Scratch::new();
+        let e = engine(&s, "");
+        let _ahead = enqueue(&e, 128, 0);
+        let req = Request {
+            typical_s: 5,
+            ..request(128)
+        };
+        let Ok(mut w) = e.enqueue(&req, &mut || at(0), WAIT) else {
+            panic!("not enqueued");
+        };
+        for ms in (0..=8).map(|s| s * 1_000) {
+            assert_eq!(
+                waiting(step(&mut w, ms)),
+                (2, WaitReason::BehindHead),
+                "{ms}"
+            );
+        }
+        let mut reads = [at(9_000), at(39_000)].into_iter().cycle();
+        let stopped = w.step(&mut || reads.next().unwrap(), &mut Sampler::new());
+        assert_eq!(admitted(stopped.map_err(|r| r.text())).how, How::Idle);
+    }
+
+    /// A malformed cancel or start request naming the ticket is ignored: it neither refuses the
+    /// waiter nor starts it past a quiet job. Mutations: trust the listed cancel request; trust
+    /// the listed start request.
+    #[test]
+    fn a_malformed_cancel_or_start_request_is_ignored() {
+        let s = Scratch::new();
+        let e = engine(&s, "");
+        let _quiet = other_hold(&e, 128, true);
+        let mut t = enqueue(&e, 128, 0);
+        for d in [Entry::Cancel, Entry::Start] {
+            ok(e.store().publish_request(d, &t.name.id, b"{}"));
+        }
+        assert_eq!(waiting(step(&mut t, 0)), (1, WaitReason::Quiet));
+    }
+
+    /// The head held back by a quiet job retries on its backoff, 0.25 s after its first attempt
+    /// and then every 0.5 s, refreshing before each entry that may wait once 0.5 s passed since
+    /// the last refresh, so no step only refreshes. Mutation: back off up to 2 s.
+    #[test]
+    fn the_head_retries_on_its_backoff() {
+        let s = Scratch::new();
+        let e = engine(&s, "");
+        let _quiet = other_hold(&e, 128, true);
+        let mut t = enqueue(&e, 128, 0);
+        let times: Vec<u64> = drive(&mut t, 0, 2_000).iter().map(|s| s.0).collect();
+        assert_eq!(times, [0, 250, 750, 1_250, 1_750]);
+        assert_eq!(waiting(step(&mut t, 2_000)), (1, WaitReason::Quiet));
+    }
+
+    /// While another client holds the section the head waits with the section busy, and an
+    /// enqueue refuses at the end of its bound having published nothing. Mutation: refuse a held
+    /// section as a timeout.
+    #[test]
+    fn a_held_section_keeps_the_head_waiting_and_refuses_an_enqueue() {
+        let s = Scratch::new();
+        let e = engine(&s, "");
+        let mut t = enqueue(&e, 128, 0);
+        let sec = entered(e.store().enter(WAIT));
+        assert_eq!(waiting(step(&mut t, 0)), (1, WaitReason::SectionBusy));
+        let bound = Duration::from_millis(300);
+        let r = e.enqueue(&request(128), &mut || at(0), bound);
+        assert!(matches!(r, Err(Refusal::SectionHeld)));
+        drop(sec);
+        assert_eq!(names(&e, Entry::Queue).len(), 1);
+    }
+
+    /// A ticket arrives at the wall clock read inside the section: A, whose caller read the clock
+    /// first, waits for the section while B enters, reads the clock and publishes; A sorts
+    /// behind B. A restart's first arrival keeps its place ahead of both. Mutations: read the
+    /// clock before entering, and A sorts ahead; ignore the first arrival, and it sorts last.
+    #[test]
+    fn a_ticket_that_entered_second_sorts_behind() {
+        let s = Scratch::new();
+        let e = engine(&s, "");
+        let reads = std::sync::atomic::AtomicU64::new(1);
+        let tick = || at(reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst) * 1_000);
+        let sec = entered(e.store().enter(WAIT));
+        let a = std::thread::scope(|sc| {
+            let a = sc.spawn(|| e.enqueue(&request(1), &mut || tick(), WAIT).map(|t| t.name));
+            std::thread::sleep(Duration::from_millis(200));
+            let (label, need) = (Label::new(b"b".to_vec()).unwrap(), Mib(1));
+            let (created_ns, restart) = (tick().wall, false);
+            let b = Body {
+                label,
+                need,
+                created_ns,
+                restart,
+            };
+            let _b = ok(e.store().publish_ticket(&b, order_key(b.created_ns)));
+            drop(sec);
+            a.join().unwrap().unwrap_or_else(|r| panic!("{}", r.text()))
+        });
+        let first = Some(at(0).wall);
+        let _c = e.enqueue(
+            &Request {
+                arrival: first,
+                ..request(1)
+            },
+            &mut || at(9_000),
+            WAIT,
+        );
+        let queue = ok(e.snapshot(None, at(9_000))).tickets;
+        let labels: Vec<&[u8]> = queue.iter().map(|t| t.label.as_bytes()).collect();
+        assert_eq!(
+            labels,
+            [&b"build x/y"[..], b"b", b"build x/y"],
+            "A {}",
+            a.format()
+        );
+    }
+
+    /// A waiter whose refresh comes more than 10 s after the last bumps `gen` once, so that every
+    /// waiter rescans. Mutation: never bump.
+    #[test]
+    fn a_refresh_after_a_long_gap_bumps_gen() {
+        let s = Scratch::new();
+        let e = engine(&s, "");
+        let _quiet = other_hold(&e, 128, true);
+        let mut t = enqueue(&e, 128, 0);
+        assert_eq!(waiting(step(&mut t, 0)), (1, WaitReason::Quiet));
+        let g0 = generation(&e);
+        assert_eq!(waiting(step(&mut t, 9_000)), (1, WaitReason::Quiet));
+        assert_eq!(generation(&e), g0, "a gap of 9 s");
+        assert_eq!(waiting(step(&mut t, 20_000)), (1, WaitReason::Quiet));
+        assert_eq!(generation(&e), g0 + 1, "a gap of 11 s");
     }
 }
