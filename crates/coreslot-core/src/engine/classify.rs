@@ -49,10 +49,7 @@ mod tests {
     use super::*;
 
     fn unusable() -> StateError {
-        StateError::Unusable {
-            path: b"/s".to_vec(),
-            detail: "gone".into(),
-        }
+        crate::errors::Op::Mkdir.at("/s".as_ref(), "gone")
     }
 
     /// Each failure of the store keeps its class as a refusal. Mutation: make a held section a
@@ -71,7 +68,7 @@ mod tests {
         .map(Refusal::text)
         .collect();
         let format = |n| format!("state format {n} is not supported; run coreslot doctor --reset");
-        let state = "state error: /s: gone".to_owned();
+        let state = "mkdir /s: gone".to_owned();
         let held = "the admission section stayed held".to_owned();
         let want = [
             state.clone(),

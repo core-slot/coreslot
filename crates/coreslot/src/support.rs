@@ -13,6 +13,7 @@ use coreslot_core::engine::decide::{Clock, Decision, History, Observer};
 use coreslot_core::engine::errors::{ExitClass, Misuse, Refusal, Verb};
 use coreslot_core::engine::report::{HoldView, SectionInfo, Snapshot, TicketView, WaitReason};
 use coreslot_core::engine::ticket::{decide_confirmed, observer};
+use coreslot_core::errors::StateError;
 use coreslot_core::hooks::realtime_offset_ns;
 use coreslot_core::memsample::Sampler;
 use coreslot_core::spec::{
@@ -56,7 +57,7 @@ pub enum Awaited {
 pub fn open_engine(io: &mut Io, command: &str, strict: bool) -> Result<Option<Engine>, ExitStatus> {
     let r = match Engine::open_read_only() {
         Ok(e) => return Ok(e),
-        Err(e) => Refusal::Strict(e),
+        Err(e) => Refusal::Strict(StateError::Unopened(Box::new(e))),
     };
     if strict {
         return Err(refusal(io, command, &r, None));
@@ -253,8 +254,11 @@ pub fn refusal(io: &mut Io, command: &str, r: &Refusal, engine: Option<&Engine>)
     let read = |sampler: Option<&mut Sampler>| engine?.snapshot(sampler, now).ok();
     let line = match r {
         Usage(Misuse::NextToItself) => format!("coreslot: {text}\n{MOVE_USAGE}"),
-        Usage(_) | Timeout(_) | Cancelled | GaveUp(_) => format!("coreslot: {text}"),
-        NotAdmittedAtOnce { container } => {
+        Usage(_) | Timeout(..) | Cancelled | GaveUp(_) => format!("coreslot: {text}"),
+        NotAdmittedAtOnce {
+            restart: Some(_), ..
+        } => format!("coreslot: {text}"),
+        NotAdmittedAtOnce { container, .. } => {
             // A container request waits on no hold, so its holders are not listed.
             let tail = read(Some(&mut Sampler::new())).map_or_else(String::new, |mut s| {
                 s.holds.retain(|_| !container);
@@ -397,9 +401,9 @@ mod tests {
     use std::time::Instant;
 
     use coreslot_core::engine::cancel::TicketRef;
-    use coreslot_core::engine::errors::{LiveJob, Misuse};
+    use coreslot_core::engine::errors::{LiveJob, Misuse, Stopped};
     use coreslot_core::engine::report::{MemView, WatchView};
-    use coreslot_core::errors::StateError;
+    use coreslot_core::errors::{Op, StateError};
     use coreslot_core::spec::Pid;
     use coreslot_core::store::format::FormatState;
     use coreslot_core::store::r#gen::Gen;
@@ -608,15 +612,25 @@ observe mode switched by hand until switched back, the configuration says enforc
 75 run: coreslot: not admitted within 1m30.5s (--timeout); refusing
 75 run: coreslot: not admitted within 1h0m0s (--timeout); refusing
 75 run: coreslot: not admitted within 250ms (--timeout); refusing
+75 run: coreslot: `make` was stopped for memory (swap room under the floor, at 1 GiB) and not restarted because of --no-wait; the whole machine ran out of memory (swap nearly full); free memory outside coreslot (close something)
+75 run: coreslot: `make` was stopped for memory (swap room under the floor, at 1 GiB) and not restarted: the run's --timeout of 5s ran out; the whole machine ran out of memory (swap nearly full); free memory outside coreslot (close something)
+75 run: coreslot: `make` was stopped for memory (red) and not restarted because of --no-wait
 75 run: coreslot: the request was cancelled
-75 run: coreslot: state error: /s: gone; refusing (--strict)
+75 run: coreslot: state error: mkdir /s: gone; refusing (--strict)
 75 run: coreslot: state error: open /s/queue: permission denied; refusing (--strict)
 75 run: coreslot: state format 9 is not supported; run coreslot doctor --reset; refusing (--strict)
 75 run: coreslot: gave up after 3 memory stops (run HOLD-a_b)
 75 cancel: coreslot: cancel refused: state format 9 is not supported; run coreslot doctor --reset
-75 cancel: coreslot: cancel refused: state error: /s: gone
+75 cancel: coreslot: cancel refused: state error: mkdir /s: gone
 75 cancel: coreslot: cancel refused: open /s/queue: permission denied
-75 stop: coreslot: stop refused: state error: /s is open to group or others (mode 0770)
+75 stop: coreslot: stop refused: state error: /s is group- or world-writable (mode 0770)
+75 cancel: coreslot: cancel refused: state error: /s/x\\ny\\x1b[31m is not a directory (----------)
+75 cancel: coreslot: cancel: no waiting ticket has the label x
+75 cancel: coreslot: cancel refused: open /s/holds: permission denied
+75 cancel: coreslot: cancel refused: coreslot state error: /s/queue is a symlink
+75 cancel: coreslot: cancel refused: rename /s/cancel/x: no space left on device
+75 move: coreslot: move refused: write /s/order/x: no space left on device
+75 quiet: coreslot: quiet refused: read /s/holds/x: input/output error
 75 cancel: coreslot: cancel refused: the admission section stayed held for 1s; no cancel request was published
 75 quiet --off: coreslot: quiet --off refused: the admission section stayed held for 1s; nothing was changed
 75 watch: coreslot: watch refused: the admission section stayed held for 1s; the mode was not changed
@@ -639,7 +653,7 @@ observe mode switched by hand until switched back, the configuration says enforc
 75 doctor --reset: coreslot: doctor --reset refused: 1 live hold (pid 4711, hold:three); 2 live tickets (pid 7, ci:o-r\\x1b[2J, pid 8)
 75 doctor --reset: coreslot: doctor --reset refused: 1 live ticket (pid 7, a)
 75 doctor --reset: coreslot: doctor --reset refused: another client is inside the admission section
-1 doctor --reset: coreslot: doctor --reset: state error: /s: gone
+1 doctor --reset: coreslot: doctor --reset: state error: mkdir /s: gone
 1 doctor --reset: coreslot: doctor --reset: open /s/queue: permission denied
 1 doctor --clear: coreslot: doctor --clear: open /s/gen: permission denied
 64 trim: coreslot: trim --to: want more than 0
@@ -664,20 +678,27 @@ MOVE_USAGE
         let (id, id2) = (id(1).unwrap(), id(2).unwrap());
         let label = |l: &[u8]| Label::new(l.to_vec()).unwrap();
         let h = || HoldName::new(WallNs(NOW), pid, 3, &label(b"a b")).unwrap();
-        let gone = || StateError::Unusable {
-            path: b"/s".to_vec(),
-            detail: "gone".into(),
-        };
+        let gone = || StateError::Unopened(Box::new(Op::Mkdir.at("/s".as_ref(), "gone")));
         // What the store gives for an entry it cannot open, and for a directory open to others.
-        let denied = |p: &[u8]| StateError::Io {
-            op: "open",
-            path: p.to_vec(),
-            detail: "permission denied".into(),
+        let denied = |p: &str| Op::Open.at(p.as_ref(), "permission denied");
+        let open = || {
+            let (path, mode) = (b"/s".to_vec(), 0o770);
+            StateError::Unopened(Box::new(StateError::Mode { path, mode }))
         };
-        let open = || StateError::Mode {
-            path: b"/s".to_vec(),
-            mode: 0o770,
+        let not_dir = || {
+            let (path, mode) = (b"/s/x\ny\x1b[31m".to_vec(), 0o100_600);
+            let e = StateError::WrongType {
+                path,
+                want_dir: true,
+                mode,
+            };
+            StateError::Unopened(Box::new(e))
         };
+        let symlink = || StateError::Symlink {
+            path: b"/s/queue".to_vec(),
+        };
+        let failed =
+            |op: Op, p: &str, errno| op.at(p.as_ref(), std::io::Error::from_raw_os_error(errno));
         let job = |pid, l: &[u8]| LiveJob {
             pid: Pid::new(pid).unwrap(),
             label: Untrusted::new(l.to_vec()),
@@ -693,22 +714,45 @@ MOVE_USAGE
             ids: vec![id, id2],
         };
         let live = |holds, tickets| Live { holds, tickets };
+        let at_once = |restart| NotAdmittedAtOnce {
+            container: false,
+            restart,
+        };
+        let floor = "swap room under the floor, at 1 GiB";
+        let stopped = |why: &str, floor| {
+            let (command, why) = ("`make`".to_owned(), why.to_owned());
+            Some(Stopped {
+                command,
+                why,
+                floor,
+            })
+        };
         let (ms, s) = (Duration::from_millis, Duration::from_secs);
         let rows = [
-            ("run", NotAdmittedAtOnce { container: false }),
-            ("run", Timeout(s(1))),
-            ("run", Timeout(ms(90_500))),
-            ("run", Timeout(s(3600))),
-            ("run", Timeout(ms(250))),
+            ("run", at_once(None)),
+            ("run", Timeout(s(1), None)),
+            ("run", Timeout(ms(90_500), None)),
+            ("run", Timeout(s(3600), None)),
+            ("run", Timeout(ms(250), None)),
+            ("run", at_once(stopped(floor, true))),
+            ("run", Timeout(s(5), stopped(floor, true))),
+            ("run", at_once(stopped("red", false))),
             ("run", Cancelled),
             ("run", Strict(gone())),
-            ("run", Strict(denied(b"/s/queue"))),
+            ("run", Strict(denied("/s/queue"))),
             ("run", OtherFormat(9)),
             ("run", GaveUp(h())),
             ("cancel", OtherFormat(9)),
             ("cancel", Strict(gone())),
-            ("cancel", Strict(denied(b"/s/queue"))),
+            ("cancel", Strict(denied("/s/queue"))),
             ("stop", Strict(open())),
+            ("cancel", Strict(not_dir())),
+            ("cancel", none(C, TicketRef::Label(label(b"x")))),
+            ("cancel", Strict(denied("/s/holds"))),
+            ("cancel", Strict(symlink())),
+            ("cancel", Strict(failed(Op::Rename, "/s/cancel/x", 28))),
+            ("move", Strict(failed(Op::Write, "/s/order/x", 28))),
+            ("quiet", Strict(failed(Op::Read, "/s/holds/x", 5))),
             ("cancel", SectionHeld),
             ("quiet --off", SectionHeld),
             ("watch", SectionHeld),
@@ -741,8 +785,8 @@ MOVE_USAGE
             ("doctor --reset", live(vec![], vec![job(7, b"a")])),
             ("doctor --reset", SectionHeld),
             ("doctor --reset", DoctorState(gone())),
-            ("doctor --reset", DoctorState(denied(b"/s/queue"))),
-            ("doctor --clear", DoctorState(denied(b"/s/gen"))),
+            ("doctor --reset", DoctorState(denied("/s/queue"))),
+            ("doctor --clear", DoctorState(denied("/s/gen"))),
             ("trim", Usage(Misuse::TrimToZero)),
             ("trim", Usage(Misuse::TrimAboveAsked(Mib(2048)))),
             ("move", Usage(Misuse::NextToItself)),

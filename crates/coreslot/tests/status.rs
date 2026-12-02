@@ -331,6 +331,38 @@ fn a_state_error_exits_3() {
     assert!(err.starts_with("coreslot: status: state error: "), "{err}");
 }
 
+/// An entry that cannot be read is the system's error on it, exit 3, as the reference client said
+/// it (`TestUnreadableStateEntryExitStatuses`). Skipped as root, who reads a mode-000 entry.
+/// Mutation: say `state error: ` before it, and every row reddens.
+#[test]
+fn an_unreadable_entry_is_the_systems_error() {
+    use std::os::unix::fs::PermissionsExt;
+    if coreslot_sys::fs::real_uid() == 0 {
+        return;
+    }
+    let s = Scratch::new("unreadable");
+    let st = ok(Store::open(&s.state()));
+    let sec = st.enter(Duration::from_secs(5)).ok().unwrap();
+    ok(sec.bump_gen());
+    drop(sec);
+    ok(st.record_degraded(b"fail-open: test"));
+    for d in ["queue", "holds"] {
+        std::fs::create_dir(s.state().join(d)).unwrap();
+    }
+    for entry in ["queue", "holds", "gen", "degraded"] {
+        let p = s.state().join(entry);
+        let mode = |m| std::fs::set_permissions(&p, PermissionsExt::from_mode(m)).unwrap();
+        mode(0o0);
+        let (code, _, err) = status(&s.state(), &[], Stdio::piped());
+        mode(0o700);
+        let want = format!(
+            "coreslot: status: open {}: permission denied; ",
+            p.display()
+        );
+        assert!(code == 3 && err.starts_with(&want), "{entry}: {code} {err}");
+    }
+}
+
 /// Where nothing has run, status says so and creates nothing; its document still carries the
 /// budget, empty. A closed stdout ends it quietly. Mutation: leave the budget out where nothing
 /// has run, and the document's `mem` is null.

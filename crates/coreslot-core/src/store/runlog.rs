@@ -11,11 +11,11 @@ use std::os::fd::AsFd;
 use coreslot_sys::fs::{OpenHow, write_once};
 use serde::Deserialize;
 
-use crate::errors::StateError;
+use crate::errors::{Op, StateError};
 use crate::spec::{Kib, Label, WallNs};
 use crate::store::Store;
 use crate::store::layout::Entry;
-use crate::store::policy::{ENTRY_CLOSED, FILE_MODE, Stray, check, unusable};
+use crate::store::policy::{ENTRY_CLOSED, FILE_MODE, Stray, check};
 use crate::store::section::Section;
 use crate::wire::escape::escape_json_line;
 
@@ -207,14 +207,14 @@ impl Store {
     pub fn append_run(&self, r: &RunRecord) -> Result<(), StateError> {
         let path = self.path.join(Entry::Log.row().name).join(RUN_LOG);
         let refused = "the run record is out of range, or does not fit 4096 bytes";
-        let line = r.line().ok_or_else(|| unusable(&path, refused))?;
+        let line = r.line().ok_or_else(|| Op::Write.at(&path, refused))?;
         let Some((f, _)) = self.open_log(RUN_LOG, true)? else {
-            return Err(unusable(&path, "removed as it was created"));
+            return Err(Op::Open.at(&path, "removed as it was created"));
         };
         match write_once(f.as_fd(), &line) {
             Ok(true) => Ok(()),
-            Ok(false) => Err(unusable(&path, "a short write")),
-            Err(e) => Err(unusable(&path, e)),
+            Ok(false) => Err(Op::Write.at(&path, "a short write")),
+            Err(e) => Err(Op::Write.at(&path, e)),
         }
     }
 
@@ -233,7 +233,7 @@ impl Store {
             let mut data = Vec::new();
             let read = f.seek(SeekFrom::Start(from));
             let read = read.and_then(|_| (&mut f).take(MAX_READ + 1).read_to_end(&mut data));
-            read.map_err(|e| unusable(&path, e))?;
+            read.map_err(|e| Op::Read.at(&path, e))?;
             let mut lines = data.split_inclusive(|&b| b == b'\n');
             if from > 0 {
                 lines.next(); // the line the bound cuts is no line
@@ -287,7 +287,7 @@ impl Section<'_> {
         let (name, old) = (OsStr::new(RUN_LOG), OsStr::new(RUN_LOG_OLD));
         let st = match d.stat_at(name) {
             Err(e) if e.kind() == NotFound => return Ok(()),
-            st => st.map_err(|e| unusable(&dir.join(name), e))?,
+            st => st.map_err(|e| Op::Lstat.at(&dir.join(name), e))?,
         };
         check(&dir.join(name), &st, false, ENTRY_CLOSED)?;
         if st.size < ROTATE_RUN_LOG_AT {
@@ -295,11 +295,11 @@ impl Section<'_> {
         }
         match d.stat_at(old) {
             Ok(st) => check(&dir.join(old), &st, false, ENTRY_CLOSED)?,
-            Err(e) if e.kind() != NotFound => return Err(unusable(&dir.join(old), e)),
+            Err(e) if e.kind() != NotFound => return Err(Op::Lstat.at(&dir.join(old), e)),
             Err(_) => {}
         }
         d.rename(name, old)
-            .map_err(|e| unusable(&dir.join(name), e))
+            .map_err(|e| Op::Rename.at(&dir.join(name), e))
     }
 }
 

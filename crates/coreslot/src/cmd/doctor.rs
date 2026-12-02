@@ -12,7 +12,7 @@ use coreslot_core::config::{self, paths::STATE_DIR_ENV};
 use coreslot_core::engine::Engine;
 use coreslot_core::engine::errors::Refusal;
 use coreslot_core::engine::report::Snapshot;
-use coreslot_core::errors::StateError;
+use coreslot_core::errors::{Op, StateError};
 use coreslot_core::memsample::{self, Reading, Sampler};
 use coreslot_core::spec::{FORMAT, Mib, Pid, ProcRoot, Untrusted, format_mib};
 use coreslot_core::store::degraded::DegradedRecord;
@@ -57,7 +57,8 @@ fn act(reset: bool, io: &mut Io) -> Result<bool, ExitStatus> {
         "doctor --clear"
     };
     let opened = Engine::open_read_only();
-    let opened = opened.map_err(|e| refusal(io, what, &Refusal::DoctorState(e), None))?;
+    let unopened = |e| Refusal::DoctorState(StateError::Unopened(Box::new(e)));
+    let opened = opened.map_err(|e| refusal(io, what, &unopened(e), None))?;
     let Some(engine) = opened else {
         // Nothing has run: there is nothing to clear or reset, and nothing to create.
         let said = match reset {
@@ -367,10 +368,7 @@ fn filesystem(dir: &Path) -> Result<(), StateError> {
     match Dir::open(&base.join(".")).and_then(|d| d.fs_kind()) {
         Ok(FsKind::Local) => Ok(()),
         Ok(FsKind::Refused(kind)) => Err(StateError::RefusedFilesystem { path, kind }),
-        Err(e) => Err(StateError::Unusable {
-            path,
-            detail: e.to_string(),
-        }),
+        Err(e) => Err(Op::Statfs.at(base, e)),
     }
 }
 
@@ -421,9 +419,9 @@ mod tests {
         assert_eq!(
             rows,
             [
-                "permissions and layout: state error: /s/it\\\\'s\\\\u{1b} is open to group or \
+                "permissions and layout: state error: /s/it's\\\\x1b is open to group or \
                  others (mode 0750); `chmod go= '/s/it'\"'\"'s\\x1b'` fixes it",
-                "permissions and layout: state error: /s/it\\\\'s\\\\u{1b}/log is open to group \
+                "permissions and layout: state error: /s/it's\\\\x1b/log is open to group \
                  or others (mode 0750)",
             ]
         );

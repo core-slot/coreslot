@@ -66,10 +66,7 @@ pub fn run(opts: &StatusOpts, io: &mut Io) -> ExitStatus {
     let (snap, paths) = match read {
         Ok(read) => read,
         Err(e) => {
-            let said = io.err(&format!(
-                "coreslot: status: state error: {}; {FAILS_OPEN}",
-                e.text()
-            ));
+            let said = io.err(&format!("coreslot: status: {}; {FAILS_OPEN}", e.error()));
             return said.err().unwrap_or(ExitStatus::Degraded);
         }
     };

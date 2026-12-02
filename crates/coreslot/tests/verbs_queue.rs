@@ -305,7 +305,7 @@ fn each_verb_refuses_a_fresh_machine_another_format_and_a_held_section() {
         ),
         (
             "cancel",
-            vec!["cancel", "--label", "x"],
+            vec!["cancel", "--label", "t"],
             "ticket is waiting",
             "no cancel request was published",
         ),
@@ -650,9 +650,6 @@ fn a_stop_signals_only_the_run_of_a_live_hold() {
 /// The reference client resolved a label without entering the section: `cancel --label x` on an
 /// existing, empty state directory refused with 75 and created nothing in it.
 #[test]
-#[ignore = "differs from the reference client: cancel by label on an existing empty state \
-            directory should create nothing; it enters the admission section, which writes \
-            FORMAT, gen and admit.lock"]
 fn a_cancel_by_label_on_an_empty_directory_creates_nothing() {
     let s = Scratch::new("empty");
     std::fs::DirBuilder::new()
@@ -669,8 +666,6 @@ fn a_cancel_by_label_on_an_empty_directory_creates_nothing() {
 /// an escape, escaped Go's way (`x\ny\x1b[31m`): a failure, on one line, with no raw control
 /// character.
 #[test]
-#[ignore = "differs from the reference client: a control character in the state directory's \
-            name should print as \\x1b; the state error prints it as \\u{1b}"]
 fn a_state_directory_named_with_controls_is_escaped_as_the_reference_client_did() {
     let s = Scratch::new("controls");
     let bad = s.0.join("x\ny\x1b[31m");
@@ -700,7 +695,11 @@ fn with_unreadable(entry: &str, args: &[&str]) -> Option<String> {
     let (_, _t) = ticket(&store, "t", 1);
     let (_, _h) = hold(&store, std::process::id(), host::wall_ns(), true, false);
     store.record_degraded(b"fail-open: test").ok().unwrap();
-    let _ = coreslot(&s.state(), &["cancel", "--label", "nobody"], &[]);
+    let _ = coreslot(
+        &s.state(),
+        &["cancel", "00000000000000000001-0000000002-000009"],
+        &[],
+    );
     let p = s.state().join(entry);
     let mode = std::fs::metadata(&p).unwrap().permissions().mode();
     std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o000)).unwrap();
@@ -735,9 +734,6 @@ fn an_unreadable_entry_is_refused_with_the_io_error() {
 /// The reference client read `holds/` for a cancel by label too: an unreadable one refused it
 /// with 75 and `coreslot: cancel refused: open <path>: permission denied`.
 #[test]
-#[ignore = "differs from the reference client: cancel by label over an unreadable holds \
-            directory should refuse with \"open <path>: permission denied\"; it never reads \
-            holds and says no waiting ticket has the label"]
 fn a_cancel_by_label_reads_the_holds() {
     let Some(got) = with_unreadable("holds", &["cancel", "--label", "x"]) else {
         return;

@@ -7,11 +7,11 @@ use std::os::unix::ffi::OsStrExt;
 
 use serde_json::{Map, Value, json};
 
-use crate::errors::StateError;
+use crate::errors::{Op, StateError};
 use crate::spec::{HoldName, Mib};
 use crate::store::Store;
 use crate::store::layout::Entry;
-use crate::store::policy::{bytes_of, unusable};
+use crate::store::policy::bytes_of;
 use crate::store::section::Section;
 
 /// A file above it reads as no request, and a rewrite that would pass it is refused.
@@ -84,7 +84,7 @@ impl Section<'_> {
         let entry = to.map_or(json!({}), |to| json!({ "to_mib": to.0 }));
         let path = self.store.path.join(Entry::TrimJson.row().name);
         let Some(id) = id_of(hold) else {
-            return Err(unusable(&path, "not a hold's name"));
+            return Err(Op::Write.at(&path, "not a hold's name"));
         };
         let file = self.store.read_object(Entry::TrimJson, MAX_TRIM_BYTES)?;
         let names = self.store.names(Entry::Holds)?;

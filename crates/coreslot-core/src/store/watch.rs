@@ -7,12 +7,11 @@ use std::ffi::OsStr;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
-use crate::errors::StateError;
+use crate::errors::{Op, StateError};
 use crate::memsample::HostSample;
 use crate::spec::{HoldName, HostNs, MAX_NEED_MIB, Mib, MonoNs, Ns, WallNs};
 use crate::store::Store;
 use crate::store::layout::Entry;
-use crate::store::policy::unusable;
 use crate::store::section::Section;
 use crate::watch::{Detector, RunningHold, Thresholds};
 
@@ -248,12 +247,9 @@ impl Section<'_> {
     /// value out of its range or a float that is not finite, or that passes 1 MiB, is not written.
     pub fn write_watch(&self, w: &WatchState) -> Result<(), StateError> {
         let path = self.store.path.join(Entry::WatchJson.row().name);
-        let body = serde_json::to_vec(&encode(w)).map_err(|e| unusable(&path, e))?;
+        let body = serde_json::to_vec(&encode(w)).map_err(|e| Op::Write.at(&path, e))?;
         if !fits(w) || body.len() > MAX_WATCH_BYTES {
-            return Err(unusable(
-                &path,
-                "a value is out of range, or the state passes 1 MiB",
-            ));
+            return Err(Op::Write.at(&path, "a value is out of range, or the state passes 1 MiB"));
         }
         self.store.replace(Entry::WatchJson, OsStr::new(""), &body)
     }

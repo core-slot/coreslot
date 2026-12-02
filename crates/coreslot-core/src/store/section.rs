@@ -11,14 +11,14 @@ use std::time::{Duration, Instant};
 
 use coreslot_sys::fs::{OpenHow, try_lock_exclusive};
 
-use crate::errors::StateError;
+use crate::errors::{Op, StateError};
 use crate::hooks::point;
 use crate::spec::{HoldName, WallNs};
 use crate::store::Store;
 use crate::store::format::FormatState;
 use crate::store::holds::OWN_TRIES;
 use crate::store::layout::Entry;
-use crate::store::policy::{ENTRY_CLOSED, FILE_MODE, Stray, check, name_matches, unusable};
+use crate::store::policy::{ENTRY_CLOSED, FILE_MODE, Stray, check, name_matches};
 use crate::store::publish::HoldLock;
 use crate::wire::admitlock::AdmitLock;
 use crate::wire::bodies::Hold;
@@ -108,13 +108,13 @@ impl Store {
         let lock = match opened {
             Ok(o) => o.file,
             Err(Stray::State(e)) => return Err(Busy::State(e)),
-            Err(_) => return Err(Busy::State(unusable(&path, "cannot be opened"))),
+            Err(_) => return Err(Busy::State(Op::Open.at(&path, "cannot be opened"))),
         };
         let deadline = Instant::now().checked_add(bound);
         let (mut backoff, mut busy) = (FIRST_BACKOFF, false);
         loop {
             let taken = try_lock_exclusive(lock.as_fd());
-            if taken.map_err(|e| Busy::State(unusable(&path, e)))? {
+            if taken.map_err(|e| Busy::State(Op::Flock.at(&path, e)))? {
                 return Ok(lock);
             }
             let left = deadline.map_or(backoff, |d| d.saturating_duration_since(Instant::now()));
@@ -140,12 +140,12 @@ impl Section<'_> {
         let entered_ns = WallNs(self.store.now_ns().0.max(0));
         let pid = i64::from(std::process::id());
         let body = AdmitLock { pid, entered_ns }.encode();
-        let body = body.map_err(|m| unusable(&path, m.0))?;
+        let body = body.map_err(|m| Op::Write.at(&path, m.0))?;
         let written = self
             .lock
             .set_len(0)
             .and_then(|()| self.lock.write_all_at(&body, 0));
-        written.map_err(|e| unusable(&path, e))
+        written.map_err(|e| Op::Write.at(&path, e))
     }
 
     /// The tickets in `queue/` in name order, which is (order key, pid, seq) order: the names
@@ -163,7 +163,7 @@ impl Section<'_> {
     pub fn publish_hold(&self, h: &Hold) -> Result<(HoldName, HoldLock), StateError> {
         let holds = self.store.path.join(Entry::Holds.row().name);
         let refused = |m: crate::wire::strict::Malformed| {
-            unusable(&holds, format!("the hold's body is refused: {}", m.0))
+            Op::Write.at(&holds, format!("the hold's body is refused: {}", m.0))
         };
         let body = h.encode_padded(0).map_err(refused)?;
         let name_of = |seq| {
@@ -172,7 +172,8 @@ impl Section<'_> {
         };
         let (name, fd) = self.store.publish_locked(Entry::Holds, name_of, &body)?;
         let parsed = HoldName::parse(name.as_bytes());
-        let parsed = parsed.ok_or_else(|| unusable(&holds, "a hold name that does not parse"))?;
+        let parsed =
+            parsed.ok_or_else(|| Op::Write.at(&holds, "a hold name that does not parse"))?;
         Ok((parsed, HoldLock { fd, name }))
     }
 
@@ -183,10 +184,7 @@ impl Section<'_> {
     pub fn remove(&self, e: Entry, name: &OsStr) -> Result<(), StateError> {
         let path = self.store.path.join(e.row().name).join(name);
         if !e.holds_strays() || !name_matches(e, name.as_bytes()) {
-            return Err(unusable(
-                &path,
-                "not an entry of a directory named for jobs",
-            ));
+            return Err(Op::Remove.at(&path, "not an entry of a directory named for jobs"));
         }
         if e.row().lock_carrying {
             return match self.store.remove_if_dead(e, name, OWN_TRIES) {
@@ -199,12 +197,12 @@ impl Section<'_> {
         };
         match d.stat_at(name) {
             Err(err) if err.kind() == NotFound => return Ok(()),
-            Err(err) => return Err(unusable(&path, err)),
+            Err(err) => return Err(Op::Lstat.at(&path, err)),
             Ok(st) if check(&path, &st, false, ENTRY_CLOSED).is_err() => return Ok(()),
             Ok(_) => {}
         }
         match d.unlink(name) {
-            Err(err) if err.kind() != NotFound => Err(unusable(&path, err)),
+            Err(err) if err.kind() != NotFound => Err(Op::Remove.at(&path, err)),
             _ => Ok(()),
         }
     }
