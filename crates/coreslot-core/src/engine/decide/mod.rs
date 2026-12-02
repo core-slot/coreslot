@@ -115,12 +115,31 @@ pub fn decide(snap: &Snapshot, me: &Observer, mut history: History) -> (Decision
         let d = attempt(snap, me, ahead, &mut history);
         return (d, history);
     }
-    let head = elect(snap, ahead, &mut history);
+    let head = elect(snap, ahead, &mut history, &mut |_, _| {});
     if !head && me.request.typical_s == 0 && !me.request.real_memory {
         return (Decision::Wait(WaitReason::BehindTicket, None), history);
     }
     let d = attempt(snap, me, ahead, &mut history.clone());
     (d, history)
+}
+
+/// What the decision for `me` on `snap` after `history` reads of the tickets beyond their names:
+/// the election's reads outside the section, the re-election's inside, each as its index in
+/// `snap.tickets` and whether its liveness is read besides its mtime. A caller that keeps the
+/// queue between listings reads these afresh before it decides.
+pub(crate) fn reads(
+    snap: &Snapshot,
+    me: TicketId,
+    history: &History,
+    in_section: bool,
+) -> Vec<(usize, bool)> {
+    let (ahead, mut h, mut out) = (ahead(snap, me), history.clone(), Vec::new());
+    let mut read = |i, live| out.push((i, live));
+    match in_section {
+        true => _ = reelect(ahead, &mut h, snap.now.mono, &mut read),
+        false => _ = elect(snap, ahead, &mut h, &mut read),
+    }
+    out
 }
 
 /// The tickets ahead of `me` in effective order (section 9), the front of the queue first. A
@@ -137,8 +156,13 @@ fn ahead(snap: &Snapshot, me: TicketId) -> &[TicketView] {
 /// The election: starts a pass, examines the tickets `ahead` from the nearest, observing each
 /// live one, up to the first that is neither dead nor STALLED, then observes the front window's
 /// tickets the examination did not reach. It forgets the tickets no longer listed, records the
-/// position, and says whether the waiter is the head.
-fn elect(snap: &Snapshot, ahead: &[TicketView], h: &mut History) -> bool {
+/// position, and says whether the waiter is the head. `read` hears of each ticket it reads.
+fn elect(
+    snap: &Snapshot,
+    ahead: &[TicketView],
+    h: &mut History,
+    read: &mut dyn FnMut(usize, bool),
+) -> bool {
     let now = snap.now.mono;
     h.forget_unless(|k| snap.tickets.iter().any(|t| key(t.name.id) == k));
     h.pass(now);
@@ -146,6 +170,7 @@ fn elect(snap: &Snapshot, ahead: &[TicketView], h: &mut History) -> bool {
     for (i, t) in ahead.iter().enumerate().rev() {
         let (k, dead) = (key(t.name.id), t.position == 0);
         stop = i;
+        read(i, true);
         if !dead {
             h.observe(k, t.refreshed_ns, now);
         }
@@ -155,7 +180,8 @@ fn elect(snap: &Snapshot, ahead: &[TicketView], h: &mut History) -> bool {
         }
         passed += 1;
     }
-    for t in ahead.iter().take(stop.min(FRONT_WINDOW)) {
+    for (i, t) in ahead.iter().enumerate().take(stop.min(FRONT_WINDOW)) {
+        read(i, false);
         h.observe(key(t.name.id), t.refreshed_ns, now);
     }
     let position = if head { 1 } else { 1 + ahead.len() - passed };
@@ -181,7 +207,7 @@ fn attempt(snap: &Snapshot, me: &Observer, ahead: &[TicketView], h: &mut History
     };
     let mut w = None;
     if (idle || !req.real_memory)
-        && let Some(head) = reelect(ahead, h, snap.now.mono)
+        && let Some(head) = reelect(ahead, h, snap.now.mono, &mut |_, _| {})
     {
         let pass;
         (pass, w) = passes(snap, me, head, room, h);
@@ -206,10 +232,19 @@ fn over(need: u64, room: i64) -> bool {
 
 /// The re-election: the first ticket `ahead`, from the front, that is neither dead nor STALLED
 /// for this observer at `now`, observing each live one it has seen before; one it has never
-/// observed, such as one published after its election, counts as live.
-fn reelect<'a>(ahead: &'a [TicketView], h: &mut History, now: MonoNs) -> Option<&'a TicketView> {
+/// observed, such as one published after its election, counts as live. `read` hears of each
+/// ticket it reads.
+fn reelect<'a>(
+    ahead: &'a [TicketView],
+    h: &mut History,
+    now: MonoNs,
+    read: &mut dyn FnMut(usize, bool),
+) -> Option<&'a TicketView> {
+    let mut i = 0;
     ahead.iter().find(|t| {
         let (k, dead) = (key(t.name.id), t.position == 0);
+        read(i, true);
+        i += 1;
         if !dead && h.seen(k) {
             h.observe(k, t.refreshed_ns, now);
         }

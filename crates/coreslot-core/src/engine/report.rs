@@ -28,7 +28,7 @@ use crate::store::holds::{LiveHold, probe};
 use crate::store::layout::Entry;
 use crate::store::policy::{FILE_MODE, Stray};
 use crate::store::side::hold_id;
-use crate::store::{Ignored, Store};
+use crate::store::{Count, Ignored, Store, count};
 use crate::watch::{Level, stop_preview};
 use crate::wire::admitlock::AdmitLock;
 use crate::wire::bodies::{Hold, Ticket};
@@ -307,12 +307,53 @@ struct Queued {
     dead: bool,
 }
 
-const READ: OpenHow = OpenHow {
+pub(crate) const READ: OpenHow = OpenHow {
     write: false,
     create_excl: false,
     append: false,
     mode: FILE_MODE,
 };
+
+impl Snapshot {
+    /// A waiter's view at `now`: the queue alone, its tickets added by the caller, with the cancel
+    /// requests it found. It read nothing else, so the rest is an empty directory's, and a
+    /// ticket's position says only whether it is dead.
+    pub(crate) fn queue_only(cancel_requests: Vec<TicketId>, now: Clock) -> Snapshot {
+        let watch = WatchView {
+            level: Level::default(),
+            excess: 0.0,
+            sampled_ns: WallNs(0),
+            fresh: false,
+            mode: Mode::default(),
+            configured: None,
+            enforce_round_live: false,
+            next_victim: None,
+            learning: 0,
+        };
+        Snapshot {
+            format: FormatState::Ours,
+            r#gen: Gen {
+                n: 0,
+                reconciled_ns: WallNs(0),
+            },
+            section: SectionInfo {
+                held: false,
+                recorded: None,
+            },
+            mem: None,
+            watch,
+            holds: Vec::new(),
+            live: Vec::new(),
+            tickets: Vec::new(),
+            cancel_requests,
+            start_requests: Vec::new(),
+            degraded: None,
+            ignored: Ignored::default(),
+            config_error: None,
+            now,
+        }
+    }
+}
 
 impl Engine {
     /// The state directory at `now`, read outside the admission section so that it works while
@@ -328,6 +369,7 @@ impl Engine {
         mut sampler: Option<&mut Sampler>,
         now: Clock,
     ) -> Result<Snapshot, StateError> {
+        count(Count::Listing);
         let (st, full) = (self.store(), sampler.is_some());
         let (format, r#gen) = (st.read_format(), st.r#gen()?);
         let cfg = self.config();
@@ -481,6 +523,7 @@ fn queue(st: &Store, malformed: &mut usize) -> Result<Vec<Queued>, StateError> {
         let Some((body, refreshed_ns, dead)) = read_entry(st, Entry::Queue, &file, true)? else {
             continue;
         };
+        count(Count::Decode);
         match Ticket::decode(&body) {
             Ok(body) => out.push(Queued {
                 name,
@@ -512,7 +555,7 @@ fn starts(st: &Store) -> Result<Vec<StartRequest>, StateError> {
 /// The entry `name` of `e`, read whole up to a body's bound, its mtime and, with `probe_it`,
 /// whether it is dead: its lock taken by this read, and released at once. `None` when it is gone
 /// or a stray.
-fn read_entry(
+pub(crate) fn read_entry(
     st: &Store,
     e: Entry,
     name: &OsStr,

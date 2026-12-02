@@ -234,7 +234,7 @@ pub(crate) mod tests {
             .unwrap();
         let store = ok(crate::store::Store::open_read_only(&s.state())).unwrap();
         let paths = crate::engine::tests::paths_in(&s);
-        let e = Engine { store, paths };
+        let e = Engine::new(store, paths);
         let x = TicketRef::Label(Label::new(b"x".to_vec()).unwrap());
         let r = e.cancel(x, at(0), WAIT).err().map(|r| r.text());
         assert_eq!(r.as_deref(), Some("no waiting ticket has the label x"));
