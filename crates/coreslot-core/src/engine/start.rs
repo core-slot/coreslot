@@ -9,21 +9,13 @@ use crate::engine::errors::Refusal;
 use crate::spec::TicketId;
 use crate::store::layout::Entry;
 
-/// A start request published, or found already published.
-pub struct StartRequested {}
-
 impl Engine {
     /// Publishes a start request for the ticket `id`, as `cancel` publishes a cancel request and
     /// with its refusals: a body the ticket's own run reads as well-formed, which on its next
     /// step admits itself at once with a forced hold, unless a cancel request is found first.
-    pub fn start_now(
-        &self,
-        id: &TicketId,
-        now: Clock,
-        bound: Duration,
-    ) -> Result<StartRequested, Refusal> {
-        self.request(Entry::Start, &TicketRef::Id(*id), now, bound)?;
-        Ok(StartRequested {})
+    pub fn start_now(&self, id: &TicketId, now: Clock, bound: Duration) -> Result<(), Refusal> {
+        self.request(Entry::Start, &TicketRef::Id(*id), now, bound)
+            .map(drop)
     }
 }
 
@@ -33,6 +25,7 @@ mod tests {
     use super::*;
     use crate::engine::cancel::tests::{go, labelled, queue};
     use crate::engine::decide::How;
+    use crate::engine::errors::Verb;
     use crate::engine::ticket::Step;
     use crate::engine::ticket::tests::{admitted, at, engine, step};
     use crate::store::policy::tests::{Scratch, ok};
@@ -56,7 +49,7 @@ mod tests {
         };
         assert!(matches!(
             e.start_now(&gone, at(1000), WAIT),
-            Err(Refusal::NoSuchTicket(TicketRef::Id(g))) if g == gone
+            Err(Refusal::NoSuchTicket { verb: Verb::Start, target: TicketRef::Id(g) }) if g == gone
         ));
         assert_eq!(ok(e.store().names(Entry::Start)).len(), 0);
         go(e.start_now(&id, at(1000), WAIT));

@@ -53,7 +53,7 @@ fn a_waiter_goes_out_of_turn_past_a_short_known_wait() {
     let s = scene(0, a(), &[(2, 128), (3, 256)], Vec::new());
     assert_eq!(
         step(&s, &mut observer(2, 128, 10), History::default()).0,
-        Decision::Admit(How::Duration)
+        Decision::Admit(How::Duration, Some(Duration::from_secs(10)))
     );
     let c = &mut observer(3, 256, 12);
     let ten = Some(Duration::from_secs(10));
@@ -132,7 +132,7 @@ fn a_head_that_fits_is_never_passed_out_of_turn() {
     let b = &mut observer(1, 1024, 0);
     assert_eq!(
         step(&at(5), b, History::default()).0,
-        Decision::Admit(How::Turn)
+        Decision::Admit(How::Turn, None)
     );
 }
 
@@ -167,7 +167,7 @@ fn a_restart_head_keeps_its_calm() {
     };
     assert_eq!(
         step(&s, c, History::default()).0,
-        Decision::Admit(How::OutOfTurn)
+        Decision::Admit(How::OutOfTurn, None)
     );
 }
 
@@ -200,7 +200,7 @@ fn only_at_normal_pressure() {
         };
         assert_eq!(
             step(&s, b, History::default()).0,
-            Decision::Admit(How::Turn),
+            Decision::Admit(How::Turn, None),
             "{name}"
         );
     }

@@ -22,13 +22,15 @@ use crate::store::side::Job;
 const RELEASE_WAIT: Duration = Duration::from_secs(2);
 
 /// An admitted run's grant: its hold's lock, which keeps the hold live for the run and its
-/// descendants, and how it was admitted.
+/// descendants, how it was admitted, and the head's expected wait the admitting decision
+/// computed, for the run's record.
 pub struct Grant<'e> {
     pub hold: HoldLock,
     pub name: HoldName,
     pub how: How,
     pub need: Mib,
     pub arrival_ns: WallNs,
+    pub expected: Option<Duration>,
     pub(crate) engine: &'e Engine,
 }
 
