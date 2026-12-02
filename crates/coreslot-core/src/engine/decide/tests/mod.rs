@@ -1,6 +1,8 @@
 //! Builders of the snapshots and observers the decision's tests decide on.
 #![allow(clippy::unwrap_used)]
 
+mod admit;
+mod outofturn;
 mod smoke;
 
 use super::*;
@@ -133,4 +135,64 @@ pub(crate) fn observer(n: u32, need: u64, typical_s: u64) -> Observer {
         calm_left: Duration::ZERO,
         in_section: true,
     }
+}
+
+/// The headroom of a machine that leaves `room` MiB with no hold live.
+pub(crate) fn capped(room: u64) -> Option<u64> {
+    Some(room + RESERVE.0)
+}
+
+/// A hold of `need` with the typical run time `typical_s`, started `ran_s` before `NOW`; it
+/// arrived before every ticket.
+pub(crate) fn holding(need: u64, typical_s: u64, ran_s: i64) -> LiveHold {
+    hold(|b| {
+        (b.need, b.typical_s) = (Mib(need), typical_s);
+        b.start_ns = WallNs(NOW.0 - ran_s * S);
+    })
+}
+
+/// The hold of ticket `n` admitted at `NOW`: `need` and `typical_s`, arrived at the ticket's
+/// order key.
+pub(crate) fn hold_of(n: u32, need: u64, typical_s: u64) -> LiveHold {
+    hold(|b| {
+        (b.need, b.typical_s) = (Mib(need), typical_s);
+        b.pid = Pid::new(5000 + i64::from(n)).unwrap();
+        b.start_ns = NOW;
+        b.arrival_ns = WallNs(i64::try_from(id(n).order_key).unwrap());
+    })
+}
+
+/// One step of the wait loop on `s`: the election, then, unless it keeps the waiter out of the
+/// section, the attempt inside it on the same snapshot.
+pub(crate) fn step(s: &Snapshot, me: &mut Observer, h: History) -> (Decision, History) {
+    me.in_section = false;
+    let (d, h) = decide(s, me, h);
+    if matches!(
+        d,
+        Decision::Wait(WaitReason::BehindTicket, _) | Decision::Cancelled
+    ) {
+        return (d, h);
+    }
+    me.in_section = true;
+    decide(s, me, h)
+}
+
+/// Steps `me` once a second from `from_s` through `to_s` on the snapshot `at` gives for each
+/// second, and returns the second and the way it was first admitted, if it was, with its
+/// history.
+pub(crate) fn first_admit(
+    me: &mut Observer,
+    from_s: u64,
+    to_s: u64,
+    at: impl Fn(u64) -> Snapshot,
+    mut h: History,
+) -> (Option<(u64, How)>, History) {
+    for t in from_s..=to_s {
+        let (d, next) = step(&at(t), me, h);
+        h = next;
+        if let Decision::Admit(how) = d {
+            return (Some((t, how)), h);
+        }
+    }
+    (None, h)
 }
