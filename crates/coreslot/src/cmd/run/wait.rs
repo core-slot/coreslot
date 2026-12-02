@@ -63,7 +63,7 @@ pub fn wait<'e>(
         let now = RealClock.now();
         let left = enqueued_by.map(|by| gap(by, now.mono));
         let bound = left.map_or(ENQUEUE_SLICE, |l| l.min(ENQUEUE_SLICE));
-        match engine.enqueue(req, now, bound) {
+        match engine.enqueue(req, &mut || RealClock.now(), bound) {
             Ok(t) => break t,
             Err(Refusal::SectionHeld) if left.is_none_or(|l| l > bound) => {}
             Err(Refusal::SectionHeld) if opts.no_wait => return not_at_once,

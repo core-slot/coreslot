@@ -82,6 +82,7 @@ pub fn request(opts: &RunOpts, paths: Option<&Paths>, store: Option<&Store>, io:
         need,
         label,
         restart: false,
+        arrival: None,
         real_memory: container && !matches!(source, NeedSource::Flag | NeedSource::Pin),
         typical_s,
     };
