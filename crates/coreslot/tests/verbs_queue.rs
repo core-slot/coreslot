@@ -3,6 +3,7 @@
 
 use std::ffi::OsStr;
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -135,7 +136,7 @@ fn other_seq(id: TicketId) -> TicketId {
 /// `cancel` names one waiting ticket, by its id (after `--` too) or by the label of the one that
 /// has it, and publishes its request; a second request is no error. A label of two is refused
 /// with their ids, a label or an id of no waiting ticket is refused, and a refusal publishes
-/// nothing. Mutation: match a ticket by its pid alone (the engine's match), and the id of another
+/// nothing; no id, a malformed one, or an id with `--label` is a usage error. Mutation: match a ticket by its pid alone (the engine's match), and the id of another
 /// seq names all three tickets of its pid.
 #[test]
 fn a_cancel_names_one_waiting_ticket() {
@@ -145,17 +146,37 @@ fn a_cancel_names_one_waiting_ticket() {
     let (twin2, _b) = ticket(&store, "twin", 2);
     let (solo, _c) = ticket(&store, "solo", 3);
     let (gone, sole) = (other_seq(solo).format(), solo.format());
+    let usage = "usage: coreslot cancel <ticket-id>/       coreslot cancel --label LABEL";
+    let takes = format!("64 |  | coreslot: cancel takes a ticket id or --label/{usage}");
     let rows = [
-        (vec!["cancel", "--label", "twin"], format!(
-            "75 |  | coreslot: cancel: 2 waiting tickets have the label twin; cancel one by id: {}, {}",
-            twin1.format(),
-            twin2.format()
-        )),
-        (vec!["cancel", "--label", "nobody"], "75 |  | coreslot: cancel: no waiting ticket has the label nobody".into()),
-        (vec!["cancel", &gone], format!(
-            "75 |  | coreslot: cancel: no waiting ticket {gone} (it was admitted, withdrawn or removed)"
-        )),
-        (vec!["cancel", "--label", "x", &sole], "64 |  | coreslot: cancel takes a ticket id or --label/usage: coreslot cancel <ticket-id>/       coreslot cancel --label LABEL".into()),
+        (
+            vec!["cancel", "--label", "twin"],
+            format!(
+                "75 |  | coreslot: cancel: 2 waiting tickets have the label twin; cancel one by id: {}, {}",
+                twin1.format(),
+                twin2.format()
+            ),
+        ),
+        (
+            vec!["cancel", "--label", "nobody"],
+            "75 |  | coreslot: cancel: no waiting ticket has the label nobody".into(),
+        ),
+        (
+            vec!["cancel", &gone],
+            format!(
+                "75 |  | coreslot: cancel: no waiting ticket {gone} (it was admitted, withdrawn or removed)"
+            ),
+        ),
+        (vec!["cancel", "--label", "x", &sole], takes.clone()),
+        (vec!["cancel", &sole, "--label", "x"], takes.clone()),
+        (vec!["cancel"], takes),
+        (
+            vec!["cancel", "not-an-id"],
+            format!(
+                "64 |  | coreslot: \"not-an-id\" is not a ticket id (the id column of `coreslot status`)/{usage}"
+            ),
+        ),
+        (vec!["cancel", "--help"], format!("0 | {usage} | ")),
     ];
     for (args, want) in rows {
         assert_eq!(coreslot(&s.state(), &args, &[]), want, "{args:?}");
@@ -187,7 +208,7 @@ fn a_cancel_names_one_waiting_ticket() {
 
 /// `move` puts a waiting ticket where it says, named by its id (its place before or after it) or
 /// by its label; a ticket, a reference or a label of no waiting ticket is refused and moves
-/// nothing. Mutation: give `--before` the reference's own key (the engine's), and `cba` reads
+/// nothing, and a missing, doubled or self place is a usage error. Mutation: give `--before` the reference's own key (the engine's), and `cba` reads
 /// `bca`.
 #[test]
 fn a_move_puts_a_waiting_ticket_where_it_says() {
@@ -225,12 +246,35 @@ fn a_move_puts_a_waiting_ticket_where_it_says() {
     ] {
         assert_eq!(coreslot(&s.state(), &args, &[]), want, "{args:?}");
     }
+    let takes = "coreslot: move takes a ticket id or --label, and one of --first, --last, --before";
+    for (args, head) in [
+        (vec![a.as_str()], takes),
+        (vec![&a, "--first", "--last"], takes),
+        (vec!["--first"], takes),
+        (vec![&a, &b, "--first"], takes),
+        (
+            vec!["not-an-id", "--first"],
+            "coreslot: \"not-an-id\" is not a ticket id",
+        ),
+        (
+            vec![&a, "--before", &a],
+            "coreslot: move: a ticket cannot be moved next to itself/",
+        ),
+    ] {
+        let got = coreslot(&s.state(), &[&["move"], args.as_slice()].concat(), &[]);
+        let usage = "/usage: coreslot move <ticket-id> --first | --last";
+        assert!(
+            got.starts_with(&format!("64 |  | {head}")) && got.contains(usage),
+            "{got}"
+        );
+    }
     assert_eq!(order(&store, &q), "cba");
 }
 
 /// Every verb on a machine where nothing has run refuses with its own line and creates nothing;
 /// on a state directory of another format each refuses with the notice; with the section held
-/// past its bound, each verb that enters it refuses naming its holder, and nothing is published.
+/// past its bound, each verb that enters it refuses within 5 s naming its holder, and nothing is
+/// published; a directory open to the group, or a relative path, is each verb's state error.
 /// Mutation: open the engine creating the directory (`Engine::open`), and the fresh rows read
 /// another refusal and the directory exists.
 #[test]
@@ -259,6 +303,12 @@ fn each_verb_refuses_a_fresh_machine_another_format_and_a_held_section() {
             "ticket is waiting",
             "no start request was published",
         ),
+        (
+            "cancel",
+            vec!["cancel", "--label", "x"],
+            "ticket is waiting",
+            "no cancel request was published",
+        ),
         ("stop", vec!["stop", &id], "hold is live", ""),
     ];
     for (verb, args, so, _) in &verbs {
@@ -274,7 +324,9 @@ fn each_verb_refuses_a_fresh_machine_another_format_and_a_held_section() {
     let sec = store.enter(SECOND).ok().unwrap();
     let me = std::process::id();
     for (verb, args, _, tail) in verbs.iter().filter(|v| v.0 != "stop") {
+        let begun = Instant::now();
         let got = coreslot(&s.state(), args, &[]);
+        assert!(begun.elapsed() < 5 * SECOND, "{:?}", begun.elapsed());
         let head = format!(
             "75 |  | coreslot: {verb} refused: the admission section stayed held for 1s; it is held by pid {me} for "
         );
@@ -296,6 +348,18 @@ fn each_verb_refuses_a_fresh_machine_another_format_and_a_held_section() {
         );
         assert_eq!(coreslot(&s.state(), args, &[]), want);
     }
+
+    let open = s.0.join("open to the group");
+    std::fs::create_dir(&open).unwrap();
+    std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o770)).unwrap();
+    for dir in [open.as_path(), Path::new("relative/state")] {
+        for (verb, args, _, _) in &verbs {
+            let got = coreslot(dir, args, &[]);
+            let head = format!("75 |  | coreslot: {verb} refused: state error: ");
+            assert!(got.starts_with(&head), "{got}");
+        }
+    }
+    assert!(!Path::new("relative").exists());
 }
 
 const HELPER: &str = "CORESLOT_VERBS_TEST_HELPER";
@@ -389,6 +453,24 @@ fn a_start_says_how_the_run_answered() {
         "75 |  | coreslot: start: no waiting ticket {gone} (it was admitted, withdrawn or removed)"
     );
     assert_eq!(coreslot(&s.state(), &["start", &gone], &[]), none);
+    for (args, head) in [
+        (vec!["start"], "coreslot: start takes a ticket id/"),
+        (
+            vec!["start", "not-an-id"],
+            "coreslot: \"not-an-id\" is not a ticket id",
+        ),
+        (
+            vec!["start", &late, "--label", "x"],
+            "coreslot: invalid option '--label'/",
+        ),
+    ] {
+        let got = coreslot(&s.state(), &args, &[]);
+        let usage = "/usage: coreslot start <ticket-id>/";
+        assert!(
+            got.starts_with(&format!("64 |  | {head}")) && got.contains(usage),
+            "{got}"
+        );
+    }
     assert_eq!(names(&store, Entry::Start), [] as [String; 0]);
     let started =
         "0 | coreslot: late started now, out of turn; its full need (384 MiB) still counts | ";
@@ -439,9 +521,10 @@ fn a_start_that_is_not_answered_exits_0_after_8_s() {
     assert_eq!(names(&store, Entry::Start), [id.format()]);
 }
 
-/// A live hold labelled `job` of `pid` started at `start_ns`, a victim or not, published in
-/// `holds/` and live while its lock is kept; its id as `status` shows it.
-fn hold(store: &Store, pid: u32, start_ns: i64, victim: bool) -> (String, HoldLock) {
+/// A live hold labelled `job` of `pid` started at `start_ns`, a victim or not (then marked
+/// do-not-stop), its command exited or not, published in `holds/` and live while its lock is
+/// kept; its id as `status` shows it.
+fn hold(store: &Store, pid: u32, start_ns: i64, victim: bool, exited: bool) -> (String, HoldLock) {
     let name = HoldName::new(
         WallNs(start_ns),
         Pid::new(pid.into()).unwrap(),
@@ -452,7 +535,7 @@ fn hold(store: &Store, pid: u32, start_ns: i64, victim: bool) -> (String, HoldLo
         r#"{{"label":"job","pid":{pid},"start_ns":{start_ns},"arrival_ns":{start_ns},
         "need_mib":128,"stops":0,"footprint_mib":0,"d_user_ns":0,"d_sys_ns":0,
         "d_page_wait_ns":0,"normal_share":0,"sampled_ns":0,"victim":{victim},"learned":false,
-        "child_exited":false}}"#
+        "child_exited":{exited}}}"#
     );
     let body = Hold::decode(body.as_bytes(), &name.unwrap()).unwrap();
     let sec = store.enter(SECOND).ok().unwrap();
@@ -466,8 +549,9 @@ fn hold(store: &Store, pid: u32, start_ns: i64, victim: bool) -> (String, HoldLo
 
 /// `stop` signals the run of a live hold, the test's own sleep, which ends by SIGTERM; it refuses
 /// with 75 and signals nothing a hold whose pid started after the hold (a reused pid), a hold
-/// marked do-not-stop (its run writes no victim while the mark is set), no live hold of the id,
-/// and, in a test build, a process table that cannot be read; a bad id is a usage error.
+/// marked do-not-stop (its run writes no victim while the mark is set), a hold whose command
+/// exited, no live hold of the id, and, in a test build, a process table that cannot be read;
+/// anything but one hold id is a usage error.
 /// Mutation: exit 0 when the listing failed, and its row reads 0.
 #[test]
 fn a_stop_signals_only_the_run_of_a_live_hold() {
@@ -477,9 +561,10 @@ fn a_stop_signals_only_the_run_of_a_live_hold() {
     let mut sleep = Reaped(sleep);
     let pid = sleep.0.id();
     let now = host::wall_ns();
-    let (ok, _l) = hold(&store, pid, now, true);
-    let (reused, _r) = hold(&store, pid, now - 3_600_000_000_000, true);
-    let (no_stop, _n) = hold(&store, pid, now + 1, false);
+    let (ok, _l) = hold(&store, pid, now, true, false);
+    let (reused, _r) = hold(&store, pid, now - 3_600_000_000_000, true, false);
+    let (no_stop, _n) = hold(&store, pid, now + 1, false, false);
+    let (exited, _x) = hold(&store, pid, now + 2, true, true);
     let gone = other_seq(TicketId::parse(ok.as_bytes()).unwrap()).format();
     let refused = |id: &str, why: &str| {
         format!("75 |  | coreslot: stop refused: hold {id}: {why}; nothing was sent")
@@ -503,6 +588,14 @@ fn a_stop_signals_only_the_run_of_a_live_hold() {
             ),
             vec![],
         ),
+        (
+            exited.clone(),
+            refused(
+                &exited,
+                "not stoppable (no victim, or its command has exited)",
+            ),
+            vec![],
+        ),
         (gone.clone(), refused(&gone, "no such live hold"), vec![]),
     ];
     let hooks = s.0.join("hooks");
@@ -519,10 +612,29 @@ fn a_stop_signals_only_the_run_of_a_live_hold() {
     for (id, want, env) in rows {
         assert_eq!(coreslot(&s.state(), &["stop", &id], &env), want);
     }
-    let bad = coreslot(&s.state(), &["stop", "x"], &[]);
+    let takes = "coreslot: stop takes one hold id";
+    for (args, head) in [
+        (vec!["stop"], takes),
+        (vec!["stop", &ok, &ok], takes),
+        (vec!["stop", "x"], "coreslot: \"x\" is not a hold id"),
+        (
+            vec!["stop", "--bogus", &ok],
+            "coreslot: invalid option '--bogus'",
+        ),
+    ] {
+        let got = coreslot(&s.state(), &args, &[]);
+        let usage = "/usage: coreslot stop <hold-id>";
+        assert!(
+            got.starts_with(&format!("64 |  | {head}")) && got.ends_with(usage),
+            "{got}"
+        );
+    }
+    let help = coreslot(&s.state(), &["stop", "--help"], &[]);
+    assert_eq!(help, "0 | usage: coreslot stop <hold-id> | ");
+    let usage = coreslot(&s.state(), &["help"], &[]);
     assert!(
-        bad.starts_with("64 |  | coreslot: \"x\" is not a hold id"),
-        "{bad}"
+        usage.contains("/  stop ") && usage.contains("/  trim "),
+        "{usage}"
     );
     assert!(
         sleep.0.try_wait().unwrap().is_none(),
