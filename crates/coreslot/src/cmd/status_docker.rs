@@ -82,7 +82,7 @@ fn free_est(mem: Mib, containers: &[Container]) -> i64 {
 pub fn docker_text(v: &DockerView) -> String {
     let (mem, vm, containers) = match v {
         DockerView::Off(off) => return format!("docker: off ({})\n", off.code()),
-        DockerView::NotRunning => return "docker: not running (no Docker Desktop VM was found, on the Apple hypervisor or Docker VMM; OrbStack and Colima are not read)\n".to_owned(),
+        DockerView::NotRunning => return "docker: not running (no Docker Desktop VM on Docker VMM was found; OrbStack and Colima are not read)\n".to_owned(),
         DockerView::OtherEngine => return "docker: the engine is not Docker Desktop; no figures\n".to_owned(),
         DockerView::NoReading(NoReading::NoSocket, looked) => {
             let path = |p: &PathBuf| escape_human(&Untrusted::new(p.as_os_str().as_bytes().to_vec()));
@@ -293,7 +293,7 @@ mod tests {
             (ok(Vec::new()), format!("{OK_HEAD} 8 GiB {ESTIMATE}containers: none running\n")),
             (V::Off(Off::Platform), "docker: off (platform)\n".into()),
             (V::Off(Off::StateDir), "docker: off (state-dir)\n".into()),
-            (V::NotRunning, "docker: not running (no Docker Desktop VM was found, on the Apple hypervisor or Docker VMM; OrbStack and Colima are not read)\n".into()),
+            (V::NotRunning, "docker: not running (no Docker Desktop VM on Docker VMM was found; OrbStack and Colima are not read)\n".into()),
             (view(Reading::OtherEngine, Vec::new()), "docker: the engine is not Docker Desktop; no figures\n".into()),
             (view(Reading::NoReading(NoReading::NoSocket), looked), format!("{no_socket} /h/a, /v/b\\x1b)\n")),
             (failed(NoReading::NoSocket), format!("{no_socket} any usual place: no home directory was located)\n")),
