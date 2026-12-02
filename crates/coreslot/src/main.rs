@@ -39,14 +39,14 @@ fn dispatch(command: Command, io: &mut Io) -> ExitStatus {
         }
         Command::Run(_) => "run",
         Command::Status(opts) => return cmd::status::run(&opts, io),
-        Command::Cancel(_) => "cancel",
-        Command::Start(_) => "start",
-        Command::Move(_) => "move",
-        Command::Quiet(_) => "quiet",
-        Command::NoStop(_) => "no-stop",
-        Command::Trim(_) => "trim",
-        Command::Stop(_) => "stop",
-        Command::Watch(_) => "watch",
+        Command::Cancel(target) => return cmd::cancel::run(target, io),
+        Command::Start(target) => return cmd::start::run(target, io),
+        Command::Move(opts) => return cmd::move_::run(opts, io),
+        Command::Quiet(mark) => return cmd::quiet::run(mark, io),
+        Command::NoStop(mark) => return cmd::quiet::no_stop(mark, io),
+        Command::Trim(opts) => return cmd::trim::run(opts, io),
+        Command::Stop(hold) => return cmd::stop::run(hold, io),
+        Command::Watch(to) => return cmd::watch::run(to, io),
         Command::Doctor(opts) => return cmd::doctor::run(&opts, io),
         Command::Stats(opts) => return cmd::stats::run(&opts, io),
         Command::Report(opts) => return cmd::report::run(&opts, io),
@@ -61,8 +61,7 @@ mod tests {
     use crate::cli::tests::cases;
     use crate::exit::tests::captured;
 
-    /// Help and the version go to stdout with 0; usage errors to stderr with 64, escaped; a
-    /// command not built yet exits 70 with one line.
+    /// Help and the version go to stdout with 0; usage errors to stderr with 64, escaped.
     #[test]
     fn where_each_line_goes() {
         for (line, want) in cases(LINES) {
@@ -82,6 +81,5 @@ mod tests {
         => 64 |  | usage: coreslot <command> [arguments]
         run --refusal-code 70 -- true => 64 |  | coreslot: invalid option '--refusal-code'
         run --noESC[31m -- true => 64 |  | coreslot: invalid option '--no\\x1b[31m'
-        watch observe => 70 |  | coreslot: watch: this command is not built yet
     ";
 }
