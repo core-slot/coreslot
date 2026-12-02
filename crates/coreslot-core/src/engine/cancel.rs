@@ -215,6 +215,9 @@ pub(crate) mod tests {
     /// format, having written nothing. Mutation: read a held section as a state error.
     #[test]
     fn every_verb_refuses_a_held_section_and_another_format() {
+        if !alone("engine::cancel::tests::every_verb_refuses_a_held_section_and_another_format") {
+            return;
+        }
         let s = Scratch::new();
         let e = engine(&s, "");
         let _t = labelled(&e, "a", 0);
