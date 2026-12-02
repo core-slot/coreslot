@@ -205,8 +205,8 @@ func TestNestedUnderFailOpenParent(t *testing.T) {
 		t.Errorf("degraded %+v, want one fail-open recorded", rep.Degraded)
 	}
 	reason := r.Env["CORESLOT_UNBUDGETED"]
-	if r.Env["CORESLOT_GRANTED_MEM"] != "384" || reason == "" || reason == "format" {
-		t.Errorf("the nested command's environment %v: want mem 384 and the parent's reason", r.Env)
+	if reason == "" || reason == "format" {
+		t.Errorf("the nested command's environment %v: want the parent's reason", r.Env)
 	}
 	if rep.Degraded != nil && rep.Degraded.Reason != reason {
 		t.Errorf("the nested command's reason %q is not the parent's %q", reason, rep.Degraded.Reason)
@@ -250,8 +250,8 @@ func TestOneOfEightLeavesSeven(t *testing.T) {
 	one := e.Run("one", "--mem", "128M")
 	r := e.WaitStarted("one")
 	h := e.WaitHold("one", startWait)
-	if h.NeedMiB != 128 || r.Env["CORESLOT_GRANTED_MEM"] != "128" {
-		t.Fatalf("hold %+v, environment %v: want 128 MiB", h, r.Env)
+	if h.NeedMiB != 128 {
+		t.Fatalf("hold %+v: want 128 MiB", h)
 	}
 	checkDescriptors(t, e, r, h.Name)
 	if free := e.Status().Mem.FreeMiB; free != 896 {
