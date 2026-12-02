@@ -35,6 +35,7 @@ use coreslot_sys::spawn::shield_inherited_hold;
 use crate::cli::{OnTimeout, RunOpts};
 use crate::exit::{ExitStatus, Io};
 use crate::support;
+use child::Launch;
 use failopen::Outside;
 use wait::Waited;
 
@@ -57,37 +58,46 @@ pub fn run(opts: &RunOpts, io: &mut Io) -> ExitStatus {
     let seen = paths.as_ref().map(|p| Store::open_read_only(&p.state_dir));
     let seen = seen.and_then(Result::ok).flatten();
     let asked = request::request(opts, paths.as_ref(), seen.as_ref(), io);
-    match decide_nested(&env, &mut Sampler::new(), seen.as_ref()) {
+    let handled = HANDLED
+        .into_iter()
+        .filter(|&s| !inherited().ignored.contains(s));
+    let events = match EventLoop::new(&handled.collect::<Vec<_>>()) {
+        Ok(events) => events,
+        Err(e) => return said(io, &format!("coreslot: run: cannot watch signals: {e}")),
+    };
+    let nested = decide_nested(&env, &mut Sampler::new(), seen.as_ref());
+    if let Nested::Own { .. } = nested {
+        nested::close_inherited(&mut at3);
+    }
+    let mut launch = Launch {
+        argv: &opts.argv,
+        oom: !asked.no_restart && opts.restart != Some(false),
+        kept: at3.as_ref().map(AsFd::as_fd),
+        events,
+    };
+    let req = &asked.request;
+    match nested {
         Nested::PassThrough { .. } => {
-            return nested::pass_through(io, None, &asked.request, &env, at3.as_ref());
+            return nested::pass_through(io, &mut launch, None, req, &env);
         }
         Nested::Unbudgeted { reason } => {
-            let req = &asked.request;
-            return nested::pass_through(io, Some(&reason), req, &env, at3.as_ref());
+            return nested::pass_through(io, &mut launch, Some(&reason), req, &env);
         }
-        Nested::Own { .. } => nested::close_inherited(&mut at3),
+        Nested::Own { .. } => {}
     }
     drop(seen);
     let engine = match Engine::open() {
         Ok(engine) => engine,
-        Err(e) => return failed(io, opts, e, None, &asked.request, &env),
+        Err(e) => return failed(io, &mut launch, opts, e, None, req, &env),
     };
     if let Some(e) = request::restart_missing(opts, &asked) {
         return io.err(&e.text()).map_or_else(|s| s, |()| ExitStatus::Usage);
     }
-    if let Some(Err(s)) = request::over(&asked.request, &engine).map(|l| io.err(&l)) {
+    if let Some(Err(s)) = request::over(req, &engine).map(|l| io.err(&l)) {
         return s;
     }
-    let handled = HANDLED
-        .into_iter()
-        .filter(|&s| !inherited().ignored.contains(s));
-    let mut events = match EventLoop::new(&handled.collect::<Vec<_>>()) {
-        Ok(events) => events,
-        Err(e) => return said(io, &format!("coreslot: run: cannot watch signals: {e}")),
-    };
-    let req = &asked.request;
-    let failure = match wait::wait(&engine, req, opts, &mut events, io) {
-        Waited::Granted(grant) => return run_granted(grant, &env),
+    let failure = match wait::wait(&engine, req, opts, &mut launch.events, io) {
+        Waited::Granted(grant) => return run_granted(io, &mut launch, grant, &env),
         Waited::Interrupted(sig) => {
             if sig == SIGINT {
                 let _ = io.err("coreslot: interrupted while waiting");
@@ -96,14 +106,16 @@ pub fn run(opts: &RunOpts, io: &mut Io) -> ExitStatus {
         }
         Waited::TimedOut if opts.on_timeout == OnTimeout::Run => {
             let why = Outside::TimedOut(opts.timeout.unwrap_or_default());
-            return failopen::run_outside(io, why, Some(&engine), req, &env);
+            return failopen::run_outside(io, &mut launch, why, Some(&engine), req, &env);
         }
         Waited::TimedOut => Refusal::Timeout(opts.timeout.unwrap_or_default()),
         Waited::Refused(Refusal::Strict(e)) => {
-            return failed(io, opts, Open::State(e), Some(&engine), req, &env);
+            let e = Open::State(e);
+            return failed(io, &mut launch, opts, e, Some(&engine), req, &env);
         }
         Waited::Refused(Refusal::OtherFormat(n)) => {
-            return failed(io, opts, Open::OtherFormat(n), Some(&engine), req, &env);
+            let e = Open::OtherFormat(n);
+            return failed(io, &mut launch, opts, e, Some(&engine), req, &env);
         }
         Waited::Refused(r) => r,
     };
@@ -114,6 +126,7 @@ pub fn run(opts: &RunOpts, io: &mut Io) -> ExitStatus {
 /// otherwise the run fails open.
 fn failed(
     io: &mut Io,
+    launch: &mut Launch<'_>,
     opts: &RunOpts,
     e: Open,
     engine: Option<&Engine>,
@@ -121,7 +134,7 @@ fn failed(
     env: &[(OsString, OsString)],
 ) -> ExitStatus {
     if !opts.strict {
-        return failopen::run_outside(io, Outside::Failed(e), engine, req, env);
+        return failopen::run_outside(io, launch, Outside::Failed(e), engine, req, env);
     }
     let r = match e {
         Open::State(e) => Refusal::Strict(e),
@@ -131,21 +144,34 @@ fn failed(
 }
 
 /// Runs the command inside `grant`, its hold at 3, and returns the run's status.
-fn run_granted(grant: Grant<'_>, inherited: &[(OsString, OsString)]) -> ExitStatus {
+fn run_granted(
+    io: &mut Io,
+    launch: &mut Launch<'_>,
+    grant: Grant<'_>,
+    inherited: &[(OsString, OsString)],
+) -> ExitStatus {
     let env = child_env(Some(&grant.name), None, false, inherited);
-    let status = start_command(&env, Some(grant.hold.as_fd()));
+    let status = start_command(io, launch, &env, Some(grant.hold.as_fd()));
     let _ = grant.release();
     status
 }
 
-/// Starts the command with the environment `env` and `at3` at its descriptor 3, and returns the
-/// run's status once it has ended.
-// filled by the command start
-fn start_command(env: &[(OsString, OsString)], at3: Option<BorrowedFd<'_>>) -> ExitStatus {
-    let _ = (env, at3);
+/// Starts the command of `launch` with the environment `env` and `hold` at its descriptor 3, else
+/// the inherited descriptor 3 the run kept, and returns the run's status once the command has
+/// ended: its own, or 127, 126 or 70, said, for a command that did not start.
+fn start_command(
+    io: &mut Io,
+    launch: &mut Launch<'_>,
+    env: &[(OsString, OsString)],
+    hold: Option<BorrowedFd<'_>>,
+) -> ExitStatus {
     hooks::point("run.before-start");
-    ExitStatus::Ok
+    match child::start(launch, env, hold.or(launch.kept)) {
+        Ok(child) => child::supervise(&child, &mut launch.events),
+        Err(e) => io.err(&e.notice).map_or_else(|s| s, |()| e.status),
+    }
 }
+
 /// Says `line` and ends the run as an internal error.
 fn said(io: &mut Io, line: &str) -> ExitStatus {
     io.err(line).map_or_else(|s| s, |()| ExitStatus::Internal)

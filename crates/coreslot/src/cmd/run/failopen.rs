@@ -15,6 +15,7 @@ use coreslot_core::store::publish::HoldLock;
 use coreslot_core::store::section::Busy;
 use coreslot_core::wire::bodies::Hold;
 
+use super::child::Launch;
 use crate::exit::{ExitStatus, Io};
 
 /// How long the unbudgeted hold's publication and removal wait to enter the section.
@@ -36,9 +37,10 @@ pub enum Outside {
 /// directory is usable and its format understood, it publishes an unbudgeted hold that reserves
 /// nothing, so that `status` shows the run, and after a state error records the reason in
 /// `degraded`; it says what it could not write. The command gets `CORESLOT_UNBUDGETED` with the
-/// reason, and the hold at 3 when there is one. The hold is removed after the command.
+/// reason, and the hold at 3 when there is one. The hold is removed after the command of `launch`.
 pub fn run_outside(
     io: &mut Io,
+    launch: &mut Launch<'_>,
     why: Outside,
     engine: Option<&Engine>,
     req: &Request,
@@ -90,7 +92,7 @@ pub fn run_outside(
     }
     let hold = written.and_then(|w| w.ok()).map(|(hold, _)| hold);
     let env = child_env(hold.as_ref().map(|h| &h.0), Some(&reason), false, inherited);
-    let status = super::start_command(&env, hold.as_ref().map(|h| h.1.as_fd()));
+    let status = super::start_command(io, launch, &env, hold.as_ref().map(|h| h.1.as_fd()));
     if let (Some(store), Some((_, lock))) = (store, hold) {
         // A hold this cannot remove is left to reconciliation.
         if let Ok(sec) = store.enter(SECTION_WAIT) {

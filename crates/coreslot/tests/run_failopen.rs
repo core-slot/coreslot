@@ -1,10 +1,14 @@
 //! `coreslot run` outside the budget and inside another run, through the built binary on a
 //! temporary state directory: a state error fails open, `--strict` refuses, another format writes
 //! nothing, a run inside a live parent hold passes through, and an inherited descriptor 3 that is
-//! not a live parent's is closed. The command does not start yet: where a run would start it, the
-//! tests pause it at `run.before-start` and look at what it holds there.
+//! not a live parent's is closed. The command is the helper, which says what it inherited; where
+//! a run is about to start it, the tests pause the run at `run.before-start` and look at what it
+//! holds there.
 // Without the hooks only the tests that need no pause point are built.
 #![cfg_attr(not(feature = "testhooks"), allow(dead_code))]
+
+#[path = "bin/helper.rs"]
+mod helper;
 
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
@@ -25,6 +29,11 @@ const BIN: &str = env!("CARGO_BIN_EXE_coreslot");
 const BOUND: Duration = Duration::from_secs(5);
 const PAUSE: &str = "run.before-start";
 
+#[test]
+fn helper() {
+    helper::serve();
+}
+
 /// A directory of its own for one test, removed when it ends: the state directory is `state`,
 /// the pause handshake files are in `hooks`.
 struct Scratch(PathBuf);
@@ -42,29 +51,32 @@ impl Scratch {
         self.0.join("state")
     }
 
-    /// `coreslot run ARGS` on this state directory with no coreslot context inherited but `vars`,
-    /// `at3` at its descriptor 3, and its stderr in a file.
+    /// `coreslot run ARGS -- HELPER` on this state directory with no coreslot context inherited
+    /// but `vars`, `at3` at its descriptor 3, and its stdout and stderr in files.
     fn start(&self, args: &str, vars: &[(&str, &str)], at3: Option<BorrowedFd<'_>>) -> Run {
         static RUNS: AtomicU32 = AtomicU32::new(0);
-        let err = self
-            .0
-            .join(format!("stderr-{}", RUNS.fetch_add(1, Ordering::Relaxed)));
+        let n = RUNS.fetch_add(1, Ordering::Relaxed);
+        let (out, err) = (
+            self.0.join(format!("out-{n}")),
+            self.0.join(format!("err-{n}")),
+        );
         let mut env: Vec<(OsString, OsString)> = std::env::vars_os()
             .filter(|(n, _)| !n.as_encoded_bytes().starts_with(b"CORESLOT_"))
             .collect();
         env.push(("CORESLOT_STATE_DIR".into(), self.state().into()));
         env.push(("CORESLOT_TESTHOOK_DIR".into(), self.0.join("hooks").into()));
+        env.push((helper::MODE.into(), "1".into()));
         env.extend(vars.iter().map(|(k, v)| ((*k).into(), (*v).into())));
         let argv: Vec<OsString> = ["run"]
             .into_iter()
             .chain(args.split(' '))
+            .chain(["--"])
             .map(Into::into)
+            .chain(helper::argv())
             .collect();
-        let (null, out) = (
-            File::open("/dev/null").unwrap(),
-            File::create(&err).unwrap(),
-        );
-        let mut pass = vec![(0, null.as_fd()), (1, null.as_fd()), (2, out.as_fd())];
+        let null = File::open("/dev/null").unwrap();
+        let (o, e) = (File::create(&out).unwrap(), File::create(&err).unwrap());
+        let mut pass = vec![(0, null.as_fd()), (1, o.as_fd()), (2, e.as_fd())];
         pass.extend(at3.map(|fd| (3, fd)));
         let spec = SpawnSpec {
             program: OsStr::new(BIN),
@@ -78,12 +90,13 @@ impl Scratch {
         let child = Child::spawn(&spec).unwrap();
         Run {
             child,
+            out,
             err,
             hooks: self.0.join("hooks"),
         }
     }
 
-    /// `coreslot run ARGS` to its end: its exit code and stderr.
+    /// `coreslot run ARGS -- HELPER` to its end: its exit code and stderr.
     fn run(&self, args: &str) -> (i32, String) {
         self.start(args, &[], None).finish()
     }
@@ -144,6 +157,7 @@ fn label() -> Label {
 
 struct Run {
     child: Child,
+    out: PathBuf,
     err: PathBuf,
     hooks: PathBuf,
 }
@@ -151,6 +165,13 @@ struct Run {
 impl Run {
     fn stderr(&self) -> String {
         std::fs::read_to_string(&self.err).unwrap()
+    }
+
+    /// What the helper said of what it inherited, its signal line left out.
+    fn said(&self) -> Vec<String> {
+        let mut said = helper::said(&std::fs::read(&self.out).unwrap());
+        said.retain(|l| !l.starts_with("ignored "));
+        said
     }
 
     fn handshake(&self, end: &str) -> PathBuf {
@@ -171,7 +192,7 @@ impl Run {
     }
 
     /// Its exit code and stderr once it has ended; killed, and the test failed, after 5 s.
-    fn finish(self) -> (i32, String) {
+    fn finish(&self) -> (i32, String) {
         let mut exit = None;
         until("end of the run", || {
             exit = self.child.try_reap().unwrap().map(|(e, _)| e);
@@ -211,8 +232,8 @@ fn locked(path: &Path) -> bool {
 }
 
 /// A state directory open to others is a state error: the run fails open at once, says so, and
-/// writes nothing into it; `--strict` refuses. Not yet asserted, until the command starts (the command runs with
-/// `CORESLOT_UNBUDGETED` set to the reason and nothing at descriptor 3).
+/// writes nothing into it; `--strict` refuses. The command runs with `CORESLOT_UNBUDGETED` set to
+/// the reason and nothing at descriptor 3.
 #[test]
 fn a_loose_state_directory_fails_open_and_strict_refuses() {
     let s = Scratch::new("loose");
@@ -222,13 +243,17 @@ fn a_loose_state_directory_fails_open_and_strict_refuses() {
         "state error: {} is open to group or others (mode 0755)",
         s.state().display()
     );
-    let (code, err) = s.run("--restart=yes --mem 64M -- true");
+    let r = s.start("--restart=yes --mem 64M", &[], None);
+    let (code, err) = r.finish();
+    let reason = why.strip_prefix("state error: ").unwrap_or_default();
+    let said = ["fds 0 1 2", "hold -", &format!("unbudgeted {reason}")];
+    assert_eq!(r.said(), said);
     let want = format!(
         "coreslot: {why}; running unbudgeted with mem=64 MiB (fail-open)\n\
          coreslot: nothing was written (hold, degraded record, run log): the state directory cannot be used\n"
     );
     assert_eq!((code, err), (0, want));
-    let (code, err) = s.run("--restart=yes --strict --mem 64M -- true");
+    let (code, err) = s.run("--restart=yes --strict --mem 64M");
     assert_eq!(
         (code, err),
         (75, format!("coreslot: {why}; refusing (--strict)\n"))
@@ -239,21 +264,25 @@ fn a_loose_state_directory_fails_open_and_strict_refuses() {
 /// A directory of format 7 is another format: the run fails open with the one notice that names
 /// `doctor --reset` and leaves the directory as it found it, byte for byte; `--strict` refuses
 /// with that notice. Mutation: record `degraded` through a store opened on the directory, and
-/// the tree changes. Not yet asserted, until the command starts (the command runs with `CORESLOT_UNBUDGETED` set and
-/// nothing at descriptor 3).
+/// the tree changes. The command runs with `CORESLOT_UNBUDGETED` set to the reason and nothing at
+/// descriptor 3.
 #[test]
 fn another_format_fails_open_and_writes_nothing() {
     let s = Scratch::new("format");
-    assert_eq!(s.run("--restart=yes --mem 1M -- true").0, 0);
+    assert_eq!(s.run("--restart=yes --mem 1M").0, 0);
     std::fs::write(s.state().join("FORMAT"), "coreslot-protocol 7\n").unwrap();
     let before = s.tree();
     let other = "coreslot: state format 7 is not supported; run coreslot doctor --reset";
-    let (code, err) = s.run("--restart=yes --mem 64M -- true");
+    let r = s.start("--restart=yes --mem 64M", &[], None);
+    let (code, err) = r.finish();
     assert_eq!(
         (code, err),
         (0, format!("{other}; running unbudgeted with mem=64 MiB\n"))
     );
-    let (code, err) = s.run("--restart=yes --strict --mem 64M -- true");
+    let reason = other.strip_prefix("coreslot: ").unwrap_or_default();
+    let said = ["fds 0 1 2", "hold -", &format!("unbudgeted {reason}")];
+    assert_eq!(r.said(), said);
+    let (code, err) = s.run("--restart=yes --strict --mem 64M");
     assert_eq!((code, err), (75, format!("{other}; refusing (--strict)\n")));
     let after = s.tree();
     let changed: Vec<_> = after.iter().filter(|f| !before.contains(f)).collect();
@@ -265,20 +294,20 @@ fn another_format_fails_open_and_writes_nothing() {
 
 /// An invalid configuration is a state error in a usable directory: the run publishes an
 /// unbudgeted hold that reserves nothing and records the reason in `degraded` before it would
-/// start its command, and removes the hold after. Not yet asserted, until the command starts (the command gets that
-/// hold at descriptor 3, `CORESLOT_HOLD` naming it and `CORESLOT_UNBUDGETED` the reason).
+/// start its command, and removes the hold after. The command gets that hold at descriptor 3,
+/// read-only, with `CORESLOT_HOLD` naming it and `CORESLOT_UNBUDGETED` the reason.
 #[cfg(feature = "testhooks")]
 #[test]
 fn a_state_error_publishes_an_unbudgeted_hold_and_records_it() {
     let s = Scratch::new("config");
-    assert_eq!(s.run("--restart=yes --mem 1M -- true").0, 0);
+    assert_eq!(s.run("--restart=yes --mem 1M").0, 0);
     std::fs::write(
         s.state().join("config.toml"),
         "[memory]\nreserve = \"lots\"\n",
     )
     .unwrap();
     let r = s.start(
-        "--restart=yes --mem 64M -- true",
+        "--restart=yes --mem 64M",
         &[("CORESLOT_TESTHOOK_PAUSE", PAUSE)],
         None,
     );
@@ -306,6 +335,15 @@ fn a_state_error_publishes_an_unbudgeted_hold_and_records_it() {
         "{err}"
     );
     assert_eq!(err.lines().count(), 1, "{err}");
+    let said = r.said();
+    let fd3 = [
+        "fds 0 1 2 3",
+        "fd3 hold true readonly true",
+        &format!("hold {hold}"),
+    ];
+    assert_eq!(said.get(..3), Some(&fd3.map(String::from)[..]));
+    let reason = said.get(3).and_then(|l| l.strip_prefix("unbudgeted "));
+    assert!(reason.is_some_and(|r| r.contains("reserve")), "{said:?}");
     assert_eq!(s.names("holds"), Vec::<String>::new());
 }
 
@@ -313,8 +351,7 @@ fn a_state_error_publishes_an_unbudgeted_hold_and_records_it() {
 /// no notice, and it keeps the parent's descriptor to pass it on unchanged, so the parent's hold
 /// stays locked while only this run has its description. Mutations: decide the run is ordinary,
 /// and it publishes a hold of its own; close the inherited descriptor, and the parent's hold is
-/// free. Not yet asserted, until the command starts (the command gets the parent's descriptor at 3 and the
-/// environment as inherited).
+/// free. The command gets the parent's descriptor at 3 and the environment as inherited.
 #[cfg(feature = "testhooks")]
 #[test]
 fn a_run_inside_a_live_parent_hold_passes_through() {
@@ -326,7 +363,7 @@ fn a_run_inside_a_live_parent_hold_passes_through() {
         ("CORESLOT_HOLD", name.as_str()),
         ("CORESLOT_TESTHOOK_PAUSE", PAUSE),
     ];
-    let r = s.start("--restart=yes --mem 64M -- true", &vars, Some(lock.as_fd()));
+    let r = s.start("--restart=yes --mem 64M", &vars, Some(lock.as_fd()));
     drop(lock);
     r.paused();
     assert_eq!(
@@ -345,6 +382,12 @@ fn a_run_inside_a_live_parent_hold_passes_through() {
     );
     r.go();
     assert_eq!(r.finish(), (0, String::new()));
+    let fd3 = [
+        "fds 0 1 2 3",
+        "fd3 hold true readonly true",
+        &format!("hold {name}"),
+    ];
+    assert_eq!(r.said(), [&fd3[..], &["unbudgeted -"]].concat());
     assert_eq!(
         std::fs::read(s.state().join("gen")).unwrap_or_default(),
         before
@@ -354,7 +397,7 @@ fn a_run_inside_a_live_parent_hold_passes_through() {
 /// A run started with a stale `CORESLOT_HOLD`, a hold of its parent that is gone, and a regular
 /// file at descriptor 3 is an ordinary request: it closes that file at once and would give its
 /// command its own hold at 3. Mutation: pass the inherited descriptor on, and the file stays
-/// locked. Not yet asserted, until the command starts (the command's descriptor 3 is the run's hold).
+/// locked. The command's descriptor 3 is the run's hold, which `CORESLOT_HOLD` names.
 #[cfg(feature = "testhooks")]
 #[test]
 fn a_stale_hold_variable_gives_the_command_its_own_hold() {
@@ -372,7 +415,7 @@ fn a_stale_hold_variable_gives_the_command_its_own_hold() {
         ("CORESLOT_HOLD", stale.as_str()),
         ("CORESLOT_TESTHOOK_PAUSE", PAUSE),
     ];
-    let r = s.start("--restart=yes --mem 1M -- true", &vars, Some(file.as_fd()));
+    let r = s.start("--restart=yes --mem 1M", &vars, Some(file.as_fd()));
     drop(file);
     r.paused();
     until("inherited file closed", || !locked(&path));
@@ -387,4 +430,10 @@ fn a_stale_hold_variable_gives_the_command_its_own_hold() {
     );
     r.go();
     assert_eq!(r.finish(), (0, String::new()));
+    let fd3 = [
+        "fds 0 1 2 3",
+        "fd3 hold true readonly true",
+        &format!("hold {own}"),
+    ];
+    assert_eq!(r.said(), [&fd3[..], &["unbudgeted -"]].concat());
 }

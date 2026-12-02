@@ -3,23 +3,24 @@
 
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
-use std::os::fd::{AsFd, OwnedFd};
+use std::os::fd::OwnedFd;
 
 use coreslot_core::spec::{Request, Untrusted, format_mib};
 use coreslot_core::wire::escape::escape_human;
 
+use super::child::Launch;
 use crate::exit::{ExitStatus, Io};
 
 /// Runs the command of a pass-through, inside its parent's reservation, or under a parent that
 /// runs outside the budget for `unbudgeted`, which a notice says: it takes no ticket and writes
-/// nothing, and the command gets the environment `inherited` unchanged and the parent's
-/// descriptor `at3` at 3.
+/// nothing, and the command of `launch` gets the environment `inherited` unchanged and the
+/// parent's descriptor, which the run kept, at 3.
 pub fn pass_through(
     io: &mut Io,
+    launch: &mut Launch<'_>,
     unbudgeted: Option<&OsStr>,
     req: &Request,
     inherited: &[(OsString, OsString)],
-    at3: Option<&OwnedFd>,
 ) -> ExitStatus {
     if let Some(reason) = unbudgeted {
         let reason = escape_human(&Untrusted::new(reason.as_encoded_bytes().to_vec()));
@@ -31,7 +32,7 @@ pub fn pass_through(
             return status;
         }
     }
-    super::start_command(inherited, at3.map(AsFd::as_fd))
+    super::start_command(io, launch, inherited, None)
 }
 
 /// Closes the inherited hold descriptor `fd` of a run that is not a pass-through when it is a
