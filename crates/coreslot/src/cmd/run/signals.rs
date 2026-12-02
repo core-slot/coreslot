@@ -65,6 +65,8 @@ pub fn while_running(child: &Child, sig: i32, terminal: bool) {
 /// went out. In terminal mode the command shares the run's group, the terminal's foreground one:
 /// SIGINT and SIGQUIT from the terminal reached the command already, and one sent to the run
 /// alone cannot be told apart, so both are dropped; SIGTERM and SIGHUP go to the command's pid.
+/// A pass-through's command shares the run's group in the same way, which is its caller's to
+/// signal.
 /// Otherwise each goes to the command's own group, or to the command alone once that group is
 /// gone. The run's own group is never signalled.
 ///

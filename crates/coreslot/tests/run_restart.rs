@@ -56,14 +56,14 @@ impl Scratch {
     /// `coreslot run --restart=yes --mem MEM --label LABEL FLAGS -- /bin/sh -c WAIT RELEASE`, with
     /// no coreslot context inherited, its stderr in a file; the file `RELEASE` ends the command.
     fn start(&self, label: &str, mem: &str, flags: &[&str]) -> Run {
-        self.start_pausing(label, mem, flags, "")
+        self.start_with(label, mem, flags, &[])
     }
 
-    /// [`Scratch::start`], the run pausing at the test-hook point `pause`.
-    fn start_pausing(&self, label: &str, mem: &str, flags: &[&str], pause: &str) -> Run {
+    /// [`Scratch::start`], the run's environment with `vars` besides.
+    fn start_with(&self, label: &str, mem: &str, flags: &[&str], vars: &[(&str, &str)]) -> Run {
         let mut cmd = self.command();
-        cmd.env("CORESLOT_TESTHOOK_HEADROOM_MIB", "4096")
-            .env("CORESLOT_TESTHOOK_PAUSE", pause);
+        cmd.env("CORESLOT_TESTHOOK_HEADROOM_MIB", "4096");
+        cmd.envs(vars.iter().copied());
         let (release, err) = (self.0.join(format!("{label}.release")), self.0.join(label));
         cmd.args(["run", "--restart=yes", "--mem", mem, "--label", label]);
         cmd.args(flags);
@@ -373,7 +373,8 @@ fn the_record_lists_processes_only_at_admission() {
         s.readings(&calm(0));
         let a = s.start("A", "600M", &[]);
         s.ticked("A");
-        let b = s.start_pausing("B", "500M", &[], "run.record-snapshot");
+        let pause = [("CORESLOT_TESTHOOK_PAUSE", "run.record-snapshot")];
+        let b = s.start_with("B", "500M", &[], &pause);
         let (done, n) = (AtomicBool::new(false), AtomicU32::new(0));
         let pid = b.child.borrow().id();
         let point = |end: &str| s.0.join(format!("hooks/{pid}.run.record-snapshot.{end}"));
@@ -410,4 +411,20 @@ fn the_record_lists_processes_only_at_admission() {
         });
         assert_eq!(n.load(Relaxed), u32::from(on), "telemetry {on}");
     }
+}
+
+/// An ordinary run's `enqueue` says why an inherited `CORESLOT_HOLD` did not make it a
+/// pass-through, here a name that is not a hold's, and has no `nested_miss` without one.
+/// Mutation: leave `nested_miss` out of `enqueue` (M's line lacks it).
+#[test]
+fn enqueue_says_why_an_inherited_hold_did_not_count() {
+    let s = scratch("miss");
+    let m = s.start_with("M", "100M", &[], &[("CORESLOT_HOLD", "not-a-hold")]);
+    let n = s.start("N", "100M", &[]);
+    assert_eq!(m.finish(), 0, "{}", m.stderr());
+    assert_eq!(n.finish(), 0, "{}", n.stderr());
+    let enqueue = |label| s.events(label).into_iter().find(|e| e["e"] == "enqueue");
+    let (m, n) = (enqueue("M").unwrap(), enqueue("N").unwrap());
+    assert_eq!(m["nested_miss"], "malformed", "{m}");
+    assert!(n.get("nested_miss").is_none(), "{n}");
 }
