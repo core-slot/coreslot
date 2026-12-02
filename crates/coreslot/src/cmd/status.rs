@@ -100,7 +100,7 @@ fn fails_open(snap: &Snapshot) -> bool {
 
 /// The snapshot of a machine where nothing has run: no state directory, so nothing in it, and the
 /// configuration and the machine's memory as the engine's snapshot reads them.
-fn unread(paths: &Paths, now: Clock) -> Snapshot {
+pub(crate) fn unread(paths: &Paths, now: Clock) -> Snapshot {
     let cfg = config::read(paths);
     let machine = cfg.as_ref().ok().map(|_| config::machine());
     let config_error = match (&cfg, &machine) {

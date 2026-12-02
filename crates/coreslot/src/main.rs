@@ -47,7 +47,7 @@ fn dispatch(command: Command, io: &mut Io) -> ExitStatus {
         Command::Trim(_) => "trim",
         Command::Stop(_) => "stop",
         Command::Watch(_) => "watch",
-        Command::Doctor(_) => "doctor",
+        Command::Doctor(opts) => return cmd::doctor::run(&opts, io),
         Command::Stats(opts) => return cmd::stats::run(&opts, io),
         Command::Report(opts) => return cmd::report::run(&opts, io),
     };
@@ -82,6 +82,6 @@ mod tests {
         => 64 |  | usage: coreslot <command> [arguments]
         run --refusal-code 70 -- true => 64 |  | coreslot: invalid option '--refusal-code'
         run --noESC[31m -- true => 64 |  | coreslot: invalid option '--no\\x1b[31m'
-        doctor => 70 |  | coreslot: doctor: this command is not built yet
+        watch observe => 70 |  | coreslot: watch: this command is not built yet
     ";
 }
