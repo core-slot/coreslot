@@ -26,27 +26,17 @@ pub mod trim;
 pub mod tunables;
 pub mod watchmode;
 
-use std::io::ErrorKind::NotFound;
-use std::os::unix::fs::MetadataExt;
-use std::sync::{Mutex, PoisonError};
-
 use crate::config::{self, Config, Paths};
 use crate::engine::classify::understood;
 use crate::engine::errors::Open;
 use crate::errors::StateError;
-use crate::store::{Count, Store, count};
+use crate::store::Store;
 
 /// An opened state directory and the files beside it.
 pub struct Engine {
     store: Store,
     paths: Paths,
-    /// The configuration as last read, with the stamp of the file it was read from.
-    config: Mutex<Option<(Stamp, Config)>>,
 }
-
-/// What says that `config.toml` changed: its device, inode, mtime and ctime (s and ns each) and
-/// size; zeros where none is.
-type Stamp = (u64, u64, [i64; 4], u64);
 
 impl Engine {
     /// Opens the state directory `config::paths()` names, creating what is missing of it. A
@@ -63,22 +53,13 @@ impl Engine {
     pub fn open_read_only() -> Result<Option<Engine>, StateError> {
         let paths = config::paths()?;
         let store = Store::open_read_only(&paths.state_dir)?;
-        Ok(store.map(|store| Engine::new(store, paths)))
+        Ok(store.map(|store| Engine { store, paths }))
     }
 
     pub(crate) fn with_paths(paths: Paths) -> Result<Engine, Open> {
         let store = Store::open(&paths.state_dir).map_err(Open::State)?;
         understood(store.read_format())?;
-        Ok(Engine::new(store, paths))
-    }
-
-    pub(crate) fn new(store: Store, paths: Paths) -> Engine {
-        let config = Mutex::new(None);
-        Engine {
-            store,
-            paths,
-            config,
-        }
+        Ok(Engine { store, paths })
     }
 
     pub fn store(&self) -> &Store {
@@ -89,45 +70,16 @@ impl Engine {
         &self.paths
     }
 
-    /// The configuration, read again only once its file changed, with this machine's override
+    /// The configuration, read afresh as every attempt reads it, with this machine's override
     /// of the watchdog's mode applied (PROTOCOL.md section 7.15): every reader of the mode reads
-    /// it here. An invalid configuration is a state error, read again at every call.
+    /// it here. An invalid configuration is a state error.
     pub fn config(&self) -> Result<Config, StateError> {
-        let stamp = stamp(&self.paths);
-        let mut kept = self.config.lock().unwrap_or_else(PoisonError::into_inner);
-        let mut c = match kept.as_ref() {
-            Some((s, c)) if Some(*s) == stamp => c.clone(),
-            _ => {
-                count(Count::Config);
-                let c = config::read(&self.paths)?;
-                *kept = stamp.map(|s| (s, c.clone()));
-                c
-            }
-        };
+        crate::store::count(crate::store::Count::Config);
+        let mut c = config::read(&self.paths)?;
         if let Some(mode) = self.store.watch_mode() {
             c.mode = mode;
         }
         Ok(c)
-    }
-}
-
-/// The stamp of the configuration file of `paths`, through symlinks but under the override, where
-/// a symlink is refused; `None` when it cannot be read, and then nothing is kept.
-fn stamp(paths: &Paths) -> Option<Stamp> {
-    let p = &paths.config_file;
-    let m = match paths.config_in_state_dir() {
-        true => p.symlink_metadata(),
-        false => p.metadata(),
-    };
-    match m {
-        Ok(m) => Some((
-            m.dev(),
-            m.ino(),
-            [m.mtime(), m.mtime_nsec(), m.ctime(), m.ctime_nsec()],
-            m.size(),
-        )),
-        Err(e) if e.kind() == NotFound => Some((0, 0, [0; 4], 0)),
-        Err(_) => None,
     }
 }
 
@@ -248,12 +200,11 @@ pub(crate) mod tests {
         assert_eq!(over(dir.as_os_str()), [reset]);
     }
 
-    /// A read of the configuration reads the file again once it changed, though its size did
-    /// not, and applies the mode's override while one is set. Mutations: ignore the override, and
-    /// the last two rows read the file's mode; stamp the file by its size alone, and the second
-    /// row reads the first's mode.
+    /// Every read of the configuration reads the file afresh and applies the mode's override
+    /// while one is set. Mutation: ignore the override, and the last two rows read the file's
+    /// mode.
     #[test]
-    fn config_is_read_again_once_changed_with_the_mode_override() {
+    fn config_is_read_afresh_with_the_mode_override() {
         let s = Scratch::new();
         let Ok(e) = Engine::with_paths(paths_in(&s)) else {
             panic!("the engine did not open");
@@ -264,21 +215,13 @@ pub(crate) mod tests {
             (Mode::Enforce, Some(Mode::Observe), Mode::Observe),
             (Mode::Observe, Some(Mode::Enforce), Mode::Enforce),
         ];
-        for (i, (file, over, want)) in rows.into_iter().enumerate() {
-            let mode = if file == Mode::Observe {
-                "observe"
+        for (file, over, want) in rows {
+            let body = if file == Mode::Observe {
+                "[watch]\nmode = \"observe\"\n"
             } else {
-                "enforce"
+                ""
             };
-            let path = &e.paths().config_file;
-            std::fs::write(path, format!("[watch]\nmode = \"{mode}\"\n")).unwrap();
-            // A clock whose steps are coarser than two writes cannot hide the change.
-            let at = std::time::UNIX_EPOCH + Duration::from_secs(1_000 + i as u64);
-            std::fs::File::options()
-                .write(true)
-                .open(path)
-                .and_then(|f| f.set_modified(at))
-                .unwrap();
+            std::fs::write(&e.paths().config_file, body).unwrap();
             let section = entered(e.store().enter(Duration::from_secs(5)));
             section
                 .set_watch_mode(over)

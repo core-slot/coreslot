@@ -1147,10 +1147,10 @@ pub(crate) mod tests {
     /// A waiter third in the queue whose election comes round with `gen` unchanged opens `gen`
     /// and the ticket just ahead of it and nothing else, decoding no ticket; the head held back
     /// by a quiet job lists the queue once per step, inside the section, and reads the
-    /// configuration no more while it is unchanged. Counts are entries opened, tickets decoded,
-    /// listings of the queue and configuration reads. Mutations: list the queue on every step,
-    /// and the waiter's row reddens; build the step's own snapshot besides the attempt's, and the
-    /// head lists twice.
+    /// configuration once, as every attempt reads it afresh. Counts are entries opened, tickets
+    /// decoded, listings of the queue and configuration reads. Mutations: list the queue on every
+    /// step, and the waiter's row reddens; build the step's own snapshot besides the attempt's,
+    /// and the head lists twice.
     #[test]
     fn a_step_reads_gen_and_the_ticket_ahead_and_the_head_lists_once() {
         use crate::store::counted;
@@ -1169,6 +1169,6 @@ pub(crate) mod tests {
         );
         assert_eq!(counted(), [2, 0, 0, 0], "the waiter's step");
         assert_eq!(waiting(step(&mut head, 250)), (1, WaitReason::Quiet));
-        assert_eq!(counted()[2..], [1, 0], "the head's step");
+        assert_eq!(counted()[2..], [1, 1], "the head's step");
     }
 }
