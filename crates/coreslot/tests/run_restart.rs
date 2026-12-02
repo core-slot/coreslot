@@ -2,9 +2,9 @@
 //! state directory with the machine readings stepped through the readings hook: a run stopped once
 //! comes back at its first arrival and finishes, with a run-log line per attempt and its events in
 //! order; one stopped three times gives up; one stopped under `--no-wait` is refused; a fail-open
-//! run leaves its line; the record lists processes only for its lines. Every command ends by itself
-//! within 60 s, every run is killed when its test lets go of it, and the tests signal only the runs
-//! they started.
+//! run leaves its line; the record lists processes only at an admission. Every command ends by
+//! itself within 60 s, every run is killed when its test lets go of it, and the tests signal only
+//! the runs they started.
 #![cfg(feature = "testhooks")]
 
 use std::cell::RefCell;
@@ -437,12 +437,13 @@ fn a_fail_open_run_leaves_its_line_and_events() {
     assert_eq!(events[2]["record"]["fail_open"], "");
 }
 
-/// The record lists the process table for a waiting run's lines alone: at the start of its wait,
-/// 30 s later and at its admission, however often the wait steps in between; with telemetry off,
-/// never. Each listing is counted at its pause point, which the test releases at once. Mutation:
-/// list for the record at every step.
+/// The record lists the process table of its own only at a waiting run's admission, however
+/// often the wait steps before it: its waiting lines, at the start of the wait and 30 s later,
+/// take the snapshot of the line a person reads; with telemetry off, never. Each listing is
+/// counted at its pause point, which the test releases at once. Mutations: list for the record at
+/// every step; list for each waiting line (3).
 #[test]
-fn the_record_lists_processes_only_for_its_lines() {
+fn the_record_lists_processes_only_at_admission() {
     for on in [true, false] {
         let s = Scratch::new(if on { "listed-on" } else { "listed-off" });
         if !on {
@@ -490,6 +491,6 @@ fn the_record_lists_processes_only_for_its_lines() {
             assert_eq!(b.finish(), 0, "{}", b.stderr());
             done.store(true, Relaxed);
         });
-        assert_eq!(n.load(Relaxed), if on { 3 } else { 0 }, "telemetry {on}");
+        assert_eq!(n.load(Relaxed), u32::from(on), "telemetry {on}");
     }
 }

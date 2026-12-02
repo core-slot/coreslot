@@ -8,6 +8,7 @@ use std::time::Duration;
 use coreslot_core::engine::Engine;
 use coreslot_core::engine::errors::Refusal;
 use coreslot_core::engine::grant::Grant;
+use coreslot_core::engine::report::Snapshot;
 use coreslot_core::engine::ticket::{Step, Ticket, Waiting};
 use coreslot_core::memsample::Sampler;
 use coreslot_core::spec::{MonoNs, Request};
@@ -46,8 +47,8 @@ pub trait Around {
     fn before_step(&mut self) {}
     /// After each step, with what left the ticket waiting; `None` when it did not wait.
     fn stepped(&mut self, _w: Option<&Waiting>) {}
-    /// With each waiting line a person reads.
-    fn line(&mut self, _w: &Waiting) {}
+    /// With each waiting line a person reads, and the snapshot it was read from.
+    fn line(&mut self, _w: &Waiting, _snap: Option<&Snapshot>) {}
 }
 
 /// Waits for `req`'s grant on `engine` until `end`, the run's `--timeout`, with `opts`'s
@@ -110,9 +111,10 @@ pub fn wait<'e>(
         };
         let now = RealClock.now().mono;
         if now >= next_line {
-            let text = line.render(engine, req, &w, gap(now, waiting), &mut sampler);
+            let snap = engine.snapshot(Some(&mut sampler), || RealClock.now()).ok();
+            let text = line.render(req, &w, gap(now, waiting), snap.as_ref());
             let _ = io.err(&text);
-            around.line(&w);
+            around.line(&w, snap.as_ref());
             next_line = after(now, LINE_EVERY);
         }
         // `due` counts from the clock the step last read, before it waited for the section.

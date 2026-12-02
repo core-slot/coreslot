@@ -210,8 +210,9 @@ impl<'s> Record<'s> {
         secs
     }
 
-    /// The `waiting` line beside the one a person reads of `req` left waiting as `w` says.
-    pub fn waiting(&mut self, engine: &Engine, req: &Request, w: &Waiting) {
+    /// The `waiting` line beside the one a person reads of `req` left waiting as `w` says, from
+    /// that line's snapshot `snap`.
+    pub fn waiting(&mut self, req: &Request, w: &Waiting, snap: Option<&Snapshot>) {
         if !self.on {
             return;
         }
@@ -225,9 +226,9 @@ impl<'s> Record<'s> {
         if let WaitReason::RestartCalm { left } = w.reason {
             f = f.with("calm_left_s", left.as_secs_f64());
         }
-        if let Some(s) = listed(engine) {
+        if let Some(s) = snap {
             let now = s.now;
-            f = memory(f, &s, req.real_memory).with("holders", holders(&s.holds, now.wall.0));
+            f = memory(f, s, req.real_memory).with("holders", holders(&s.holds, now.wall.0));
             if s.watch.sampled_ns.0 != 0 {
                 let age = now.wall.0.saturating_sub(s.watch.sampled_ns.0).max(0) / 1_000_000;
                 f = f
@@ -429,8 +430,8 @@ fn holders(holds: &[HoldView], now_ns: i64) -> Vec<serde_json::Value> {
 }
 
 /// The state directory now with its memory and its holds, which lists the process table: a
-/// call site reaches it only with telemetry on, and only for a line, never for a step. A test build
-/// can pause at `run.record-snapshot` to count it.
+/// call site reaches it only with telemetry on, and only at an admission, never for a step. A test
+/// build can pause at `run.record-snapshot` to count it.
 fn listed(engine: &Engine) -> Option<Snapshot> {
     hooks::point("run.record-snapshot");
     engine

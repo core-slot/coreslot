@@ -6,6 +6,7 @@ use std::ffi::OsString;
 
 use coreslot_core::engine::Engine;
 use coreslot_core::engine::errors::{Open, Refusal, Stopped};
+use coreslot_core::engine::report::Snapshot;
 use coreslot_core::engine::ticket::Waiting;
 use coreslot_core::runstats;
 use coreslot_core::spec::{Kib, MAX_NEED_MIB, MAX_STOPS, Mib, Request};
@@ -212,8 +213,8 @@ impl Around for Steps<'_, '_> {
         self.rec.stepped(w.map(|w| w.reason));
     }
 
-    fn line(&mut self, w: &Waiting) {
-        self.rec.waiting(self.engine, self.req, w);
+    fn line(&mut self, w: &Waiting, snap: Option<&Snapshot>) {
+        self.rec.waiting(self.req, w, snap);
     }
 }
 

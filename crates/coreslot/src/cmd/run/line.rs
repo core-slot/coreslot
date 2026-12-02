@@ -7,13 +7,12 @@ use std::os::fd::AsFd;
 use std::os::unix::fs::FileTypeExt;
 use std::time::Duration;
 
-use coreslot_core::engine::Engine;
+use coreslot_core::engine::report::Snapshot;
 use coreslot_core::engine::ticket::Waiting;
-use coreslot_core::memsample::Sampler;
 use coreslot_core::spec::{Request, WallNs, format_mib};
 
 use crate::exit::Io;
-use crate::support::{RealClock, holders_text, reason_text};
+use crate::support::{holders_text, reason_text};
 use crate::text::duration_text;
 
 /// What the first line adds when stdin is a pipe: the command writing it may hold the memory this
@@ -45,25 +44,23 @@ impl WaitingLine {
     }
 
     /// The line of a run asking `req` that has waited `waited` and was left waiting as `w`
-    /// says. Why it waits and the holders come from one snapshot of `engine`; a container request
+    /// says. Why it waits and the holders come from one snapshot, `snap`; a container request
     /// with a hold live waits on neither the queue nor the holds, so its line gives neither. A
-    /// snapshot that fails leaves them out. Every label passes through the escaper.
+    /// snapshot that failed, `None`, leaves them out. Every label passes through the escaper.
     pub fn render(
         &mut self,
-        engine: &Engine,
         req: &Request,
         w: &Waiting,
         waited: Duration,
-        sampler: &mut Sampler,
+        snap: Option<&Snapshot>,
     ) -> String {
-        let snap = engine.snapshot(Some(sampler), || RealClock.now()).ok();
-        let why = snap.as_ref().map(|s| reason_text(&w.reason, s, req));
+        let why = snap.map(|s| reason_text(&w.reason, s, req));
         let why = why.filter(|t| !t.is_empty()).map(|t| format!("; {t}"));
-        let now = snap.as_ref().map_or(WallNs(0), |s| s.now.wall);
-        let mut holds = snap.map(|s| s.holds).unwrap_or_default();
+        let now = snap.map_or(WallNs(0), |s| s.now.wall);
+        let mut holds = snap.map_or(&[][..], |s| &s.holds[..]);
         let mut place = format!(": position {}", w.position);
         if req.real_memory && !holds.is_empty() {
-            (place, holds) = (String::new(), Vec::new());
+            (place, holds) = (String::new(), &[]);
         }
         let first = std::mem::replace(&mut self.first, false);
         let pipe = if first && self.pipe { PIPE_NOTE } else { "" };
@@ -72,7 +69,7 @@ impl WaitingLine {
             format_mib(req.need),
             duration_text(waited),
             why.unwrap_or_default(),
-            holders_text(&holds, now),
+            holders_text(holds, now),
             if first { ADVICE } else { "" },
         )
     }
