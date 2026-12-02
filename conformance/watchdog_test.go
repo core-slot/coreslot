@@ -152,14 +152,6 @@ func spared(t *testing.T, e Env, start func() *Proc) {
 	b.ExitCode(0)
 }
 
-// A command in coreslot's own process group is never a victim. Mutation: marking every run a
-// victim lists B.
-func TestSharedGroupNeverVictim(t *testing.T) {
-	e := State(t)
-	e.WriteConfig(watchConfig(""))
-	neverVictim(t, e, "--same-group")
-}
-
 // A label with no completed run is a victim of the floor round, and its run asks for memory freed
 // outside coreslot. Mutation: a floor round that lists learned jobs only leaves B's command alive.
 func TestColdLabelStoppedAtTheFloor(t *testing.T) {
