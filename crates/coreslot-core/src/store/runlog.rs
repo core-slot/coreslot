@@ -283,20 +283,26 @@ impl Section<'_> {
         self.rotate(Entry::Log, RUN_LOG, RUN_LOG_OLD, ROTATE_RUN_LOG_AT)
     }
 
-    /// Renames the file `f` of the directory `e` to `old`, replacing the older generation,
-    /// when it is at or above `at` bytes; an absent directory or file rotates nothing.
-    pub(crate) fn rotate(&self, e: Entry, f: &str, old: &str, at: u64) -> Result<(), StateError> {
+    /// Renames the file `name` of the directory `e` to `old`, replacing the older generation,
+    /// when it is at or above `bound` bytes; an absent directory or file rotates nothing.
+    pub(crate) fn rotate(
+        &self,
+        e: Entry,
+        name: &str,
+        old: &str,
+        bound: u64,
+    ) -> Result<(), StateError> {
         let Some(d) = self.store.existing_dir(e)? else {
             return Ok(());
         };
         let dir = self.store.path.join(e.row().name);
-        let (name, old) = (OsStr::new(f), OsStr::new(old));
+        let (name, old) = (OsStr::new(name), OsStr::new(old));
         let st = match d.stat_at(name) {
             Err(e) if e.kind() == NotFound => return Ok(()),
             st => st.map_err(|e| unusable(&dir.join(name), e))?,
         };
         check(&dir.join(name), &st, false, ENTRY_CLOSED)?;
-        if st.size < at {
+        if st.size < bound {
             return Ok(());
         }
         match d.stat_at(old) {

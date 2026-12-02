@@ -792,22 +792,29 @@ mod tests {
                 round: &Err(no),
                 ..i
             });
-            let want = json!([null, null, null, why]);
-            assert_eq!(json!(pick(&[l], &keys)[0]), want, "{why:?}");
+            assert_eq!(
+                json!(pick(&[l], &keys)[0]),
+                json!([null, null, null, why]),
+                "{why:?}"
+            );
         }
         let none = Ok(StopRound {
             stop: vec![],
             floor: true,
         });
         let l = line(SampleInputs { round: &none, ..i });
-        let want = json!([null, 100, [names[0]], "nobody_stoppable"]);
-        assert_eq!(json!(pick(&[l], &keys)[0]), want);
+        assert_eq!(
+            json!(pick(&[l], &keys)[0]),
+            json!([null, 100, [names[0]], "nobody_stoppable"])
+        );
         let l = line(SampleInputs {
             host: Some(&host(30, 6)),
             ..i
         });
-        let cpu = ["cpu_busy_pct", "psi_cpu_some_us_s"];
-        assert!(cpu.iter().all(|k| !has(&l, &[k])), "{l}");
+        assert!(
+            !has(&l, &["cpu_busy_pct"]) && !has(&l, &["psi_cpu_some_us_s"]),
+            "{l}"
+        );
         let l = line(SampleInputs {
             host: None,
             pressure_level: Some(0),
@@ -815,8 +822,10 @@ mod tests {
         });
         let keys = "t_ns jobs live_holds room_mib headroom_mib headroom_ok reserve_mib load5 wired";
         let keys: Vec<_> = keys.split(' ').chain(["load1", "pressure_level"]).collect();
-        let want = json!([0, [], 0, 0, 0, false, 0, null, 2, null, null]);
-        assert_eq!(json!(pick(&[l], &keys)[0]), want);
+        assert_eq!(
+            json!(pick(&[l], &keys)[0]),
+            json!([0, [], 0, 0, 0, false, 0, null, 2, null, null])
+        );
     }
 
     /// At the bound, the tick's line goes into a new `samples.jsonl` once both files are rotated
