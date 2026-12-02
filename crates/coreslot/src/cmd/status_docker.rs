@@ -8,7 +8,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use coreslot_core::docker::{self, Container, NoReading, Off, Reading};
-use coreslot_core::memsample::{self, DockerVm, Sampler};
+use coreslot_core::memsample::{self, DockerVm, DockerVmState, Sampler};
 use coreslot_core::spec::{Mib, Untrusted, format_mib};
 use coreslot_core::wire::escape::escape_human;
 use serde::{Serialize, Serializer};
@@ -16,8 +16,8 @@ use serde::{Serialize, Serializer};
 /// The whole reading: one deadline for every call.
 const READ_BUDGET: Duration = Duration::from_secs(2);
 
-/// What `status --docker` read. Only `Ok` carries figures: the VM process, the VM's memory as the
-/// engine reports it, and the running containers in the engine's order.
+/// What `status --docker` read. Only `Ok` carries figures: the VM process when it is identified,
+/// the VM's memory as the engine reports it, and the running containers in the engine's order.
 pub enum DockerView {
     Off(Off),
     NotRunning,
@@ -25,7 +25,7 @@ pub enum DockerView {
     /// A failed call; for `NoSocket`, the places looked at.
     NoReading(NoReading, Vec<PathBuf>),
     Ok {
-        vm: DockerVm,
+        vm: Option<DockerVm>,
         mem: Mib,
         containers: Vec<Container>,
     },
@@ -37,20 +37,30 @@ pub fn docker_view(sampler: &mut Sampler) -> DockerView {
     if let Some(off) = docker::off() {
         return DockerView::Off(off);
     }
-    let Some(vm) = memsample::docker_vm(sampler) else {
-        return DockerView::NotRunning;
-    };
-    let reading = match docker::socket() {
+    let read = || match docker::socket() {
         Some(s) => docker::read(&s, READ_BUDGET),
         None => Reading::NoReading(NoReading::NoSocket),
     };
-    view_of(vm, reading, docker::candidates)
+    view_of(
+        memsample::docker_vm_state(sampler),
+        read,
+        docker::candidates,
+    )
 }
 
-/// The view of a reading taken while `vm` runs; `looked_at` is asked only when no socket was
-/// found.
-pub fn view_of(vm: DockerVm, r: Reading, looked_at: impl FnOnce() -> Vec<PathBuf>) -> DockerView {
-    match r {
+/// The view of the VM's state: none running reads nothing, and a VM identified or not reads the
+/// engine. `looked_at` is asked only when no socket was found.
+pub fn view_of(
+    vm: DockerVmState,
+    read: impl FnOnce() -> Reading,
+    looked_at: impl FnOnce() -> Vec<PathBuf>,
+) -> DockerView {
+    let vm = match vm {
+        DockerVmState::NotRunning => return DockerView::NotRunning,
+        DockerVmState::Identified(vm) => Some(vm),
+        DockerVmState::NotIdentified => None,
+    };
+    match read() {
         Reading::Ok {
             vm_mem: mem,
             containers,
@@ -97,9 +107,12 @@ pub fn docker_text(v: &DockerView) -> String {
     };
     let free = free_est(mem, containers);
     let free = u64::try_from(free).map_or_else(|_| format!("{free} MiB"), |f| format_mib(Mib(f)));
-    let (v, foot) = (format_mib(mem), format_mib(vm.footprint));
+    let foot = vm.map_or("VM not identified".into(), |vm| {
+        format!("footprint {}", format_mib(vm.footprint))
+    });
     let mut out = format!(
-        "docker: V {v}  footprint {foot}  free_est {free} (an estimate: V less the containers' usage)\n"
+        "docker: V {}  {foot}  free_est {free} (an estimate: V less the containers' usage)\n",
+        format_mib(mem)
     );
     out += if containers.is_empty() {
         "containers: none running\n"
@@ -193,10 +206,10 @@ impl Serialize for DockerView {
                 mem,
                 containers,
             } => {
-                let (mem_mib, footprint_mib) = (Some(mem.0), Some(vm.footprint.0));
+                let (mem_mib, footprint_mib) = (Some(mem.0), vm.map(|vm| vm.footprint.0));
                 let vm = Vm {
                     mem_mib,
-                    identified: true,
+                    identified: footprint_mib.is_some(),
                     footprint_mib,
                 };
                 (
@@ -250,14 +263,14 @@ mod tests {
         }
     }
 
-    /// The view of a reading while the VM runs with a footprint of 4 GiB.
+    /// The view of a reading while the VM runs, identified with a footprint of 4 GiB.
     fn view(r: Reading, looked: Vec<PathBuf>) -> V {
         let vm = DockerVm {
             pid: Pid::new(7).unwrap(),
             start_ns: 7,
             footprint: Mib(4096),
         };
-        view_of(vm, r, || looked)
+        view_of(DockerVmState::Identified(vm), || r, || looked)
     }
 
     fn ok(containers: Vec<Container>) -> V {
@@ -374,5 +387,38 @@ mod tests {
             serde_json::to_value(&over).unwrap()["free_est_mib"],
             json!(-808)
         );
+    }
+
+    /// A VM that runs but cannot be identified still reads the engine and lists the containers, with
+    /// no footprint; no VM reads nothing. Mutations: taking "not identified" for "no VM" answers
+    /// not_running; writing it as identified gives a footprint; reading with no VM calls `read`.
+    #[test]
+    fn vm_not_identified_still_lists() {
+        let read = || Reading::Ok {
+            vm_mem: Mib(8192),
+            containers: vec![db()],
+        };
+        let v = view_of(DockerVmState::NotIdentified, read, Vec::new);
+        let text = docker_text(&v);
+        let head = "docker: V 8 GiB  VM not identified  free_est 7.7 GiB (an estimate";
+        assert!(
+            text.starts_with(head) && text.contains("  db  postgres:16  "),
+            "{text}"
+        );
+        let d = serde_json::to_value(&v).unwrap();
+        let vm = json!({"mem_mib": 8192, "identified": false, "footprint_mib": null});
+        assert_eq!(
+            (
+                &d["state"],
+                &d["vm"],
+                d["containers"].as_array().unwrap().len()
+            ),
+            (&json!("ok"), &vm, 1)
+        );
+        let unread = || -> Reading { panic!("read with no VM") };
+        assert!(matches!(
+            view_of(DockerVmState::NotRunning, unread, Vec::new),
+            V::NotRunning
+        ));
     }
 }
