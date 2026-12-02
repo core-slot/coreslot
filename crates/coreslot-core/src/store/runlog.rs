@@ -96,6 +96,8 @@ fn known<T: PartialOrd>(v: Option<T>, r: RangeInclusive<T>) -> Option<Option<T>>
 /// decode, and one with a value out of its range. A reader skips and counts such a line, so that
 /// no extreme value reaches the figures learned from the log.
 fn decode(line: &[u8]) -> Option<RunRecord> {
+    #[cfg(test)]
+    DECODED.set(DECODED.get() + 1);
     if line.len() > MAX_RUN_LINE {
         return None;
     }
@@ -118,6 +120,20 @@ fn decode(line: &[u8]) -> Option<RunRecord> {
         container: l.container,
     })
 }
+
+/// [`decode`] for a line of the label `label`, not empty; `None` for any other line. A line
+/// without a backslash has its strings between quotes as they are: one with no such piece equal
+/// to the label is skipped undecoded.
+fn decode_of(line: &[u8], label: &Label) -> Option<RunRecord> {
+    let plain = !line.contains(&b'\\');
+    if plain && !line.split(|&b| b == b'"').any(|s| s == label.as_bytes()) {
+        return None;
+    }
+    decode(line).filter(|r| r.label == *label)
+}
+
+#[cfg(test)]
+thread_local!(static DECODED: std::cell::Cell<u32> = const { std::cell::Cell::new(0) });
 
 impl RunRecord {
     /// Whether every figure is within the range `decode` reads; a NaN or an infinity is in none.
@@ -224,28 +240,46 @@ impl Store {
     pub fn read_runs(&self) -> Result<(Vec<RunRecord>, usize), StateError> {
         let (mut runs, mut skipped) = (Vec::new(), 0);
         for name in [RUN_LOG_OLD, RUN_LOG] {
-            let path = self.path.join(Entry::Log.row().name).join(name);
-            let Some((mut f, size)) = self.open_log(name, false)? else {
-                continue;
-            };
-            // One byte before the bound, which says whether a line starts at it.
-            let from = size.saturating_sub(MAX_READ + 1);
-            let mut data = Vec::new();
-            let read = f.seek(SeekFrom::Start(from));
-            let read = read.and_then(|_| (&mut f).take(MAX_READ + 1).read_to_end(&mut data));
-            read.map_err(|e| Op::Read.at(&path, e))?;
-            let mut lines = data.split_inclusive(|&b| b == b'\n');
-            if from > 0 {
-                lines.next(); // the line the bound cuts is no line
-            }
-            for line in lines {
-                match decode(line) {
-                    Some(r) => runs.push(r),
-                    None => skipped += 1,
-                }
-            }
+            self.each_line(name, |line| match decode(line) {
+                Some(r) => runs.push(r),
+                None => skipped += 1,
+            })?;
         }
         Ok((runs, skipped))
+    }
+
+    /// [`Store::read_runs`]' records of `label` alone, read once; none for the empty label,
+    /// whose runs are never counted.
+    pub fn read_runs_of(&self, label: &Label) -> Result<Vec<RunRecord>, StateError> {
+        let mut runs = Vec::new();
+        if label.as_bytes().is_empty() {
+            return Ok(runs);
+        }
+        for name in [RUN_LOG_OLD, RUN_LOG] {
+            self.each_line(name, |line| runs.extend(decode_of(line, label)))?;
+        }
+        Ok(runs)
+    }
+
+    /// Each line of the generation `name`, none when it is absent, from at most its last 16 MiB,
+    /// from the first whole line in them, read into a buffer reserved from its size.
+    fn each_line(&self, name: &str, each: impl FnMut(&[u8])) -> Result<(), StateError> {
+        let path = self.path.join(Entry::Log.row().name).join(name);
+        let Some((mut f, size)) = self.open_log(name, false)? else {
+            return Ok(());
+        };
+        // One byte before the bound, which says whether a line starts at it.
+        let from = size.saturating_sub(MAX_READ + 1);
+        let mut data = Vec::with_capacity(usize::try_from(size - from).unwrap_or(0));
+        let read = f.seek(SeekFrom::Start(from));
+        let read = read.and_then(|_| f.take(MAX_READ + 1).read_to_end(&mut data));
+        read.map_err(|e| Op::Read.at(&path, e))?;
+        let mut lines = data.split_inclusive(|&b| b == b'\n');
+        if from > 0 {
+            lines.next(); // the line the bound cuts is no line
+        }
+        lines.for_each(each);
+        Ok(())
     }
 
     /// The log file `name` through the filesystem policy, and its size: for appending, created
@@ -495,6 +529,37 @@ mod tests {
         assert_eq!(ok(store.read_runs()), (vec![r; 400], 0));
     }
 
+    /// A read for a label decodes whole only the lines that can be its, equals a whole read kept
+    /// to it, and reads the log as it now is, even one written anew in place as on a reused inode;
+    /// the empty label reads nothing. Mutations: decode every line whole; skip a line with a
+    /// backslash; keep what an earlier read found; read for the empty label.
+    #[test]
+    fn a_read_for_one_label() {
+        let s = Scratch::new();
+        let store = open(&s);
+        let x = Label::new(b"x".to_vec()).unwrap();
+        let check = |label: &Label, want: u32| {
+            DECODED.take();
+            let got = ok(open(&s).read_runs_of(label));
+            assert_eq!(DECODED.take(), want);
+            let all = ok(store.read_runs()).0.into_iter();
+            let all = all.filter(|r| r.label == *label && !label.as_bytes().is_empty());
+            assert_eq!(got, all.collect::<Vec<_>>());
+        };
+        for l in ["x", "y", "z", "w"].repeat(10) {
+            ok(store.append_run(&record(l, "")));
+        }
+        // A label spelled with an escape is decoded, and so is the torn last line.
+        let more = format!("{}\n{}", line(r"\u0078", ""), line("x", ""));
+        let f = OpenOptions::new().append(true).open(log(&s, RUN_LOG));
+        std::io::Write::write_all(&mut f.unwrap(), more.as_bytes()).unwrap();
+        check(&x, 12);
+        let other = format!("{}\n{}\n", line("y", ""), line("", ""));
+        std::fs::write(log(&s, RUN_LOG), other.repeat(50)).unwrap();
+        check(&x, 0);
+        check(&Label::new(Vec::new()).unwrap(), 0);
+    }
+
     /// A generation larger than the bound is read from its end, from the first whole line.
     /// Mutation: read the whole file, which reads the oversized first line and skips it.
     #[test]
@@ -507,6 +572,7 @@ mod tests {
         ok(store.append_run(&failed("y", 4000)));
         let last = record("last", "");
         ok(store.append_run(&last));
+        assert_eq!(ok(store.read_runs_of(&last.label)), vec![last.clone()]);
         assert_eq!(ok(store.read_runs()), (vec![last], 0));
     }
 }

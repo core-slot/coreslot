@@ -142,6 +142,7 @@ pub(super) fn run_granted(
         pinned: matches!(asked.source, NeedSource::Flag | NeedSource::Pin),
         stoppable: opts.restart == Some(true) && !asked.no_restart,
         stops: u64::try_from(stops).unwrap_or(u64::MAX),
+        stats: &asked.stats,
         emit,
     };
     let e = start_ticking(
