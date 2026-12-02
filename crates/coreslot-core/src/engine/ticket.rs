@@ -17,14 +17,14 @@ use crate::engine::errors::Refusal;
 use crate::engine::gate::{AdmissionPath, Gate, calm_left, machine_gate};
 use crate::engine::grant::Grant;
 use crate::engine::report::{Snapshot, WaitReason, hold_view, mem_view};
-use crate::errors::StateError;
+use crate::errors::{Op, StateError};
 use crate::hooks::{self, point};
 use crate::memsample::Sampler;
 use crate::spec::{Mib, MonoNs, Ns, Pid, Request, TicketId, WallNs};
 use crate::store::Store;
 use crate::store::holds::LiveHold;
 use crate::store::layout::Entry;
-use crate::store::policy::{FILE_MODE, Stray, unusable};
+use crate::store::policy::{FILE_MODE, Stray};
 use crate::store::publish::TicketLock;
 use crate::store::section::{Busy, Section};
 use crate::store::side::{Job, hold_id};
@@ -387,7 +387,7 @@ impl<'e> Ticket<'e> {
         if let Some(lock) = &self.lock {
             let queue = self.engine.store().path().join(Entry::Queue.row().name);
             let path = queue.join(self.name.format());
-            touch(lock.as_fd()).map_err(|e| Refusal::Strict(unusable(&path, e)))?;
+            touch(lock.as_fd()).map_err(|e| Refusal::Strict(Op::Chtimes.at(&path, e)))?;
         }
         point("ticket.refreshed");
         let (mono, wall) = self.refreshed;
@@ -451,7 +451,7 @@ fn requested(st: &Store, e: Entry, id: &TicketId) -> Result<bool, StateError> {
         .unwrap_or(u64::MAX)
         .saturating_add(1);
     let read = (&mut f).take(limit).read_to_end(&mut body);
-    read.map_err(|err| unusable(&st.path().join(e.row().name).join(&name), err))?;
+    read.map_err(|err| Op::Read.at(&st.path().join(e.row().name).join(&name), err))?;
     Ok(Cancel::decode(&body).is_ok())
 }
 

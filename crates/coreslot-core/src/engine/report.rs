@@ -17,7 +17,7 @@ use crate::engine::Engine;
 use crate::engine::decide::Clock;
 use crate::engine::gate::{GateReason, calm_left};
 use crate::engine::reserve::{expected_wait, left_s, reserve, room};
-use crate::errors::StateError;
+use crate::errors::{Op, StateError};
 use crate::memsample::Sampler;
 use crate::spec::{HoldName, HostNs, Mib, Pid, ProcRoot, TicketId, Untrusted, WallNs, format_mib};
 use crate::state::{fresh, room_of};
@@ -26,7 +26,7 @@ use crate::store::format::FormatState;
 use crate::store::r#gen::Gen;
 use crate::store::holds::{LiveHold, probe};
 use crate::store::layout::Entry;
-use crate::store::policy::{FILE_MODE, Stray, unusable};
+use crate::store::policy::{FILE_MODE, Stray};
 use crate::store::side::hold_id;
 use crate::store::{Ignored, Store};
 use crate::watch::{Level, stop_preview};
@@ -529,7 +529,7 @@ fn read_entry(
     let read = (&mut o.file)
         .take(limit.saturating_add(1))
         .read_to_end(&mut body);
-    read.map_err(|err| unusable(&path, err))?;
+    read.map_err(|err| Op::Read.at(&path, err))?;
     let dead = probe_it && probe(&o.file, &path)?;
     Ok(Some((body, o.stat.mtime_ns, dead)))
 }
@@ -539,7 +539,7 @@ fn read_entry(
 fn section_info(st: &Store) -> Result<SectionInfo, StateError> {
     let path = st.path().join(Entry::AdmitLock.row().name);
     let held = match st.open_entry(Entry::AdmitLock, OsStr::new(""), READ) {
-        Ok(o) => !try_lock_exclusive(o.file.as_fd()).map_err(|e| unusable(&path, e))?,
+        Ok(o) => !try_lock_exclusive(o.file.as_fd()).map_err(|e| Op::Flock.at(&path, e))?,
         Err(Stray::State(e)) => return Err(e),
         Err(_) => false,
     };

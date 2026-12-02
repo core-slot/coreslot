@@ -62,7 +62,11 @@ pub(crate) fn check(path: &Path, st: &Stat, want_dir: bool, closed: u32) -> Resu
             StateError::Mode { path, mode }
         }
         (Kind::Dir, true) | (Kind::File, false) => return Ok(()),
-        _ => StateError::WrongType { path, want_dir },
+        _ => StateError::WrongType {
+            path,
+            want_dir,
+            mode: st.mode,
+        },
     })
 }
 
@@ -74,27 +78,6 @@ pub(crate) fn fault(p: &Path, st: io::Result<Stat>, dir: bool, closed: u32) -> O
 
 pub(crate) fn bytes_of(path: &Path) -> Vec<u8> {
     path.as_os_str().as_bytes().to_vec()
-}
-
-/// The operation `op` on `path` that failed with `err`, said as the reference client's system
-/// error: `open <path>: permission denied`.
-pub(crate) fn io_error(op: &'static str, path: &Path, err: &io::Error) -> StateError {
-    let text = err.to_string();
-    let os = err.raw_os_error().map(|n| format!(" (os error {n})"));
-    let reason = os.and_then(|os| text.strip_suffix(&os)).unwrap_or(&text);
-    let mut chars = reason.chars();
-    let first = chars.next().map(|c| c.to_lowercase().to_string());
-    let detail = first.unwrap_or_default() + chars.as_str();
-    StateError::Io {
-        op,
-        path: bytes_of(path),
-        detail,
-    }
-}
-
-pub(crate) fn unusable(path: &Path, detail: impl std::fmt::Display) -> StateError {
-    let (path, detail) = (bytes_of(path), detail.to_string());
-    StateError::Unusable { path, detail }
 }
 
 /// `fstat` of an open file, or `lstat` of a path, as the policy reads it.
@@ -543,7 +526,7 @@ pub(crate) mod tests {
 
     /// A directory or a file of the layout that cannot be opened is the system's error on it, as
     /// the reference client printed it. Skipped as root, who opens a mode-000 entry. Mutation:
-    /// build it with `unusable` again, and both rows redden.
+    /// build it without its operation, and both rows redden.
     #[test]
     fn an_entry_that_cannot_be_opened_is_the_systems_error() {
         if real_uid() == 0 {

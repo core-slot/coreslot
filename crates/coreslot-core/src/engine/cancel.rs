@@ -7,9 +7,9 @@ use crate::engine::Engine;
 use crate::engine::decide::Clock;
 use crate::engine::errors::{Refusal, Verb};
 use crate::engine::report::TicketView;
+use crate::errors::Op;
 use crate::spec::{Label, TicketId, WallNs};
 use crate::store::layout::Entry;
-use crate::store::policy::unusable;
 use crate::store::section::Section;
 use crate::wire::files::Cancel;
 
@@ -42,6 +42,10 @@ impl Engine {
 
     /// Publishes the request `e` (a cancel or a start request) for the ticket `target`, as
     /// `cancel` says, and returns the ticket's id. A refusal names the verb of `e`.
+    ///
+    /// A label is looked for first outside the section, as the reference client did, reading
+    /// `holds/` as its snapshot did: one that names no waiting ticket, or several, is refused
+    /// without entering, so that a state directory with nothing to cancel gains no file.
     pub(crate) fn request(
         &self,
         e: Entry,
@@ -49,11 +53,16 @@ impl Engine {
         now: Clock,
         bound: Duration,
     ) -> Result<TicketId, Refusal> {
-        let (_sec, queue) = self.enter_verb(now, bound)?;
         let verb = match e {
             Entry::Cancel => Verb::Cancel,
             _ => Verb::Start,
         };
+        if let TicketRef::Label(_) = target {
+            let seen = self.snapshot(None, now).map_err(Refusal::Strict)?;
+            self.store().names(Entry::Holds).map_err(Refusal::Strict)?;
+            matched(&seen.tickets, target, verb)?;
+        }
+        let (_sec, queue) = self.enter_verb(now, bound)?;
         let id = matched(&queue, target, verb)?;
         let body = Cancel {
             requested_ns: WallNs(now.wall.0.max(0)),
@@ -61,7 +70,7 @@ impl Engine {
         };
         let body = body.encode().map_err(|m| {
             let path = self.store().path().join(e.row().name);
-            Refusal::Strict(unusable(&path, m.0))
+            Refusal::Strict(Op::Write.at(&path, m.0))
         })?;
         let published = self.store().publish_request(e, &id, &body);
         published.map_err(Refusal::Strict)?;
@@ -209,6 +218,51 @@ pub(crate) mod tests {
         assert_eq!((body.requested_ns, body.requester_pid), (at(9).wall, pid));
         assert_eq!(ok(e.store().r#gen()), generation, "a request bumped gen");
         assert!(matches!(step(&mut a, 10), Err(t) if t == Refusal::Cancelled.text()));
+    }
+
+    /// A cancel by label looks for the label read only before it enters the section: on an
+    /// existing empty state directory it finds none and creates nothing, as the reference client
+    /// did. Mutation: enter the section before looking, and `FORMAT`, `admit.lock` and `gen`
+    /// appear.
+    #[test]
+    fn a_cancel_by_label_that_finds_none_creates_nothing() {
+        use std::os::unix::fs::DirBuilderExt;
+        let s = Scratch::new();
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(s.state())
+            .unwrap();
+        let store = ok(crate::store::Store::open_read_only(&s.state())).unwrap();
+        let paths = crate::engine::tests::paths_in(&s);
+        let e = Engine { store, paths };
+        let x = TicketRef::Label(Label::new(b"x".to_vec()).unwrap());
+        let r = e.cancel(x, at(0), WAIT).err().map(|r| r.text());
+        assert_eq!(r.as_deref(), Some("no waiting ticket has the label x"));
+        let made: Vec<_> = std::fs::read_dir(s.state()).unwrap().collect();
+        assert!(made.is_empty(), "{made:?}");
+    }
+
+    /// A cancel by label reads `holds/`, as the reference client's snapshot did: an unreadable
+    /// one refuses with the system's error on it, though reconciliation is not due. Skipped as
+    /// root, who reads a mode-000 directory. Mutation: look without reading `holds/`.
+    #[test]
+    fn a_cancel_by_label_reads_the_holds() {
+        use std::os::unix::fs::PermissionsExt;
+        if coreslot_sys::fs::real_uid() == 0 {
+            return;
+        }
+        let s = Scratch::new();
+        let e = engine(&s, "");
+        drop(ok(e.store().dir(Entry::Holds)));
+        let x = || TicketRef::Label(Label::new(b"x".to_vec()).unwrap());
+        assert!(e.cancel(x(), at(0), WAIT).is_err(), "reconciled");
+        let holds = s.state().join("holds");
+        let mode = |m| std::fs::set_permissions(&holds, PermissionsExt::from_mode(m)).unwrap();
+        mode(0);
+        let r = e.cancel(x(), at(1), WAIT).err().map(|r| r.text());
+        mode(0o700);
+        let want = format!("open {}: permission denied", holds.display());
+        assert_eq!(r, Some(want));
     }
 
     /// Every verb refuses a section held for its whole bound, and a state directory of another

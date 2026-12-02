@@ -2,12 +2,11 @@
 
 use std::ffi::OsStr;
 
-use crate::errors::StateError;
+use crate::errors::{Op, StateError};
 use crate::hooks::{point, realtime_offset_ns};
 use crate::spec::WallNs;
 use crate::store::Store;
 use crate::store::layout::Entry;
-use crate::store::policy::unusable;
 use crate::wire::files;
 use crate::wire::strict::MAX_BODY_BYTES;
 
@@ -53,13 +52,13 @@ impl Store {
     /// Writes `g` as `gen`, replacing it. Inside the section only.
     pub fn write_gen(&self, g: Gen) -> Result<(), StateError> {
         let path = self.path.join(Entry::Gen.row().name);
-        let value = i64::try_from(g.n).map_err(|_| unusable(&path, "gen above 2^63 - 1"))?;
+        let value = i64::try_from(g.n).map_err(|_| Op::Write.at(&path, "gen above 2^63 - 1"))?;
         let reconciled_ns = g.reconciled_ns;
         let body = files::Gen {
             value,
             reconciled_ns,
         };
-        let body = body.encode().map_err(|m| unusable(&path, m.0))?;
+        let body = body.encode().map_err(|m| Op::Write.at(&path, m.0))?;
         self.replace(Entry::Gen, OsStr::new(""), &body)
     }
 

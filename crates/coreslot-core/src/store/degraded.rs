@@ -4,10 +4,9 @@
 use std::ffi::OsStr;
 use std::io::ErrorKind::NotFound;
 
-use crate::errors::StateError;
+use crate::errors::{Op, StateError};
 use crate::store::Store;
 use crate::store::layout::Entry;
-use crate::store::policy::unusable;
 use crate::wire::files::Degraded;
 use crate::wire::strict::{MAX_BODY_BYTES, Malformed};
 
@@ -46,7 +45,7 @@ impl Store {
         rec.reason = String::from_utf8_lossy(reason).into_owned();
         rec.count = rec.count.saturating_add(1);
         let path = self.path.join(Entry::Degraded.row().name);
-        let body = encode_shortened(rec).map_err(|m| unusable(&path, m.0))?;
+        let body = encode_shortened(rec).map_err(|m| Op::Write.at(&path, m.0))?;
         self.replace(Entry::Degraded, OsStr::new(""), &body)
     }
 
@@ -54,7 +53,7 @@ impl Store {
     pub fn clear_degraded_record(&self) -> Result<(), StateError> {
         let name = OsStr::new(Entry::Degraded.row().name);
         match self.root.unlink(name) {
-            Err(e) if e.kind() != NotFound => Err(unusable(&self.path.join(name), e)),
+            Err(e) if e.kind() != NotFound => Err(Op::Remove.at(&self.path.join(name), e)),
             _ => Ok(()),
         }
     }

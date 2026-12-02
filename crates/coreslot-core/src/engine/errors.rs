@@ -21,9 +21,13 @@ pub enum Open {
 /// here and nowhere else; the command only frames it.
 pub enum Refusal {
     /// A `--no-wait` run that was not admitted at once; a container request's waits on no hold.
-    NotAdmittedAtOnce { container: bool },
-    /// A run whose `--timeout`, given here, ran out, with `--on-timeout fail`.
-    Timeout(Duration),
+    /// A restart of a stopped run is one too: it waits for calm, which `--no-wait` does not.
+    NotAdmittedAtOnce {
+        container: bool,
+        restart: Option<Stopped>,
+    },
+    /// A run whose `--timeout`, given here, ran out, with `--on-timeout fail`; a restart's always.
+    Timeout(Duration, Option<Stopped>),
     /// A waiting ticket whose cancellation was requested.
     Cancelled,
     /// A state error that refuses: a run's under `--strict`, and every verb's.
@@ -68,6 +72,25 @@ pub enum Refusal {
     DoctorState(StateError),
     /// A request the command line should not have made.
     Usage(Misuse),
+}
+
+/// A run's last memory stop, which a refused restart names: the command as messages show it, why
+/// it was stopped, and whether the whole machine ran out of memory (a floor stop).
+pub struct Stopped {
+    pub command: String,
+    pub why: String,
+    pub floor: bool,
+}
+
+impl Stopped {
+    /// That the command was stopped and not restarted, for `cause`, as the reference client said.
+    fn text(&self, cause: &str) -> String {
+        let ask = "; the whole machine ran out of memory (swap nearly full); free memory outside \
+                   coreslot (close something)";
+        let floor = if self.floor { ask } else { "" };
+        let (command, why) = (&self.command, &self.why);
+        format!("{command} was stopped for memory ({why}) and not restarted{cause}{floor}")
+    }
 }
 
 /// The command a refusal of a named ticket or hold answers, which its line names.
@@ -137,8 +160,12 @@ impl Refusal {
         let label = |l: &Label| escape_human(&Untrusted::new(l.as_bytes().to_vec()));
         let owner = "not known to be the run's process";
         match self {
+            NotAdmittedAtOnce {
+                restart: Some(s), ..
+            } => s.text(" because of --no-wait"),
             NotAdmittedAtOnce { .. } => "not admitted at once (--no-wait)".into(),
-            Timeout(d) => format!("not admitted within {} (--timeout); refusing", go(*d)),
+            Timeout(d, Some(s)) => s.text(&format!(": the run's --timeout of {} ran out", go(*d))),
+            Timeout(d, None) => format!("not admitted within {} (--timeout); refusing", go(*d)),
             Cancelled => "the request was cancelled".into(),
             Strict(e) | DoctorState(e) => e.error(),
             OtherFormat(n) => {

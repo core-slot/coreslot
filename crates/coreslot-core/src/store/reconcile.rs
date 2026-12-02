@@ -7,10 +7,10 @@ use std::os::unix::ffi::OsStrExt;
 
 use coreslot_sys::fs::Dir;
 
-use crate::errors::StateError;
+use crate::errors::{Op, StateError};
 use crate::store::r#gen::{GEN_MAX, Gen};
 use crate::store::layout::{LAYOUT, read_names};
-use crate::store::policy::{ENTRY_CLOSED, Stray, check, is_tmp_name, name_matches, unusable};
+use crate::store::policy::{ENTRY_CLOSED, Stray, check, is_tmp_name, name_matches};
 use crate::store::section::Section;
 use crate::store::side::{LiveIds, Step, removed_at};
 use crate::wire::names::TicketName;
@@ -128,7 +128,7 @@ fn old_temporaries(
         let p = path.join(&name);
         let st = match d.stat_at(&name) {
             Err(err) if err.kind() == NotFound => continue,
-            Err(err) => return Err(unusable(&p, err)),
+            Err(err) => return Err(Op::Lstat.at(&p, err)),
             Ok(st) => st,
         };
         match check(&p, &st, false, ENTRY_CLOSED) {
@@ -140,7 +140,7 @@ fn old_temporaries(
             continue;
         }
         match d.unlink(OsStr::new(&name)) {
-            Err(err) if err.kind() != NotFound => return Err(unusable(&p, err)),
+            Err(err) if err.kind() != NotFound => return Err(Op::Remove.at(&p, err)),
             _ => removed += 1,
         }
     }

@@ -9,11 +9,11 @@ use std::time::Duration;
 
 use crate::engine::Engine;
 use crate::engine::decide::How;
-use crate::errors::StateError;
+use crate::errors::{Op, StateError};
 use crate::spec::{HoldName, Mib, WallNs};
 use crate::store::Store;
 use crate::store::layout::Entry;
-use crate::store::policy::{bytes_of, unusable};
+use crate::store::policy::bytes_of;
 use crate::store::publish::HoldLock;
 use crate::store::section::Busy;
 use crate::store::side::Job;
@@ -67,7 +67,7 @@ fn held(store: &Store, hold: &HoldLock, file: &OsStr) -> Result<(), StateError> 
     let path = store.path().join(Entry::Holds.row().name).join(file);
     let fd = hold.as_fd().try_clone_to_owned();
     let held = fd.and_then(|fd| File::from(fd).metadata());
-    let held = held.map_err(|e| unusable(&path, e))?;
+    let held = held.map_err(|e| Op::Fstat.at(&path, e))?;
     if held.nlink() == 0 {
         let path = bytes_of(&path);
         return Err(StateError::NotLinked { path });
