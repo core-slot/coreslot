@@ -85,18 +85,16 @@ impl Scratch {
 }
 
 /// Runs A, then B with `flags`, both ticking, and with `before` done puts the machine at the
-/// floor: the round lists B alone when B is a victim, never A, the oldest. It returns B's exit
-/// code once B has acted on the round, `None` when B's command still ran, and B's stderr; A
-/// finishes with 0.
-///
-/// B has acted once its hold is written twice after the round was seen: a tick writes the hold
-/// before it reads the round and acts, so the second write follows a tick that read it. A run
-/// whose command ended writes no more ticks, and its exit is awaited instead.
+/// floor until a round is written: the round lists B alone when B is a victim, never A, the
+/// oldest. When it lists B, B's verdict on it is awaited within the bound: B's exit, or the line
+/// saying it would stop B and then B's next tick, which a kill would have ended. It returns
+/// whether the round listed B, B's exit code, `None` when B's command still ran, and B's stderr;
+/// A finishes with 0.
 fn floor_round(
     name: &str,
     flags: &[&str],
     before: impl FnOnce(&Scratch, &HoldName),
-) -> (Option<i32>, String) {
+) -> (bool, Option<i32>, String) {
     let s = Scratch::new(name);
     s.readings(CALM);
     let a = s.start("A", &["--restart=no"], WAIT, &[]);
@@ -105,31 +103,31 @@ fn floor_round(
     let hold = s.ticked("B");
     before(&s, &hold);
     s.readings(FLOOR);
+    let mut stop = Vec::new();
     until("a round", || {
-        s.store().read_watch().detector.last_round_ns.is_some()
+        let d = s.store().read_watch().detector;
+        stop = d.stop;
+        d.last_round_ns.is_some()
     });
-    let mut after = s.store().now_ns();
+    let listed = stop.contains(&hold.format().unwrap());
     let mut ended = false;
-    for tick in ["B's tick after the round", "B's tick that acted"] {
-        until(tick, || match s.hold_of("B") {
-            Some((_, h)) if !h.child_exited && h.sampled_ns <= after => false,
-            Some((_, h)) if !h.child_exited => {
-                after = h.sampled_ns;
-                true
-            }
+    if listed {
+        until("B's verdict", || {
+            b.exited(Duration::ZERO).is_some() || b.stderr().contains("coreslot: would stop B (")
+        });
+        let after = s.store().now_ns();
+        until("B's tick after its verdict", || match s.hold_of("B") {
+            Some((_, h)) if !h.child_exited => h.sampled_ns > after,
             _ => {
                 ended = true;
                 true
             }
         });
-        if ended {
-            break;
-        }
     }
     let got = b.exited(if ended { BOUND } else { Duration::ZERO });
     let got = got.or_else(|| (b.finish() != 0).then_some(-1));
     assert_eq!(a.finish(), 0, "A: {}", a.stderr());
-    (got, b.stderr())
+    (listed, got, b.stderr())
 }
 
 /// Go's watchdog table, the stop row: a floor round kills the newest victim's command group, and
@@ -137,7 +135,8 @@ fn floor_round(
 /// never listed. Mutation: send signal 0 in place of the kill, and B's command lives.
 #[test]
 fn a_floor_round_stops_the_newest_victim() {
-    let (b, err) = floor_round("stop", &["--restart=yes", "--no-wait"], |_, _| {});
+    let (listed, b, err) = floor_round("stop", &["--restart=yes", "--no-wait"], |_, _| {});
+    assert!(listed, "{err}");
     assert_eq!(b, Some(75), "{err}");
     assert!(
         err.contains("was stopped for memory (swap room under the floor, at "),
@@ -145,15 +144,15 @@ fn a_floor_round_stops_the_newest_victim() {
     );
 }
 
-/// The rows that stop nothing: `--restart=no`, a do-not-stop mark and observe mode, which says
-/// what it would stop. A stop under `--restart=yes` restarts the command, which then ends with 0,
-/// so each row also checks that no line says the command was stopped. Mutations: ignore the mark
-/// (the marked hold stays a victim); kill in observe mode, or make every run stoppable (that
-/// row's command is killed).
+/// The rows that stop nothing: `--restart=no` and a do-not-stop mark, which the round does not
+/// list, and observe mode, which lists B and says what it would stop. A stop under
+/// `--restart=yes` restarts the command, which then ends with 0, so each row also checks that no
+/// line says the command was stopped. Mutations: ignore the mark (the marked hold stays a
+/// victim); kill in observe mode, or make every run stoppable (that row's command is killed).
 #[test]
 fn restart_no_a_mark_and_observe_stop_nothing() {
-    let (b, err) = floor_round("no", &["--restart=no"], |_, _| {});
-    assert_eq!(b, None, "--restart=no: {err}");
+    let (listed, b, err) = floor_round("no", &["--restart=no"], |_, _| {});
+    assert_eq!((listed, b), (false, None), "--restart=no: {err}");
     assert!(!err.contains("was stopped"), "--restart=no: {err}");
     let mark = |s: &Scratch, h: &HoldName| {
         let store = s.store();
@@ -164,16 +163,16 @@ fn restart_no_a_mark_and_observe_stop_nothing() {
             s.hold_of("B").is_some_and(|h| !h.1.victim)
         });
     };
-    let (b, err) = floor_round("mark", &["--restart=yes"], mark);
-    assert_eq!(b, None, "marked: {err}");
+    let (listed, b, err) = floor_round("mark", &["--restart=yes"], mark);
+    assert_eq!((listed, b), (false, None), "marked: {err}");
     assert!(!err.contains("was stopped"), "marked: {err}");
     let observe = |s: &Scratch, _: &HoldName| {
         let store = s.store();
         let sec = store.enter(BOUND).ok().unwrap();
         assert!(sec.set_watch_mode(Some(Mode::Observe)).is_ok());
     };
-    let (b, err) = floor_round("observe", &["--restart=yes"], observe);
-    assert_eq!(b, None, "observe: {err}");
+    let (listed, b, err) = floor_round("observe", &["--restart=yes"], observe);
+    assert_eq!((listed, b), (true, None), "observe: {err}");
     assert!(!err.contains("was stopped"), "observe: {err}");
     assert!(
         err.contains("coreslot: would stop B (swap room under the floor, at "),
