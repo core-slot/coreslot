@@ -4,16 +4,62 @@
 use std::time::Duration;
 
 use coreslot_sys::event::{Event, EventLoop};
+use coreslot_sys::signal::{inherited, stop_self};
 use coreslot_sys::spawn::Child;
 
 pub const SIGHUP: i32 = 1;
 pub const SIGINT: i32 = 2;
 pub const SIGQUIT: i32 = 3;
 pub const SIGTERM: i32 = 15;
+#[cfg(target_os = "macos")]
+const SIGTSTP: i32 = 18;
+#[cfg(target_os = "linux")]
+const SIGTSTP: i32 = 20;
+#[cfg(target_os = "macos")]
+const SIGCONT: i32 = 19;
+#[cfg(target_os = "linux")]
+const SIGCONT: i32 = 18;
 
 /// The signals that end a wait, and later reach the command: SIGHUP, SIGINT, SIGQUIT and SIGTERM,
 /// the same numbers on macOS and Linux. One the run inherited as ignored stays ignored.
 pub const HANDLED: [i32; 4] = [SIGHUP, SIGINT, SIGQUIT, SIGTERM];
+
+/// The stop signals the run emulates: SIGTSTP, SIGTTIN and SIGTTOU.
+const STOPS: [i32; 3] = [SIGTSTP, 21, 22];
+
+/// Every signal the run's loop watches from its start: [`HANDLED`], [`STOPS`] and SIGCONT, but
+/// none the run inherited as ignored, which stays ignored for it and its command.
+pub fn watched() -> Vec<i32> {
+    let all = HANDLED.into_iter().chain(STOPS).chain([SIGCONT]);
+    all.filter(|&sig| !inherited().ignored.contains(sig))
+        .collect()
+}
+
+/// What a run does with `sig` between two steps of its wait, and says whether it ends the wait:
+/// one of [`HANDLED`] does; a stop signal stops the run, and the wait goes on once it is
+/// continued; SIGCONT does nothing.
+///
+/// It stops a stop signal from stopping the run inside the admission section, where it would
+/// block every other client's admission; its anchor is the loop that holds the stop signals
+/// blocked, read only between steps, each of which enters and leaves the section within itself.
+pub fn between_steps(sig: i32) -> bool {
+    if STOPS.contains(&sig) {
+        let _ = stop_self();
+    }
+    HANDLED.contains(&sig)
+}
+
+/// What a run does with `sig` while its command runs: SIGTSTP is relayed to the command's group
+/// and then stops the run, so that a shell sees its whole job stopped; SIGTTIN and SIGTTOU stop
+/// the run alone; SIGCONT and the [`HANDLED`] signals are relayed.
+pub fn while_running(child: &Child, sig: i32, terminal: bool) {
+    if !STOPS.contains(&sig) || sig == SIGTSTP {
+        relay(child, sig, terminal);
+    }
+    if STOPS.contains(&sig) {
+        let _ = stop_self();
+    }
+}
 
 /// Relays `sig`, which the run received while its command runs, to `child`, and says whether it
 /// went out. In terminal mode the command shares the run's group, the terminal's foreground one:
@@ -35,11 +81,12 @@ pub fn relay(child: &Child, sig: i32, terminal: bool) -> bool {
 }
 
 /// The first of the [`HANDLED`] signals `events` already holds: one that arrived after the run
-/// was let in and before its command started, which then never starts.
+/// was let in and before its command started, which then never starts. A stop signal before it
+/// stops the run first.
 pub fn pending(events: &mut EventLoop) -> Option<i32> {
     loop {
         match events.wait(Some(Duration::ZERO)) {
-            Ok(Some(Event::Signal(sig))) if HANDLED.contains(&sig) => return Some(sig),
+            Ok(Some(Event::Signal(sig))) if between_steps(sig) => return Some(sig),
             Ok(Some(_)) => {}
             Ok(None) | Err(_) => return None,
         }

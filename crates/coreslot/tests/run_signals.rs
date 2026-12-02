@@ -14,11 +14,20 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
+use coreslot_sys::fs::try_lock_exclusive;
 use coreslot_sys::spawn::{Child, Exit, Group, Search, SpawnSpec};
 
 const BIN: &str = env!("CARGO_BIN_EXE_coreslot");
 const BOUND: Duration = Duration::from_secs(5);
 const SIGNALS: [(i32, &str); 4] = [(2, "INT"), (3, "QUIT"), (15, "TERM"), (1, "HUP")];
+#[cfg(target_os = "macos")]
+const SIGTSTP: i32 = 18;
+#[cfg(target_os = "linux")]
+const SIGTSTP: i32 = 20;
+#[cfg(target_os = "macos")]
+const SIGCONT: i32 = 19;
+#[cfg(target_os = "linux")]
+const SIGCONT: i32 = 18;
 
 /// A directory of its own for one test, removed when it ends: the state directory is `state`,
 /// the pause handshake files are in `hooks`.
@@ -113,16 +122,21 @@ impl Run {
         until(point, || self.handshake(point, "reached").exists());
     }
 
-    /// Lets the run paused at `point` go on.
+    /// Lets the run paused at `point` go on, and waits until it has.
     fn go(&self, point: &str) {
         std::fs::write(self.handshake(point, "go"), "").unwrap();
+        until("pause's end", || !self.handshake(point, "go").exists());
     }
 
-    /// Its exit code once it has ended; killed, and the test failed, after 5 s.
-    fn finish(&self) -> i32 {
+    /// Its exit code once it has ended, let go at each pause at `point` meanwhile; killed, and
+    /// the test failed, after 5 s.
+    fn finish_past(&self, point: &str) -> i32 {
         let mut exit = None;
         until("the run's end", || {
             exit = self.child.try_reap().unwrap().map(|(e, _)| e);
+            if exit.is_none() && self.handshake(point, "reached").exists() {
+                self.go(point);
+            }
             exit.is_some()
         });
         match exit {
@@ -177,6 +191,17 @@ fn state(pid: i32) -> Option<String> {
     (!out.is_empty()).then_some(out)
 }
 
+/// Whether `pid` is stopped.
+fn stopped(pid: i32) -> bool {
+    state(pid).is_some_and(|s| s.starts_with('T'))
+}
+
+/// Whether the state directory's section is held: a fresh description cannot take its lock.
+fn held(dir: &Scratch) -> bool {
+    let file = File::open(dir.path("state").join("admit.lock")).unwrap();
+    !try_lock_exclusive(file.as_fd()).unwrap()
+}
+
 /// Whether `pid` has not exited: listed, and not as a zombie.
 fn alive(pid: i32) -> bool {
     state(pid).is_some_and(|s| !s.starts_with('Z'))
@@ -196,7 +221,11 @@ fn a_signal_to_the_run_reaches_the_command_group() {
         let run = dir.start(script, &[&sh_file, &gc_file], None);
         let (sh, gc) = (pid_in(&sh_file), pid_in(&gc_file));
         run.signal(sig);
-        assert_eq!(run.finish(), 128 + sig, "SIG{name}: the run's status");
+        assert_eq!(
+            run.finish_past(""),
+            128 + sig,
+            "SIG{name}: the run's status"
+        );
         assert!(!alive(sh), "SIG{name}: the shell lives");
         until("grandchild's end", || !alive(gc));
         assert_eq!(dir.holds(), 0, "SIG{name}: a hold is left");
@@ -216,7 +245,7 @@ fn sigint_reaches_the_command_and_not_the_run() {
     let run = dir.start(script, &[&log, &pid], None);
     pid_in(&pid);
     run.signal(2);
-    assert_eq!(run.finish(), 7);
+    assert_eq!(run.finish_past(""), 7);
     assert_eq!(std::fs::read_to_string(&log).unwrap(), "int\n");
 }
 
@@ -270,13 +299,93 @@ fn a_signal_once_the_command_is_reaped_sends_nothing() {
             break;
         }
         run.go(POINT);
-        until("next pause", || !run.handshake(POINT, "go").exists());
     }
     let left = pid_in(&left);
     run.signal(15);
     std::thread::sleep(Duration::from_millis(300));
     assert!(alive(left), "the process left in the command's group died");
     run.go(POINT);
-    assert_eq!(run.finish(), 0);
+    assert_eq!(run.finish_past(""), 0);
     assert!(alive(left), "the process left in the command's group died");
+}
+
+/// SIGTSTP to a run whose command has a group of its own stops that group, then the run; SIGCONT
+/// to the run continues both, and the run ends with its command's status (Go's
+/// `pipeline/Ctrl-Z and fg` without the shell and terminal). Mutations: the run stops without
+/// relaying SIGTSTP (the command keeps ticking); the run does not relay SIGCONT (the command
+/// never ticks again); the run ignores a stop (it never stops).
+#[test]
+fn a_stopped_run_stops_its_command_and_a_continued_one_continues_it() {
+    let dir = Scratch::new("stop");
+    let (pid, end, ticks) = (dir.path("pid"), dir.path("end"), dir.path("ticks"));
+    let script = "echo $$ > \"$0\"; i=0; while [ ! -e \"$1\" ] && [ $i -lt 100 ]; do \
+                  printf t >> \"$2\"; sleep 0.05; i=$((i+1)); done";
+    let run = dir.start(script, &[&pid, &end, &ticks], None);
+    let (cmd, cs) = (pid_in(&pid), run.child.pid());
+    let ticked = || std::fs::metadata(&ticks).map_or(0, |m| m.len());
+    run.signal(SIGTSTP);
+    until("run and command stopped", || stopped(cmd) && stopped(cs));
+    let before = ticked();
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(ticked(), before, "the command ran while stopped");
+    run.signal(SIGCONT);
+    until("the command ticking again", || ticked() > before + 2);
+    assert!(!stopped(cs), "the run is still stopped");
+    std::fs::write(&end, "").unwrap();
+    assert_eq!(run.finish_past(""), 0);
+}
+
+/// A run that holds the admission section defers SIGTSTP until it has left it, and then stops:
+/// a run stopped inside the section blocks every other admission. The run pauses inside the
+/// section and is sent SIGTSTP there; let go at each pause there, it stops with the section
+/// free. Mutation: the run's loop leaves the stop signals out (the kernel stops the run inside
+/// the section at once).
+#[cfg(feature = "testhooks")]
+#[test]
+fn a_stop_while_the_section_is_held_waits_until_it_is_left() {
+    const POINT: &str = "section.entered";
+    let dir = Scratch::new("held");
+    let run = dir.start("exit 0", &[], Some(POINT));
+    run.paused(POINT);
+    assert!(held(&dir), "the paused run does not hold the section");
+    run.signal(SIGTSTP);
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(
+        !stopped(run.child.pid()),
+        "the run stopped inside the section"
+    );
+    while !stopped(run.child.pid()) {
+        run.go(POINT);
+        let reached = run.handshake(POINT, "reached");
+        until("a stop or a pause", || {
+            stopped(run.child.pid()) || reached.exists()
+        });
+    }
+    assert!(!held(&dir), "the run stopped holding the section");
+    run.signal(SIGCONT);
+    assert_eq!(run.finish_past(POINT), 0);
+}
+
+/// A run that waits to enter a section another holds stops on SIGTSTP while it waits, and holds
+/// nothing then: once the holder lets go, the section is free while the run stays stopped. The
+/// test holds the section; the run pauses after a busy try and is sent SIGTSTP there. Go stopped
+/// the run inside that pause; here the stop waits for the end of the try (at most 250 ms), as
+/// every try is one step. Mutation: the wait ignores a stop signal (the run never stops).
+#[cfg(feature = "testhooks")]
+#[test]
+fn a_stop_while_waiting_for_the_section_leaves_it_free() {
+    const POINT: &str = "section.busy";
+    let dir = Scratch::new("busy");
+    assert_eq!(dir.start("exit 0", &[], None).finish_past(""), 0);
+    let lock = File::open(dir.path("state").join("admit.lock")).unwrap();
+    assert!(try_lock_exclusive(lock.as_fd()).unwrap());
+    let run = dir.start("exit 0", &[], Some(POINT));
+    run.paused(POINT);
+    run.signal(SIGTSTP);
+    run.go(POINT);
+    until("the waiting run stopped", || stopped(run.child.pid()));
+    drop(lock);
+    assert!(!held(&dir), "the stopped run holds the section");
+    run.signal(SIGCONT);
+    assert_eq!(run.finish_past(POINT), 0);
 }

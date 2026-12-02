@@ -14,6 +14,7 @@ use coreslot_core::spec::{MonoNs, Request};
 use coreslot_sys::event::{Event, EventLoop};
 
 use super::line::WaitingLine;
+use super::signals;
 use crate::cli::RunOpts;
 use crate::exit::Io;
 use crate::support::RealClock;
@@ -111,11 +112,11 @@ fn leave<'e>(ticket: Ticket<'e>, how: Waited<'e>) -> Waited<'e> {
     how
 }
 
-/// The signal `events` delivers within `pause`, if one does. A loop that cannot be waited on
-/// sleeps out the pause instead.
+/// The signal that ends the wait if `events` delivers one within `pause`; a stop signal stops the
+/// run, and the wait goes on. A loop that cannot be waited on sleeps out the pause instead.
 fn signal(events: &mut EventLoop, pause: Duration) -> Option<i32> {
     match events.wait(Some(pause)) {
-        Ok(Some(Event::Signal(sig))) => Some(sig),
+        Ok(Some(Event::Signal(sig))) if signals::between_steps(sig) => Some(sig),
         Ok(_) => None,
         Err(_) => {
             RealClock.sleep(pause);

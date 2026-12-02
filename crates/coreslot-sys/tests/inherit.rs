@@ -7,9 +7,15 @@ use std::process::{Command, Stdio};
 use std::time::Duration;
 
 use coreslot_sys::event::{Event, EventLoop};
-use coreslot_sys::signal::inherited;
+use coreslot_sys::signal::{inherited, stop_self};
 
 const MODE: &str = "CORESLOT_SYS_TEST_HELPER";
+const JOB_CONTROL: [(i32, &str); 4] = [
+    (libc::SIGTSTP, "TSTP"),
+    (libc::SIGTTIN, "TTIN"),
+    (libc::SIGTTOU, "TTOU"),
+    (libc::SIGCONT, "CONT"),
+];
 
 /// The helper's body; without `MODE` it does nothing.
 #[test]
@@ -20,7 +26,15 @@ fn helper() {
     if mode == "inherited" {
         let i = inherited();
         let sigint = i.ignored.contains(libc::SIGINT);
-        println!("helper: sigpipe {} sigint {sigint}", i.sigpipe_ignored);
+        let stops = JOB_CONTROL.map(|(s, _)| i.ignored.contains(s).to_string());
+        let stops = stops.join(" ");
+        println!(
+            "helper: sigpipe {} sigint {sigint} stops {stops}",
+            i.sigpipe_ignored
+        );
+    } else if mode == "stop" {
+        stop_self().unwrap();
+        println!("helper: continued");
     } else {
         let mut events = EventLoop::new(&[libc::SIGTERM]).unwrap();
         println!("helper: ready");
@@ -65,8 +79,10 @@ fn inherited_report(traps: &str) -> String {
 #[test]
 fn sigpipe_started_default_is_reported_default() {
     // The helper inherits this process's SIGINT, which the shell that ran the tests may ignore.
-    let sigint = inherited().ignored.contains(libc::SIGINT);
-    let want = format!("sigpipe false sigint {sigint}");
+    let i = inherited();
+    let sigint = i.ignored.contains(libc::SIGINT);
+    let stops = JOB_CONTROL.map(|(s, _)| i.ignored.contains(s).to_string());
+    let want = format!("sigpipe false sigint {sigint} stops {}", stops.join(" "));
     assert_eq!(inherited_report(""), want);
 }
 
@@ -79,7 +95,61 @@ fn sigpipe_started_ignored_is_reported_ignored() {
 #[test]
 fn sigint_started_ignored_is_reported_ignored() {
     let report = inherited_report("trap '' INT;");
-    assert!(report.ends_with(" sigint true"), "{report}");
+    assert!(report.contains(" sigint true "), "{report}");
+}
+
+/// Each of SIGTSTP, SIGTTIN, SIGTTOU and SIGCONT started ignored is reported ignored, and only
+/// it. Mutation: record only the four signals a run relays (every row reads false).
+#[test]
+fn each_job_control_signal_started_ignored_is_reported_ignored() {
+    let inherited = inherited();
+    for (n, (_, name)) in JOB_CONTROL.into_iter().enumerate() {
+        let report = inherited_report(&format!("trap '' {name};"));
+        let stops = JOB_CONTROL.iter().enumerate();
+        let want = stops.map(|(m, (s, _))| (m == n || inherited.ignored.contains(*s)).to_string());
+        let want = want.collect::<Vec<_>>().join(" ");
+        assert!(
+            report.ends_with(&format!(" stops {want}")),
+            "SIG{name}: {report}"
+        );
+    }
+}
+
+/// `stop_self` stops the process, and returns once it is continued. Mutation: return without
+/// sending SIGSTOP (the helper says it continued before anything continued it).
+#[test]
+fn stop_self_stops_until_continued() {
+    let mut child = helper_command("stop", "").spawn().unwrap();
+    let pid = child.id().to_string();
+    let state = || {
+        let ps = Command::new("ps")
+            .args(["-o", "stat=", "-p", &pid])
+            .output();
+        String::from_utf8(ps.unwrap().stdout).unwrap()
+    };
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while !state().trim_start().starts_with('T') {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "not stopped: {}",
+            state()
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let out = BufReader::new(child.stdout.take().unwrap());
+    assert!(
+        Command::new("kill")
+            .args(["-CONT", &pid])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let mut lines = out.lines().map(Result::unwrap);
+    assert_eq!(
+        lines.find(|l| l.starts_with("helper: ")).as_deref(),
+        Some("helper: continued")
+    );
+    assert!(child.wait().unwrap().success());
 }
 
 #[test]

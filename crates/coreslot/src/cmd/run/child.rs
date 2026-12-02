@@ -104,8 +104,8 @@ fn not_started(program: &OsStr, e: SpawnError) -> NotStarted {
 }
 
 /// Waits in `events` for `child` to end, and returns its exit code, or 128 and the signal that
-/// ended it. A signal the run receives meanwhile is relayed to the command, in terminal mode when
-/// `terminal`, and the run's timer goes to [`tick`]. Where the loop cannot report the command's
+/// ended it. A signal the run receives meanwhile is relayed to the command, or stops the run, in
+/// terminal mode when `terminal`, and the run's timer goes to [`tick`]. Where the loop cannot report the command's
 /// end, the run looks for it every 100 ms.
 pub fn supervise(child: &Child, events: &mut EventLoop, terminal: bool) -> ExitStatus {
     let mut watched = events.watch_child(child.pid()).is_ok();
@@ -118,9 +118,7 @@ pub fn supervise(child: &Child, events: &mut EventLoop, terminal: bool) -> ExitS
             Err(_) => return ExitStatus::Internal,
         }
         match events.wait((!watched).then_some(POLL)) {
-            Ok(Some(Event::Signal(sig))) => {
-                signals::relay(child, sig, terminal);
-            }
+            Ok(Some(Event::Signal(sig))) => signals::while_running(child, sig, terminal),
             Ok(Some(Event::Timer)) => tick(child),
             // The exit is reported once; a reap that does not find it yet looks again.
             Ok(Some(Event::ChildExited)) => watched = false,

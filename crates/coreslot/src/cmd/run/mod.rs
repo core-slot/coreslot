@@ -29,7 +29,6 @@ use coreslot_core::memsample::Sampler;
 use coreslot_core::spec::Request;
 use coreslot_core::store::Store;
 use coreslot_sys::event::EventLoop;
-use coreslot_sys::signal::inherited;
 use coreslot_sys::spawn::{shield_inherited_hold, stdin_is_foreground_terminal};
 
 use crate::cli::{OnTimeout, RunOpts};
@@ -37,7 +36,7 @@ use crate::exit::{ExitStatus, Io};
 use crate::support;
 use child::Launch;
 use failopen::Outside;
-use signals::{HANDLED, SIGINT};
+use signals::SIGINT;
 use wait::Waited;
 
 /// Runs `opts`. Its first act shields an inherited hold's descriptor, before anything can start
@@ -54,10 +53,7 @@ pub fn run(opts: &RunOpts, io: &mut Io) -> ExitStatus {
     let seen = paths.as_ref().map(|p| Store::open_read_only(&p.state_dir));
     let seen = seen.and_then(Result::ok).flatten();
     let asked = request::request(opts, paths.as_ref(), seen.as_ref(), io);
-    let handled = HANDLED
-        .into_iter()
-        .filter(|&s| !inherited().ignored.contains(s));
-    let events = match EventLoop::new(&handled.collect::<Vec<_>>()) {
+    let events = match EventLoop::new(&signals::watched()) {
         Ok(events) => events,
         Err(e) => return said(io, &format!("coreslot: run: cannot watch signals: {e}")),
     };
