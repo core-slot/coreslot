@@ -18,8 +18,8 @@ body:
   - type: input
     id: platform
     attributes:
-      label: Operating system, architecture and Go version
-      description: For example "macOS 15 arm64, Go 1.27.2" or "Ubuntu 24.04 amd64".
+      label: Operating system and architecture
+      description: For example "macOS 27.2 arm64" or "Ubuntu 24.04 x86_64".
     validations:
       required: true
   - type: textarea

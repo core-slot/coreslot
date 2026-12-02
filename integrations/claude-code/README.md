@@ -22,12 +22,8 @@ command you type: the hook only refuses, it never approves anything.
 
 ## Install
 
-1. Install coreslot itself and put it on `PATH`
-   ([the main README](../../README.md#install)):
-
-   ```sh
-   brew install core-slot/tap/coreslot
-   ```
+1. Install coreslot itself and put it on `PATH`, as
+   [the main README's Install section](../../README.md#install) says.
 
 2. Add the plugin, in Claude Code:
 
