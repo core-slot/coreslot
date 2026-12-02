@@ -104,6 +104,17 @@ pub struct WatchView {
     pub learning: usize,
 }
 
+/// The memory budget and the watchdog's gate as admission read them, without the queue or the
+/// process table.
+pub struct Budget {
+    /// `None` when the configuration or the machine's memory cannot be read.
+    pub mem: Option<MemView>,
+    /// The newest shared sample's level.
+    pub level: Level,
+    /// That sample is young enough for admission to read.
+    pub fresh: bool,
+}
+
 /// A live hold as every renderer shows it. A hold whose body does not parse is shown from its
 /// name: it reserves the cold start need, and all its body would say is absent or false.
 pub struct HoldView {
@@ -356,6 +367,24 @@ impl Snapshot {
 }
 
 impl Engine {
+    /// The memory budget with the live holds, and the newest shared sample's level and whether
+    /// it is fresh, read as `snapshot` reads them with a sampler and judged at the time `clock`
+    /// gives once the reads are done. It lists neither the queue nor the process table. Only
+    /// `holds/` that cannot be read is an error.
+    pub fn budget(&self, clock: impl FnOnce() -> Clock) -> Result<Budget, StateError> {
+        let cfg = self.config();
+        let machine = cfg.as_ref().ok().map(|_| config::machine());
+        let live = self.store().live_holds_unlocked()?;
+        let watch = self.store().read_watch();
+        let now = clock();
+        let reading = cfg.ok().zip(machine.and_then(Result::ok));
+        Ok(Budget {
+            mem: reading.map(|(c, m)| mem_view(&c, &m, &live, now.wall)),
+            level: watch.detector.level,
+            fresh: fresh(watch.sampled_ns, now.wall),
+        })
+    }
+
     /// The state directory, read outside the admission section so that it works while another
     /// client holds the section, and changing nothing: it creates no file and takes no lock but a
     /// probe's, released at once. It judges what it read at the time `clock` gives, called once
@@ -823,6 +852,60 @@ mod tests {
         assert_eq!((snap.tickets[0].order_key, snap.live.len()), (5, 3));
         assert!(snap.tickets[1..].iter().all(|t| t.expected_wait.is_none()));
         assert!(!snap.section.held && snap.section.recorded.is_some_and(|a| a.pid == own));
+    }
+
+    /// The budget lists no queue, decodes no ticket and lists no process table, beside two live
+    /// holds and two tickets, and reads the budget and the gate a full snapshot reads of the same
+    /// state. Mutation: read it from a full snapshot (1 queue listing, 2 decodes, 1 process-table
+    /// listing).
+    #[test]
+    fn the_budget_reads_neither_the_queue_nor_the_process_table() {
+        let s = Scratch::new();
+        let Ok(e) = Engine::with_paths(paths_in(&s)) else {
+            panic!("the engine did not open");
+        };
+        let (st, now) = (e.store(), e.store().now_ns());
+        let sec = entered(st.enter(WAIT));
+        let own = Pid::new(i64::from(std::process::id())).unwrap();
+        let mut locks = Vec::new();
+        for (dt, need) in [(0, 600), (1, 300)] {
+            let b = body(|b| (b.pid, b.start_ns, b.need) = (own, WallNs(now.0 + dt), Mib(need)));
+            locks.push(ok(sec.publish_hold(&b)).1);
+        }
+        let detector = crate::watch::Detector {
+            level: Level::Yellow,
+            ..Default::default()
+        };
+        let w = crate::store::watch::WatchState {
+            sampled_ns: now,
+            detector,
+            ..Default::default()
+        };
+        ok(sec.write_watch(&w));
+        drop(sec);
+        let ticket = crate::store::publish::tests::ticket;
+        let _tickets = [10, 20].map(|need| ok(st.publish_ticket(&ticket(need), need)));
+        let clock = || Clock {
+            wall: st.now_ns(),
+            mono: crate::spec::MonoNs(0),
+            host: HostNs(0),
+        };
+        crate::store::counted();
+        let b = ok(e.budget(clock));
+        let [_, decodes, listings, _, procs] = crate::store::counted();
+        assert_eq!(
+            (listings, decodes, procs),
+            (0, 0, 0),
+            "queue, decodes, table"
+        );
+        let snap = ok(e.snapshot(Some(&mut Sampler::new()), clock));
+        assert_eq!(snap.tickets.len(), 2, "the queue the budget left unread");
+        let fields = |m: Option<&MemView>| m.map(|m| (m.reserved, m.reserve, m.total));
+        assert_eq!(fields(b.mem.as_ref()), fields(snap.mem.as_ref()));
+        assert!(b.mem.is_some_and(|m| m.reserved == Mib(900)));
+        let gate = (snap.watch.level, snap.watch.fresh);
+        assert_eq!((b.level, b.fresh), gate);
+        assert_eq!(gate, (Level::Yellow, true));
     }
 
     /// A snapshot reads its clock once its reads are done: a hold its run rewrote while the

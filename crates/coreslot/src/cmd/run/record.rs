@@ -10,12 +10,10 @@ use coreslot_core::engine::Engine;
 use coreslot_core::engine::decide::{Clock, How};
 use coreslot_core::engine::grant::Grant;
 use coreslot_core::engine::nested::NestedMiss;
-use coreslot_core::engine::report::{HoldView, Snapshot, WaitReason};
+use coreslot_core::engine::report::{HoldView, MemView, Snapshot, WaitReason};
 use coreslot_core::engine::ticket::Waiting;
 use coreslot_core::engine::tunables::{calm_s, post_kill_s};
 use coreslot_core::errors::StateError;
-use coreslot_core::hooks;
-use coreslot_core::memsample::Sampler;
 use coreslot_core::spec::{HoldName, Kib, Label, Mib, MonoNs, Request, Untrusted};
 use coreslot_core::state::tail::gap;
 use coreslot_core::store::Store;
@@ -24,6 +22,7 @@ use coreslot_core::store::runlog::RunRecord;
 use coreslot_core::telemetry::{Event, Fields, Recorder};
 use coreslot_core::watch::{self, Level, Thresholds};
 use coreslot_core::wire::escape::escape_human;
+use coreslot_core::wire::names::TicketName;
 use coreslot_sys::spawn::Usage;
 use serde_json::json;
 
@@ -133,12 +132,13 @@ impl<'s> Record<'s> {
         (self.start, self.t, self.queued) = (RealClock.now(), Trace::default(), false);
     }
 
-    /// The attempt's ticket for `req`, whose need came from `source`, was published by the run
-    /// of `opts` on `engine`; `miss` says why an inherited `CORESLOT_HOLD` did not make the run a
-    /// pass-through.
+    /// The attempt's ticket `name` for `req`, whose need came from `source`, was published by the
+    /// run of `opts` on `engine`; `miss` says why an inherited `CORESLOT_HOLD` did not make the
+    /// run a pass-through.
     pub fn enqueued(
         &mut self,
         engine: &Engine,
+        name: &TicketName,
         req: &Request,
         (source, miss): (&str, Option<NestedMiss>),
         opts: &RunOpts,
@@ -147,14 +147,11 @@ impl<'s> Record<'s> {
         if !self.on {
             return;
         }
-        let snap = engine.snapshot(None, || RealClock.now()).ok();
-        let pid = i32::try_from(std::process::id()).unwrap_or(0);
-        let own = snap.and_then(|s| s.tickets.into_iter().find(|t| t.name.id.pid.get() == pid));
         let total = config::machine().map_or(Mib(0), |m| m.total);
         let cfg = engine.config().ok();
         let bound = total.saturating_sub(cfg.as_ref().map_or(Mib(0), |c| c.reserve));
         let mut f = Fields::default()
-            .with("ticket", own.map(|t| t.name.format()).unwrap_or_default())
+            .with("ticket", name.format())
             .with("need_mib", req.need.0)
             .with("need_source", source)
             .with("real_memory", req.real_memory)
@@ -239,7 +236,8 @@ impl<'s> Record<'s> {
         }
         if let Some(s) = snap {
             let now = s.now;
-            f = memory(f, s, req.real_memory).with("holders", holders(&s.holds, now.wall.0));
+            f = memory(f, s.mem.as_ref(), req.real_memory)
+                .with("holders", holders(&s.holds, now.wall.0));
             if s.watch.sampled_ns.0 != 0 {
                 let age = now.wall.0.saturating_sub(s.watch.sampled_ns.0).max(0) / 1_000_000;
                 f = f
@@ -262,16 +260,16 @@ impl<'s> Record<'s> {
             .with("reason_s", self.take())
             .with("last_reason", self.t.reason)
             .with("w_s", g.expected.map(|w| w.as_secs()));
-        let snap = listed(engine);
-        let gate = match (g.how, &snap) {
+        let read = engine.budget(|| RealClock.now()).ok();
+        let gate = match (g.how, &read) {
             (How::Idle, _) => "no_holds",
-            (_, Some(s)) if !s.watch.fresh => "stale",
-            (_, Some(s)) if s.watch.level == Level::Unknown => "unknown",
+            (_, Some(b)) if !b.fresh => "stale",
+            (_, Some(b)) if b.level == Level::Unknown => "unknown",
             (_, Some(_)) => "checked",
             (_, None) => "unknown",
         };
-        if let Some(s) = &snap {
-            f = memory(f, s, req.real_memory);
+        if let Some(b) = &read {
+            f = memory(f, b.mem.as_ref(), req.real_memory);
         }
         f = f.with("watch_gate", gate);
         let pass = match g.how {
@@ -440,19 +438,9 @@ fn holders(holds: &[HoldView], now_ns: i64) -> Vec<serde_json::Value> {
     by.iter().take(MAX_HOLDERS).map(line).collect()
 }
 
-/// The state directory now with its memory and its holds, which lists the process table: a
-/// call site reaches it only with telemetry on, and only at an admission, never for a step. A test
-/// build can pause at `run.record-snapshot` to count it.
-fn listed(engine: &Engine) -> Option<Snapshot> {
-    hooks::point("run.record-snapshot");
-    engine
-        .snapshot(Some(&mut Sampler::new()), || RealClock.now())
-        .ok()
-}
-
-/// The headroom, reserve and room keys of `s`, a container waiter's room the real free memory.
-fn memory(f: Fields, s: &Snapshot, real: bool) -> Fields {
-    let m = s.mem.as_ref();
+/// The headroom, reserve and room keys of the budget `m`, a container waiter's room the real
+/// free memory.
+fn memory(f: Fields, m: Option<&MemView>, real: bool) -> Fields {
     let headroom = m.and_then(|m| m.headroom);
     let room = m.and_then(|m| if real { m.real_room } else { m.room });
     f.with("headroom_mib", headroom.map_or(0, |h| h.0))

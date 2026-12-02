@@ -2,7 +2,7 @@
 //! state directory with the machine readings stepped through the readings hook: a run stopped once
 //! comes back at its first arrival and finishes, with a run-log line per attempt and its events in
 //! order; one stopped three times gives up; one stopped under `--no-wait` is refused; a fail-open
-//! run leaves its line; the record lists processes only at an admission. Every command ends by
+//! run leaves its line; an admitted line gives the budget and the gate. Every command ends by
 //! itself within 60 s, every run is killed when its test lets go of it, and the tests signal only
 //! the runs they started.
 #![cfg(feature = "testhooks")]
@@ -15,11 +15,11 @@ use std::fs::File;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::process::{Command, Stdio};
-use std::sync::atomic::Ordering::Relaxed;
-use std::sync::atomic::{AtomicBool, AtomicU32};
 use std::time::{Duration, Instant};
 
-use coreslot_core::wire::bodies::Hold;
+use coreslot_core::spec::{Label, Mib};
+use coreslot_core::store::watch::WatchState;
+use coreslot_core::wire::bodies::{Hold, Ticket};
 use serde_json::Value;
 use support::{BOUND, Run, Scratch, until};
 
@@ -354,63 +354,89 @@ fn a_fail_open_run_leaves_its_line_and_events() {
     assert_eq!(events[2]["record"]["fail_open"], "");
 }
 
-/// The record lists the process table of its own only at a waiting run's admission, however
-/// often the wait steps before it: its waiting lines, at the start of the wait and 30 s later,
-/// take the snapshot of the line a person reads; with telemetry off, never. Each listing is
-/// counted at its pause point, which the test releases at once. Mutations: list for the record at
-/// every step; list for each waiting line (3).
+/// A run admitted beside a live hold of 1 MiB writes in its `admitted` line the budget and the
+/// gate as its admission left them: the headroom, the reserve, the room once both holds count, and
+/// the gate of a fresh sample. Mutation: leave the live holds out of the room (it says 1000).
 #[test]
-fn the_record_lists_processes_only_at_admission() {
-    for on in [true, false] {
-        let s = scratch(if on { "listed-on" } else { "listed-off" });
-        if !on {
-            std::fs::write(
-                s.0.join("state/config.toml"),
-                "[memory]\nreserve = \"3096M\"\n",
-            )
-            .unwrap();
+fn the_admitted_line_gives_the_budget_and_the_gate() {
+    let s = scratch("admitted");
+    let st = s.store();
+    let _a = s.publish_hold(&st, b"A");
+    let sampled_ns = st.now_ns();
+    let watch = WatchState {
+        sampled_ns,
+        ..WatchState::default()
+    };
+    st.enter(BOUND)
+        .ok()
+        .unwrap()
+        .write_watch(&watch)
+        .ok()
+        .unwrap();
+    let c = s.start("C", "300M", &[]);
+    assert_eq!(c.finish(), 0, "{}", c.stderr());
+    let events = s.events("C");
+    let line = events.iter().find(|e| e["e"] == "admitted");
+    let keys = [
+        "headroom_mib",
+        "headroom_ok",
+        "reserve_mib",
+        "room_mib",
+        "watch_gate",
+    ];
+    let got = line.map(|l| keys.map(|k| l[k].to_string()));
+    let want = ["4096", "true", "3096", "699", "\"checked\""].map(String::from);
+    assert_eq!(got, Some(want), "{events:#?}");
+}
+
+/// The `enqueue` line names the run's own ticket without reading the queue: beside a dead ticket,
+/// the run takes its first probe of a queue entry, where a test build pauses, only once the line
+/// is written. Every pause is released at once. Mutation: find the name in a snapshot of the
+/// queue (1 probe before the line).
+#[test]
+fn the_enqueue_line_reads_no_queue() {
+    let s = scratch("enqueue");
+    let st = s.store();
+    let sec = st.enter(BOUND).ok().unwrap();
+    sec.reconcile().ok().unwrap();
+    let label = Label::new(b"D".to_vec()).unwrap();
+    let (need, created_ns) = (Mib(1), st.now_ns());
+    let dead = Ticket {
+        label,
+        need,
+        created_ns,
+        restart: false,
+    };
+    let (dead, _) = st.publish_ticket(&dead, 1).ok().unwrap();
+    drop(sec);
+    let pause = [("CORESLOT_TESTHOOK_PAUSE", "probe.locked")];
+    let b = s.start_with("B", "100M", &[], &pause);
+    let pid = b.child.borrow().id();
+    let point = |end: &str| s.0.join(format!("hooks/{pid}.probe.locked.{end}"));
+    let enqueue = || s.events("B").into_iter().find(|e| e["e"] == "enqueue");
+    let (mut before, mut probes) = (0, 0);
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while s.events("B").iter().all(|e| e["e"] != "admitted") {
+        assert!(Instant::now() < deadline, "B was not admitted");
+        if point("reached").exists() && !point("go").exists() {
+            (before, probes) = (before + u32::from(enqueue().is_none()), probes + 1);
+            File::create(point("go")).unwrap();
         }
-        s.readings(&calm(0));
-        let a = s.start("A", "600M", &[]);
-        s.ticked("A");
-        let pause = [("CORESLOT_TESTHOOK_PAUSE", "run.record-snapshot")];
-        let b = s.start_with("B", "500M", &[], &pause);
-        let (done, n) = (AtomicBool::new(false), AtomicU32::new(0));
-        let pid = b.child.borrow().id();
-        let point = |end: &str| s.0.join(format!("hooks/{pid}.run.record-snapshot.{end}"));
-        std::thread::scope(|scope| {
-            scope.spawn(|| {
-                let deadline = Instant::now() + Duration::from_secs(90);
-                while !done.load(Relaxed) && Instant::now() < deadline {
-                    if point("reached").exists() && !point("go").exists() {
-                        n.fetch_add(1, Relaxed);
-                        File::create(point("go")).unwrap();
-                    }
-                    std::thread::sleep(Duration::from_millis(5));
-                }
-            });
-            until("B's ticket", || s.queue() == ["B"]);
-            if on {
-                let waiting = || s.events("B").into_iter().filter(|e| e["e"] == "waiting");
-                let deadline = Instant::now() + Duration::from_secs(45);
-                while waiting().count() < 2 {
-                    assert!(Instant::now() < deadline, "no second waiting line");
-                    std::thread::sleep(Duration::from_millis(100));
-                }
-                let evals = waiting().nth(1).map(|e| e["evals"].as_u64());
-                assert!(
-                    evals.flatten() > Some(2),
-                    "{evals:?}: too few steps to tell"
-                );
-            } else {
-                std::thread::sleep(Duration::from_secs(4));
-            }
-            assert_eq!(a.finish(), 0, "{}", a.stderr());
-            assert_eq!(b.finish(), 0, "{}", b.stderr());
-            done.store(true, Relaxed);
-        });
-        assert_eq!(n.load(Relaxed), u32::from(on), "telemetry {on}");
+        std::thread::sleep(Duration::from_millis(5));
     }
+    assert_eq!(
+        (before, probes > 0),
+        (0, true),
+        "probes before the line, and any"
+    );
+    let ticket = enqueue().map(|e| e["ticket"].as_str().unwrap_or_default().to_owned());
+    assert!(
+        ticket.is_some_and(|t| t.ends_with("-B")),
+        "{:?}",
+        s.events("B")
+    );
+    std::fs::remove_file(s.0.join("state/queue").join(dead.format())).unwrap();
+    assert_eq!(b.finish(), 0, "{}", b.stderr());
 }
 
 /// An ordinary run's `enqueue` says why an inherited `CORESLOT_HOLD` did not make it a

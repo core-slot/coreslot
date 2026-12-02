@@ -252,6 +252,11 @@ impl<'e> Ticket<'e> {
         Ok(Step::Waiting(self.waiting()))
     }
 
+    /// The ticket's name in the queue.
+    pub fn name(&self) -> &TicketName {
+        &self.name
+    }
+
     /// How long after the last step's clock the ticket next has work due: its next election or
     /// head attempt, or its next refresh, whichever comes first; 0 before its first step and once
     /// it left the queue.
