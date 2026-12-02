@@ -1,12 +1,197 @@
-#![allow(dead_code, unused_variables)]
+//! A run's options made into its request: the label, the need and where it came from, and the
+//! `--restart` choice where a stop could reach the command.
 
 use coreslot_core::engine::Engine;
-use coreslot_core::spec::Request;
+use coreslot_core::needs::{self, Entry};
+use coreslot_core::runstats;
+use coreslot_core::spec::{Label, Mib, Request, Untrusted, cold_start_mib};
+use coreslot_core::wire::escape::escape_human;
+use coreslot_sys::spawn::stdin_is_foreground_terminal;
 
-use crate::cli::{RunOpts, UsageError};
+use super::label;
+use crate::cli::{RUN_HELP, RunOpts, UsageError};
+use crate::exit::Io;
 
-pub struct NeedSource {}
+/// Where a run's need came from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NeedSource {
+    /// `--mem`.
+    Flag,
+    /// The label's `mem` in the needs file.
+    Pin,
+    /// What the label's last counted runs needed.
+    Learned,
+    /// 1 MiB for a command that is itself a container client.
+    Container,
+    /// The cold start of the machine.
+    Cold,
+}
 
-pub fn request(opts: &RunOpts, engine: &Engine) -> Result<(Request, NeedSource), UsageError> {
-    todo!()
+/// A run's request, where its need came from, and whether a stop round must never stop it: its
+/// label is `no_restart` in the needs file, or its command is a container client, which a stop
+/// would kill while its container goes on.
+#[allow(dead_code, reason = "the command start and the record read them")]
+pub struct Asked {
+    pub request: Request,
+    pub source: NeedSource,
+    pub no_restart: bool,
+}
+
+/// What a run that could be stopped and says nothing of `--restart` is told.
+const RESTART_MISSING: &str = "--restart is required: when memory runs short, coreslot may kill \
+this command and run it again from scratch
+  --restart=yes  the command is safe to kill at any moment and to run again from scratch
+                 (tests, builds, linters, type checks)
+  --restart=no   anything that changes the world outside its own output (databases,
+                 migrations, deploys, pushes, sending messages, writing shared files)
+When unsure, --restart=no.";
+
+/// The request of the run `opts` on `engine`: its label (`--label`, else the automatic one), its
+/// need (`--mem`, else the needs file's `mem` for the label, else what the label's last counted
+/// runs needed, else 1 MiB for a container client, else the machine's cold start) and the
+/// label's typical run time. A needs file that cannot be read, or a label entry that does not
+/// parse, is one notice and no entry. A run that a stop round could reach and that does not say
+/// `--restart` is a usage error, before anything queues.
+pub fn request(opts: &RunOpts, engine: &Engine, io: &mut Io) -> Result<Asked, UsageError> {
+    let label = opts
+        .label
+        .clone()
+        .unwrap_or_else(|| label::auto(&opts.argv));
+    let labelled = !label.as_bytes().is_empty();
+    let entry = match labelled {
+        true => entry_of(&label, engine, io),
+        false => Entry::default(),
+    };
+    let runs = labelled.then(|| engine.store().read_runs().ok()).flatten();
+    let stats = runs.map(|(runs, _)| runstats::of(&label, &runs));
+    let learned = stats.as_ref().and_then(runstats::need_of);
+    let typical_s = stats.as_ref().and_then(runstats::typical_s).unwrap_or(0);
+    let container = opts
+        .argv
+        .first()
+        .is_some_and(|p| container_program(p.as_encoded_bytes()));
+    let total = coreslot_core::config::machine().map_or(Mib(0), |m| m.total);
+    let (need, source) = need(opts.mem, entry.mem, learned, container, total);
+    let no_restart = entry.no_restart || container;
+    if opts.restart.is_none() && !no_restart && !stdin_is_foreground_terminal() {
+        let usage = RUN_HELP.split_once("\n\n").map_or(RUN_HELP, |(u, _)| u);
+        let msg = Some(RESTART_MISSING.to_owned());
+        return Err(UsageError { msg, usage });
+    }
+    let request = Request {
+        need,
+        label,
+        restart: false,
+        real_memory: container && !matches!(source, NeedSource::Flag | NeedSource::Pin),
+        typical_s,
+    };
+    Ok(Asked {
+        request,
+        source,
+        no_restart,
+    })
+}
+
+/// The needs file's entry for `label`; a file or entry that cannot be read is said once and is
+/// none.
+fn entry_of(label: &Label, engine: &Engine, io: &mut Io) -> Entry {
+    let path = &engine.paths().needs_file;
+    let found = needs::load(path).and_then(|n| n.lookup(label));
+    found
+        .unwrap_or_else(|e| {
+            let path = escape_human(&Untrusted::new(
+                path.as_os_str().as_encoded_bytes().to_vec(),
+            ));
+            let why = escape_human(&Untrusted::new(e.0.into_bytes()));
+            let _ = io.err(&format!("coreslot: needs file {path}: {why}; ignoring it"));
+            None
+        })
+        .unwrap_or_default()
+}
+
+/// A container client's program, `argv[0]`'s base name: a wrapped one (`sh -c`, `env`) is not.
+fn container_program(program: &[u8]) -> bool {
+    let name = program.rsplit(|&b| b == b'/').next().unwrap_or_default();
+    matches!(name, b"docker" | b"docker-compose" | b"podman")
+}
+
+/// The need from `--mem`, else the needs file's `pin`, else the `learned` one, else 1 MiB for a
+/// `container` client, else the cold start of a machine of `total`.
+fn need(
+    mem: Option<Mib>,
+    pin: Option<Mib>,
+    learned: Option<Mib>,
+    container: bool,
+    total: Mib,
+) -> (Mib, NeedSource) {
+    match (mem, pin, learned) {
+        (Some(m), _, _) => (m, NeedSource::Flag),
+        (None, Some(p), _) => (p, NeedSource::Pin),
+        (None, None, Some(l)) => (l, NeedSource::Learned),
+        _ if container => (Mib(1), NeedSource::Container),
+        _ => (cold_start_mib(total), NeedSource::Cold),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The Go client's order: `--mem` beats the needs file's pin, which beats the learned need,
+    /// which beats a container client's 1 MiB, and only then the cold start, the smaller of 4 GiB
+    /// and a quarter of the machine. Mutations: take `--mem` after the needs file, and the first
+    /// row gives 2048; let the learned need beat the pin, and the second gives 1536; put the
+    /// container rule above the learned need, and the docker row with history gives 1.
+    #[test]
+    fn the_need_in_order() {
+        let m = |n| Some(Mib(n));
+        let rows = [
+            (
+                (m(512), m(2048), m(1536), false, 32768),
+                (512, NeedSource::Flag),
+            ),
+            (
+                (None, m(2048), m(1536), false, 32768),
+                (2048, NeedSource::Pin),
+            ),
+            (
+                (None, None, m(1536), false, 32768),
+                (1536, NeedSource::Learned),
+            ),
+            ((None, None, None, false, 32768), (4096, NeedSource::Cold)),
+            ((None, None, None, false, 16384), (4096, NeedSource::Cold)),
+            ((None, None, None, false, 8192), (2048, NeedSource::Cold)),
+            (
+                (m(512), m(2048), m(31), true, 49152),
+                (512, NeedSource::Flag),
+            ),
+            ((None, m(2048), m(31), true, 49152), (2048, NeedSource::Pin)),
+            ((None, None, m(31), true, 49152), (31, NeedSource::Learned)),
+            ((None, None, None, true, 49152), (1, NeedSource::Container)),
+        ];
+        for ((mem, pin, learned, container, total), (want, source)) in rows {
+            let got = need(mem, pin, learned, container, Mib(total));
+            assert_eq!(
+                got,
+                (Mib(want), source),
+                "{mem:?} {pin:?} {learned:?} {container}"
+            );
+        }
+    }
+
+    /// The program rule reads `argv[0]`'s base name alone. Mutation: match the whole argument,
+    /// and the path row is no container client.
+    #[test]
+    fn container_programs() {
+        let names = [
+            "docker",
+            "/usr/local/bin/podman",
+            "docker-compose",
+            "make",
+            "dockerd",
+            "",
+        ];
+        let got = names.map(|n| container_program(n.as_bytes()));
+        assert_eq!(got, [true, true, true, false, false, false]);
+    }
 }

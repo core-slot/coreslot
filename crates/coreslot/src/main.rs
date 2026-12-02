@@ -37,7 +37,7 @@ fn dispatch(command: Command, io: &mut Io) -> ExitStatus {
             let text = usage.unwrap_or(cli::USAGE);
             return io.out(text).map_or_else(|s| s, |()| ExitStatus::Ok);
         }
-        Command::Run(_) => "run",
+        Command::Run(opts) => return cmd::run::run(&opts, io),
         Command::Status(_) => "status",
         Command::Cancel(_) => "cancel",
         Command::Start(_) => "start",
