@@ -45,6 +45,17 @@ impl Engine {
         Engine::with_paths(config::paths().map_err(Open::State)?)
     }
 
+    /// Opens the state directory `config::paths()` names for a reader that must leave the
+    /// machine as it found it (`status`, `doctor` and the verbs): it creates nothing, not even
+    /// the directory, and `None` is a machine where nothing has run. Another format opens too, as
+    /// in the reference client: a snapshot reports it, a reset recreates the directory, and every
+    /// write refuses it at its section entry (PROTOCOL.md section 15.2).
+    pub fn open_read_only() -> Result<Option<Engine>, StateError> {
+        let paths = config::paths()?;
+        let store = Store::open_read_only(&paths.state_dir)?;
+        Ok(store.map(|store| Engine { store, paths }))
+    }
+
     pub(crate) fn with_paths(paths: Paths) -> Result<Engine, Open> {
         let store = Store::open(&paths.state_dir).map_err(Open::State)?;
         understood(store.read_format())?;
@@ -80,6 +91,7 @@ pub(crate) mod tests {
 
     use super::*;
     use crate::config::Mode;
+    use crate::store::format::FormatState;
     use crate::store::policy::tests::Scratch;
     use crate::store::section::tests::entered;
     use crate::wire::files::Format;
@@ -124,6 +136,19 @@ pub(crate) mod tests {
                 Err(Open::OtherFormat(n)) => println!("@other {n}"),
                 Err(Open::State(e)) => println!("@state {}", e.text()),
             }
+        } else if what == "read-only" {
+            let clock = crate::engine::ticket::tests::at(0);
+            match Engine::open_read_only() {
+                Ok(None) => println!("@nothing has run"),
+                Ok(Some(e)) => {
+                    let format = e.snapshot(None, clock).map(|s| s.format);
+                    let other = matches!(format, Ok(FormatState::Other(9)));
+                    let reset = e.reset().is_ok();
+                    let ours = matches!(e.store().read_format(), FormatState::Ours);
+                    println!("@format 9 shown {other}, reset {reset}, format now ours {ours}");
+                }
+                Err(e) => println!("@state {}", e.text()),
+            }
         } else if what == "tunables" {
             use tunables::{calm_s, post_kill_s, trim_window_s};
             println!("@{} {} {}", calm_s(), post_kill_s(), trim_window_s());
@@ -151,6 +176,27 @@ pub(crate) mod tests {
         assert_eq!(over(dir.as_os_str()), ["other 9"]);
         let relative = r#"state CORESLOT_STATE_DIR="state" is not an absolute path"#;
         assert_eq!(over(OsStr::new("state")), [relative]);
+    }
+
+    /// The read-only open creates nothing where nothing has run, and opens a directory of
+    /// another format, which its snapshot shows and its reset recreates. Mutations: open with
+    /// `Store::open`, and the first row finds the directory created; refuse another format, and
+    /// the second row reads a refusal.
+    #[test]
+    fn the_read_only_open_creates_nothing_and_opens_another_format() {
+        let s = Scratch::new();
+        let dir = s.state();
+        let over = |d: &OsStr| run_helper("read-only", &[], &[("CORESLOT_STATE_DIR", d)]);
+        assert_eq!(over(dir.as_os_str()), ["nothing has run"]);
+        assert!(
+            !dir.exists(),
+            "the read-only open created {}",
+            dir.display()
+        );
+        drop(Engine::with_paths(paths_in(&s)).ok().unwrap());
+        std::fs::write(dir.join("FORMAT"), Format { n: 9 }.encode()).unwrap();
+        let reset = "format 9 shown true, reset true, format now ours true";
+        assert_eq!(over(dir.as_os_str()), [reset]);
     }
 
     /// Every read of the configuration reads the file afresh and applies the mode's override

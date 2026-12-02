@@ -10,7 +10,7 @@ use std::time::Duration;
 use coreslot_core::config::Mode;
 use coreslot_core::engine::Engine;
 use coreslot_core::engine::decide::{Clock, History, Observer};
-use coreslot_core::engine::errors::{ExitClass, Open, Refusal};
+use coreslot_core::engine::errors::{ExitClass, Refusal};
 use coreslot_core::engine::report::{HoldView, SectionInfo, Snapshot, TicketView, WaitReason};
 use coreslot_core::engine::ticket::{decide_confirmed, observer};
 use coreslot_core::hooks::realtime_offset_ns;
@@ -36,16 +36,6 @@ pub const CANCEL_WAIT: Duration = Duration::from_secs(1);
 /// How often a command looks for a run's answer outside the section.
 const ANSWER_POLL: Duration = Duration::from_millis(250);
 
-/// Where the watchdog's mode in force comes from: this machine's override, set by hand, with
-/// the configuration's own mode; the configuration; or the default, when the configuration
-/// cannot be read.
-#[allow(dead_code)]
-pub enum ModeSource {
-    Override(Mode),
-    Config,
-    Default,
-}
-
 /// What a wait for a hold's answer saw last: the view of the hold its predicate held for; no
 /// such hold in a snapshot; or nothing before its bound.
 #[allow(dead_code)]
@@ -55,17 +45,17 @@ pub enum Awaited {
     GaveUp,
 }
 
-/// Opens the state directory for `command`. One that cannot be used, or whose `FORMAT` names
-/// another format (the notice of PROTOCOL.md section 15.2), is said once on stderr and ends the
-/// command: with `strict` as `command`'s refusal (a verb, or a run under `--strict`), exit 75;
-/// without it as `status` says it, exit 3, since runs fail open while it lasts. A run that fails
-/// open reads `Engine::open` itself.
+/// Opens the state directory for `command` read only, creating nothing: `None` is a machine
+/// where nothing has run, which each command says in its own words. Another format opens: a
+/// snapshot shows its notice (PROTOCOL.md section 15.2), a reset recreates it, and a verb's write
+/// refuses it. A directory that cannot be used is said once on stderr and ends the command: with
+/// `strict` as `command`'s refusal (a verb), exit 75; without it as `status` says it, exit 3,
+/// since runs fail open while it lasts. A run opens with `Engine::open`, which creates it.
 #[allow(dead_code)]
-pub fn open_engine(io: &mut Io, command: &str, strict: bool) -> Result<Engine, ExitStatus> {
-    let r = match Engine::open() {
+pub fn open_engine(io: &mut Io, command: &str, strict: bool) -> Result<Option<Engine>, ExitStatus> {
+    let r = match Engine::open_read_only() {
         Ok(e) => return Ok(e),
-        Err(Open::State(e)) => Refusal::Strict(e),
-        Err(Open::OtherFormat(n)) => Refusal::OtherFormat(n),
+        Err(e) => Refusal::Strict(e),
     };
     if strict {
         return Err(refusal(io, command, &r, None));
@@ -214,20 +204,20 @@ pub fn mode_name(m: Mode) -> &'static str {
     }
 }
 
-/// The mode `m` and where it comes from: switched by hand, which lasts until switched back, and
-/// what the configuration says meanwhile; the configuration's; or the default.
+/// The mode `m` while this machine's override sets it, with `configured` the configuration's
+/// own mode (`WatchView::configured`): switched by hand, which lasts until switched back. The
+/// configuration's mode and the default (`None`) say nothing, as in the reference client.
 #[allow(dead_code)]
-pub fn mode_text(m: Mode, source: ModeSource) -> String {
+pub fn mode_text(m: Mode, configured: Option<Mode>) -> String {
     let m = mode_name(m);
-    match source {
-        ModeSource::Override(c) => format!(
+    let text = configured.map(|c| {
+        format!(
             "{m} mode switched by hand until switched back, the configuration says {} \
              (`coreslot watch config` returns to it)",
             mode_name(c)
-        ),
-        ModeSource::Config => format!("{m} mode, as the configuration says"),
-        ModeSource::Default => format!("{m} mode, the default (the configuration cannot be read)"),
-    }
+        )
+    });
+    text.unwrap_or_default()
 }
 
 /// The command for a message: escaped for a terminal, cut at 200 characters, between backquotes.
@@ -260,8 +250,10 @@ pub fn refusal(io: &mut Io, command: &str, r: &Refusal, engine: Option<&Engine>)
     let read = |sampler: Option<&mut Sampler>| engine?.snapshot(sampler, now).ok();
     let line = match r {
         Usage(_) | Timeout(_) | Cancelled | GaveUp(_) => format!("coreslot: {text}"),
-        NotAdmittedAtOnce => {
-            let tail = read(Some(&mut Sampler::new())).map_or_else(String::new, |s| {
+        NotAdmittedAtOnce { container } => {
+            // A container request waits on no hold, so its holders are not listed.
+            let tail = read(Some(&mut Sampler::new())).map_or_else(String::new, |mut s| {
+                s.holds.retain(|_| !container);
                 let pid = s.section.recorded.map(|a| a.pid).filter(|&p| p != 0);
                 let by = pid.map_or_else(String::new, |p| format!(" by pid {p}"));
                 let held = format!("; the admission section is held{by}");
@@ -403,7 +395,6 @@ mod tests {
     use coreslot_core::spec::Pid;
     use coreslot_core::store::format::FormatState;
     use coreslot_core::store::r#gen::Gen;
-    use coreslot_core::wire::files::Format;
 
     use super::*;
     use crate::exit::tests::captured;
@@ -528,8 +519,7 @@ held (the holder is not recorded)
 queue 1, holds 2, order 3
 
 observe mode switched by hand until switched back, the configuration says enforce (`coreslot watch config` returns to it)
-enforce mode, as the configuration says
-enforce mode, the default (the configuration cannot be read)
+
 `go test ./...`
 `printf \\x1b[2J`
 ";
@@ -590,9 +580,8 @@ enforce mode, the default (the configuration cannot be read)
             section(true, None),
             ignored_text(&ignored),
             ignored_text(&Ignored::default()),
-            mode_text(Mode::Observe, ModeSource::Override(Mode::Enforce)),
-            mode_text(Mode::Enforce, ModeSource::Config),
-            mode_text(Mode::Enforce, ModeSource::Default),
+            mode_text(Mode::Observe, Some(Mode::Enforce)),
+            mode_text(Mode::Enforce, None),
             command(&["go", "test", "./..."]),
             command(&["printf", "\x1b[2J"]),
         ];
@@ -646,7 +635,7 @@ enforce mode, the default (the configuration cannot be read)
             tickets: vec![],
         };
         let rows = [
-            ("run", NotAdmittedAtOnce),
+            ("run", NotAdmittedAtOnce { container: false }),
             ("run", Timeout(Duration::from_secs(90))),
             ("run", Cancelled),
             ("run", Strict(gone())),
@@ -719,11 +708,12 @@ enforce mode, the default (the configuration cannot be read)
         if what == "open" {
             for (command, strict) in [("cancel", true), ("status", false)] {
                 let (e, err) = opened(command, strict);
-                say!("{:?} {err}", e.err().map(ExitStatus::code));
+                let opened = e.map(|e| e.map_or("nothing has run", |_| "opened"));
+                say!("{opened:?} {err}");
             }
             return;
         }
-        let (Ok(e), _) = opened("cancel", true) else {
+        let Ok(e) = Engine::open() else {
             panic!("the engine did not open");
         };
         let (clock, mut sampler) = (RealClock, Sampler::new());
@@ -758,8 +748,15 @@ enforce mode, the default (the configuration cannot be read)
         say!("ticket gone {}", await_ticket_gone(&e, &id, ms(5000)));
 
         let sec = e.store().enter(CANCEL_WAIT).ok().unwrap();
-        use Refusal::{NotAdmittedAtOnce as Once, SectionHeld as Held};
-        for (command, r) in [("run", Once), ("cancel", Held), ("doctor --reset", Held)] {
+        let (once, held) = (
+            |container| Refusal::NotAdmittedAtOnce { container },
+            Refusal::SectionHeld,
+        );
+        let rows = [("run", once(false)), ("run", once(true)), ("cancel", held)];
+        for (command, r) in rows
+            .into_iter()
+            .chain([("doctor --reset", Refusal::SectionHeld)])
+        {
             let (mut io, _, err) = captured();
             let code = refusal(&mut io, command, &r, Some(&e)).code();
             say!("{code} {}", err.text().trim_end());
@@ -784,22 +781,14 @@ enforce mode, the default (the configuration cannot be read)
         say!("gone {gone} at once {}", took(t0, 0..250));
     }
 
-    /// The parent of a state directory `state`, made 0700 with `FORMAT` `format` when one is
-    /// given; removed when dropped.
+    /// The parent of a state directory `state`; removed when dropped.
     struct Scratch(std::path::PathBuf);
 
     impl Scratch {
-        fn new(name: &str, format: Option<u32>) -> Scratch {
-            use std::os::unix::fs::DirBuilderExt;
+        fn new(name: &str) -> Scratch {
             let dir = format!("coreslot-support-{}-{name}", std::process::id());
             let dir = std::env::temp_dir().join(dir);
             let _ = std::fs::remove_dir_all(&dir);
-            let state = dir.join("state");
-            if let Some(n) = format {
-                let mut mkdir = std::fs::DirBuilder::new();
-                mkdir.recursive(true).mode(0o700).create(&state).unwrap();
-                std::fs::write(state.join("FORMAT"), Format { n }.encode()).unwrap();
-            }
             Scratch(dir)
         }
     }
@@ -811,23 +800,17 @@ enforce mode, the default (the configuration cannot be read)
     }
 
     /// A state directory that cannot be used refuses a verb with 75 and is a degraded state for
-    /// `status`, exit 3; another format gives the notice that names `doctor --reset`. Mutation:
-    /// print the state error as a refusal for `status` too, and its rows read 75.
+    /// `status`, exit 3. Mutation: print the state error as a refusal for `status` too, and its
+    /// row reads 75.
     #[test]
     fn an_engine_not_opened_says_why_once() {
         let fails = "runs fail open until it is fixed (`coreslot doctor` checks it)";
-        let want = |why: &str| {
-            let cancel = format!("Some(75) coreslot: cancel refused: {why}|");
-            [cancel, format!("Some(3) coreslot: status: {why}; {fails}|")]
-        };
-        let relative = "state error: CORESLOT_STATE_DIR=\"state\" is not an absolute path";
-        assert_eq!(run_helper("open", OsStr::new("state")), want(relative));
-        let s = Scratch::new("format", Some(9));
-        let notice = "state format 9 is not supported; run coreslot doctor --reset";
-        assert_eq!(
-            run_helper("open", s.0.join("state").as_os_str()),
-            want(notice)
-        );
+        let why = "state error: CORESLOT_STATE_DIR=\"state\" is not an absolute path";
+        let want = [
+            format!("Err(Refusal) coreslot: cancel refused: {why}|"),
+            format!("Err(Degraded) coreslot: status: {why}; {fails}|"),
+        ];
+        assert_eq!(run_helper("open", OsStr::new("state")), want);
     }
 
     /// Over a real state directory: a ticket that stays gives up at the bound and one admitted is
@@ -838,7 +821,7 @@ enforce mode, the default (the configuration cannot be read)
     /// read the start request as absent, and the forced row reads idle.
     #[test]
     fn the_waits_and_the_observer_over_a_state_directory() {
-        let s = Scratch::new("waits", None);
+        let s = Scratch::new("waits");
         let want = [
             "ticket gone false, at the bound true",
             "observer false false NotChecked Admit(Idle)",
@@ -846,6 +829,7 @@ enforce mode, the default (the configuration cannot be read)
             "ticket gone true",
             "75 coreslot: not admitted at once (--no-wait); holders: r pid ME mem 1 MiB (0s); the \
              admission section is held by pid ME",
+            "75 coreslot: not admitted at once (--no-wait); the admission section is held by pid ME",
             "75 coreslot: cancel refused: the admission section stayed held for 1s; it is held by \
              pid ME for 0s (as recorded in admit.lock); no cancel request was published",
             "75 coreslot: doctor --reset refused: another client is inside the admission section \

@@ -19,8 +19,8 @@ pub enum Open {
 /// What the engine declines to do; nothing it would have written is written. Each refusal
 /// carries what it refuses, so that its text is said here and nowhere else.
 pub enum Refusal {
-    /// A `--no-wait` run that was not admitted at once.
-    NotAdmittedAtOnce,
+    /// A `--no-wait` run that was not admitted at once; a container request's waits on no hold.
+    NotAdmittedAtOnce { container: bool },
     /// A run whose `--timeout`, given here, ran out, with `--on-timeout fail`.
     Timeout(Duration),
     /// A waiting ticket whose cancellation was requested.
@@ -110,7 +110,7 @@ impl Refusal {
         let hold = |h: &HoldName| hold_id(h).map_or_else(|| "?".to_owned(), |id| id.format());
         let owner = "not known to be the run's process";
         match self {
-            NotAdmittedAtOnce => "not admitted at once (--no-wait)".into(),
+            NotAdmittedAtOnce { .. } => "not admitted at once (--no-wait)".into(),
             Timeout(d) => format!("not admitted within {} (--timeout); refusing", go(*d)),
             Cancelled => "the request was cancelled".into(),
             Strict(e) => format!("state error: {}", e.text()),
@@ -241,7 +241,7 @@ mod tests {
             label: Untrusted::new(l.as_bytes().to_vec()),
         };
         vec![
-            NotAdmittedAtOnce,
+            NotAdmittedAtOnce { container: false },
             Timeout(Duration::from_secs(1)),
             Timeout(Duration::from_millis(90_500)),
             Timeout(Duration::from_secs(3600)),
