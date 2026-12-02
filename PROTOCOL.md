@@ -1,33 +1,22 @@
-# coreslot protocol, format 7
+# coreslot protocol, format 8
 
-This document is the normative definition of the coreslot on-disk protocol, format 7: the state
+This document is the normative definition of the coreslot on-disk protocol, format 8: the state
 directory, its files and their bodies, the admission critical section, the watchdog that keeps
 memory pressure from stalling the work the clients started, and the descriptor and environment
 contract between a run and the command it starts. Memory is the only resource. A client written
 from this document alone, in any language, shares one memory budget and one watchdog with every
 other conforming client on the machine.
 
-Format 7 is format 6 with one rule for what a live hold reserves (section 12.1): its `need_mib`
-while its run measures it, and at least its `asked_mib` once it does not, which every client applies
-to its room, since a run may now lower `need_mib` without a request (section 12.5). Format 6 was
-format 5 with a job's two marks, `quiet/` and `nostop/` (section 7.18), which every
-client of format 6 reads at admission (section 12.1) and in its own run's ticks (section 23.1): a
-client that ignored them would admit jobs beside a quiet job and stop a do-not-stop one. Format 5 was
-format 4 with this machine's override of the watchdog's mode, `watch-mode` (section 7.15), which every
-client of format 5 reads for the mode it ticks and writes stop rounds in (section 23.1). Format 4
-was format 3 with the budget of Docker Desktop's VM (section 12.6): the notes of `vmwait/` (section
-7.14) and the Docker keys of tickets and holds (sections 7.3 and 7.4), by which
-every client takes the holds' `docker_growth_mib` off its room (section 12.1) and passes over a noted
-ticket (section 10.3). A reset upgrades a format-6, format-5, format-4 or format-3 directory in place, keeping its
-run log (section 4.4); a format-2 directory is another format.
+Format 8 is format 7 without the Docker budget, the forwarder, the yield and the keys that went
+with them. A reset recreates a directory of another format as format 8, keeping its run log
+(section 4.4).
 
-Format 7's names, bodies and layout are never redefined once released: a release that needs
+Format 8's names, bodies and layout are never redefined once released: a release that needs
 different metadata introduces a new format number instead (section 15). Within a format the only
 additions are an optional key that every reader may ignore (section 7.2) and an optional file that
 no admission reads, as the needs file is (section 5.4). Until `v1.0.0` a minor release may
-introduce such a number, and may change what format 7 means elsewhere, such as the configuration's
-defaults and size grammar (section 5); from `v1.0.0` on, either needs a new major version
-([compatibility policy](docs/compatibility.md#versions)).
+introduce such a number, and may change what format 8 means elsewhere, such as the configuration's
+defaults and size grammar (section 5); from `v1.0.0` on, either needs a new major version.
 
 ## 1. Conventions
 
@@ -53,12 +42,10 @@ requirement on a client.
 - Sizes: `KiB` = 1 024 bytes, `MiB` = 1 048 576 bytes, `GiB` = 1 024 MiB.
 - **Need:** the memory a run asks for, in MiB. **Footprint:** the memory the run's process tree
   uses, in MiB. **Room:** what the live holds leave of the machine's free memory (section 12.1).
-- **Docker need:** the memory a run asks for inside Docker Desktop's VM, in MiB. A request that
-  waits for it is **gated** (section 12.6).
 
 ## 2. Contract inventory
 
-Every shared file, field, environment variable and transition of format 7, and where it is defined.
+Every shared file, field, environment variable and transition of format 8, and where it is defined.
 
 | Item | Kind | Defined in |
 |---|---|---|
@@ -68,13 +55,11 @@ Every shared file, field, environment variable and transition of format 7, and w
 | `watch.json` | file | [7.11](#711-watchjson), [23](#23-the-watchdog) |
 | `trim.json` | file | [7.13](#713-trimjson), [12.5](#125-trim-and-the-following-reservation) |
 | `watch-mode` | file | [7.15](#715-watch-mode), [23.1](#231-the-tick) |
-| `yield.json` | file | [7.17](#717-yieldjson), [10.3](#103-waiting-and-election) |
 | `queue/` | directory of tickets | [7.3](#73-ticket), [10](#10-liveness-waiting-and-reconciliation) |
 | `holds/` | directory of holds | [7.4](#74-hold), [6](#6-holds-and-descriptor-ownership), [12](#12-admission) |
 | `cancel/` | directory of cancel requests | [7.5](#75-cancel-request), [13](#13-cancellation-and-withdrawal) |
 | `start/` | directory of start requests | [7.16](#716-start-request), [13.4](#134-start-now) |
 | `order/` | directory of order overrides | [7.12](#712-order-override), [9](#9-order), [13.3](#133-move) |
-| `vmwait/` | directory of notes | [7.14](#714-note), [12.6](#126-a-gated-request) |
 | `quiet/` | directory of marks | [7.18](#718-marks), [12.1](#121-steps) |
 | `nostop/` | directory of marks | [7.18](#718-marks), [23.5](#235-stop-rounds) |
 | `degraded` | file | [7.9](#79-degraded), [14](#14-errors-fail-open-and-degraded-mode) |
@@ -82,33 +67,22 @@ Every shared file, field, environment variable and transition of format 7, and w
 | `telemetry/` (optional, not part of the format) | directory of the local record | [4.4](#44-layout), [23.6](#236-observe-mode-and-the-sample-log) |
 | `config.toml` (under the override only) | file | [5.3](#53-configuration-file) |
 | `needs.toml` (under the override only) | file | [5.4](#54-needs-file) |
-| `~/.coreslot-fw` (macOS, not part of the layout) | directory of forwarder entries | [4.4](#44-layout), [17](#17-descriptor-and-environment-contract) |
-| `docker_forward` | field of the needs file | [5.4](#54-needs-file), [17](#17-descriptor-and-environment-contract) |
-| `docker_mem` | field of the needs file | [5.4](#54-needs-file), [12.6](#126-a-gated-request) |
 | ticket body | body | [7.3](#73-ticket) |
 | hold body | body | [7.4](#74-hold) |
 | cancel body | body | [7.5](#75-cancel-request) |
 | start body | body | [7.16](#716-start-request) |
 | order body | body | [7.12](#712-order-override) |
 | run-log memory keys | field | [20](#20-run-log) |
-| `docker_footprint_mib` | field of the hold body | [7.4](#74-hold), [23.1](#231-the-tick) |
-| `docker_note` | field of the hold body | [7.4](#74-hold), [17](#17-descriptor-and-environment-contract) |
-| `typical_s` | field of the ticket and hold bodies | [7.3](#73-ticket), [7.4](#74-hold), [10.3](#103-waiting-and-election) |
-| `docker_need_mib` | field of the ticket and hold bodies | [7.3](#73-ticket), [7.4](#74-hold), [12.6](#126-a-gated-request) |
-| `docker_growth_mib` | field of the hold body | [7.4](#74-hold), [12.6](#126-a-gated-request), [23.1](#231-the-tick) |
-| `docker_sampled_ns` | field of the hold body | [7.4](#74-hold), [23.1](#231-the-tick) |
+| `typical_s` | field of the hold body | [7.4](#74-hold), [10.3](#103-waiting-and-election) |
 | `forced` | field of the hold body | [7.4](#74-hold), [13.4](#134-start-now) |
-| `CORESLOT_GRANTED_MEM` | environment | [17](#17-descriptor-and-environment-contract) |
 | `CORESLOT_HOLD` | environment | [17](#17-descriptor-and-environment-contract), [18](#18-nested-runs-pass-through) |
 | `CORESLOT_UNBUDGETED` | environment | [14](#14-errors-fail-open-and-degraded-mode), [18](#18-nested-runs-pass-through) |
 | `CORESLOT_TELEMETRY` | environment | [17](#17-descriptor-and-environment-contract), [18](#18-nested-runs-pass-through) |
 | `CORESLOT_STATE_DIR` | environment | [4.1](#41-location) |
-| `DOCKER_HOST` | environment | [17](#17-descriptor-and-environment-contract) |
 | enqueue | transition | [10.1](#101-enqueue), example [21.1](#211-enqueue) |
 | refresh | transition | [10.2](#102-refresh-and-stalled), example [21.2](#212-refresh) |
 | admission | transition | [12](#12-admission), example [21.3](#213-admission) |
 | level gate | transition | [12.4](#124-the-level-gate), example [21.8](#218-tick-and-level) |
-| gated admission | transition | [12.6](#126-a-gated-request) |
 | trim | transition | [12.5](#125-trim-and-the-following-reservation), example [21.10](#2110-trim) |
 | tick | transition | [23.1](#231-the-tick), example [21.8](#218-tick-and-level) |
 | stop round | transition | [23.5](#235-stop-rounds), example [21.9](#219-stop-round-and-restart) |
@@ -116,7 +90,6 @@ Every shared file, field, environment variable and transition of format 7, and w
 | cancellation | transition | [13.1](#131-cancellation), example [21.4](#214-cancellation) |
 | withdrawal | transition | [13.2](#132-withdrawal), example [21.5](#215-withdrawal) |
 | start now | transition | [13.4](#134-start-now), example [21.11](#2111-start-now) |
-| yield | transition | [10.3](#103-waiting-and-election), example [21.12](#2112-yield) |
 | move | transition | [13.3](#133-move) |
 | reconciliation | transition | [10.4](#104-reconciliation), example [21.6](#216-reconciliation) |
 | pass-through | transition | [18](#18-nested-runs-pass-through), example [21.7](#217-pass-through) |
@@ -155,16 +128,14 @@ Every conforming client MUST preserve these invariants:
   (section 12.1). The budget is soft: the room is computed from the kernel's readings and the hold
   bodies, and is not a cap. The exceptions are the idle rule (a head starts when no hold is live),
   an unreadable headroom (nothing gates the head), both of section 12.1, and a container request
-  (section 12.1), whose room leaves out the hold bodies, all but their `docker_growth_mib` when it
-  is gated. A gated request (section 12.6) must also pass its VM test: a second condition, never
-  an exception. A forced start (section 13.4) ignores the room: its hold still says its full need
-  (I2), so the room may go below zero and every ordinary admission waits.
+  (section 12.1), whose room leaves out the hold bodies. A forced start (section 13.4) ignores the
+  room: its hold still says its full need (I2), so the room may go below zero and every ordinary
+  admission waits.
 - **I4 order:** ordinary admissions happen in effective order-key order (section 9) among waiters whose
   tickets were published before the election (section 10.3): the head blocks every waiter behind
   it except one that passes it, by duration or out of turn (section 10.3), and, while a hold is live, a container
-  request (section 12.1), a run passing over a noted ticket (section 12.6), and a short job passing a
-  yielding head (section 10.3); a forced start (section 13.4) starts ahead of every ticket; a waiter is passed over only while it is STALLED,
-  dead, canceled or noted.
+  request (section 12.1); a forced start (section 13.4) starts ahead of every ticket; a waiter is passed over only while it is STALLED,
+  dead or canceled.
 - **I5 progress:** assuming every live client is scheduled at least once per poll period, if the
   head's need fits the room (or no hold is live), the level gate (section 12.4) lets it start, and
   no process is stopped inside the admission section, the head is admitted within 3 s; up to 4
@@ -174,13 +145,9 @@ Every conforming client MUST preserve these invariants:
   container requests (section 12.1) may take the room a head waits for, or the start that spacing
   allows after a yellow clear (section 12.4), and so delay it for as long as they keep coming or
   run; only a timeout of its own, if it has one, bounds that. The head keeps its place. With no hold
-  live they leave the head its start. A yielding head (section 10.3) is admitted by the deadline it
-  published, or as soon as the room allows after it: the overrun of short jobs still running then is
-  the delay past it. A gated head (section 12.6) is admitted within 3 s of a
-  reading by which both its tests pass; one whose VM test fails has its note by the end of that
-  attempt, or within 2 s of its last note change. While a quiet hold is live (section 7.18) no
+  live they leave the head its start. While a quiet hold is live (section 7.18) no
   ordinary admission happens: the head is admitted by these rules once the window ends.
-- **I6 one budget:** every client of format 7 reads the same holds and the same
+- **I6 one budget:** every client of format 8 reads the same holds and the same
   `watch.json` under the same admission lock.
 - **I7 own children only:** a stop round lists only running holds (section 23.3), never the oldest
   of them, one whose `victim` is false nor one whose label has no normal share, and a run signals only the process group of its own
@@ -197,12 +164,12 @@ Every conforming client MUST preserve these invariants:
   `XDG_*` variable, so a shell, a cron job, a user service and an ssh session of the same user
   resolve the same directory.
 
-  > **Implementation note.** On every Unix, when the Go CLI's lookup reports no entry
+  > **Implementation note.** On every Unix, when the CLI's lookup reports no entry
   > for the uid, or finds no `/etc/passwd`, it runs `getent passwd <uid>` from a fixed system path,
   > never through `$PATH`, for at most 5 s and takes the home directory from its answer, which
-  > resolves through NSS as `getpwuid` does. That matters most to a cgo-free build for Linux (the
-  > release archives), which reads `/etc/passwd` alone; a cgo build has asked NSS already, and
-  > getent asks it a second time.
+  > resolves through NSS as `getpwuid` does. That matters most to a static build for Linux (the
+  > release archives, linked with musl), which reads `/etc/passwd` alone; a build against glibc
+  > has asked NSS already, and getent asks it a second time.
 - The only override is the environment variable `CORESLOT_STATE_DIR`. When it is set and
   non-empty, its value is the state directory; it MUST be an absolute path, and a relative value is
   a state error (section 14). The override is for tests: it creates a separate budget, and it also
@@ -217,7 +184,9 @@ Every conforming client MUST preserve these invariants:
   is a state error (section 14). "Owned by the user" means owned by the process's real user id
   (`getuid()`, the id section 4.1 resolves the home from); a client whose effective user id
   differs from its real one is unsupported. "Group- or world-writable" means
-  `mode & 0o022 != 0`. The check applies to `$S` and to every file and directory of the layout
+  `mode & 0o022 != 0`. `$S` itself MUST have no permission bit for group or others at all: a `$S`
+  with `mode & 0o077 != 0` is a state error, which `doctor` names with the `chmod` that closes it.
+  The check applies to `$S` and to every file and directory of the layout
   (section 4.4) that the client opens, probes or removes; a directory or top-level file of the
   layout, or a temporary file in `$S`, that is a symlink, a directory, another user's, or group- or
   world-writable is a state error. Inside `queue/`, `holds/`, `cancel/`, `start/`, `quiet/` and `nostop/` the rule is different:
@@ -261,13 +230,11 @@ gen              {"gen": n, "reconciled_ns": t} (section 7.8)
 watch.json       the shared watchdog state (section 7.11)
 trim.json        requests to trim live holds (section 7.13); optional
 watch-mode       this machine's override of the watchdog's mode (section 7.15); optional
-yield.json       the head's yield to short jobs (section 7.17); optional
 queue/           tickets (section 7.3)
 holds/           holds (section 7.4)
 cancel/          cancellation requests (section 7.5)
 start/           start requests (section 7.16)
 order/           order overrides (section 7.12)
-vmwait/          notes of gated tickets (section 7.14)
 quiet/           marks: no other job starts while the job runs (section 7.18)
 nostop/          marks: no stop round lists the job (section 7.18)
 degraded         degraded-mode record (section 7.9)
@@ -277,42 +244,20 @@ config.toml      configuration (section 5.3); optional, present only under the o
 needs.toml       needs file (section 5.4); optional, present only under the override; never checked
 ```
 
-`log/` may also contain `runs.1.jsonl` and, left or still written by an older client, `watch.jsonl` and
-`watch.1.jsonl`. Each of
-`queue/`, `holds/`, `cancel/`, `start/`, `order/`, `vmwait/`, `quiet/`, `nostop/` and `$S` itself may contain temporary files named `.tmp-<pid>-<seq>`
+`log/` may also contain `runs.1.jsonl`. Each of
+`queue/`, `holds/`, `cancel/`, `start/`, `order/`, `quiet/`, `nostop/` and `$S` itself may contain temporary files named `.tmp-<pid>-<seq>`
 (section 11). A client creates a directory of the layout when it first needs it, with mode `0700`;
 `EEXIST` is not an error, and the existing entry is checked as in section 4.2. Missing ancestors
 of `$S` (`~/.local/state/` often does not exist) are created with mode `0700` and are not checked:
-the policy of section 4.2 starts at `$S`. `queue/`, `holds/`, `cancel/`, `start/`, `order/`, `vmwait/`, `quiet/`, `nostop/` and `log/` are created only
+the policy of section 4.2 starts at `$S`. `queue/`, `holds/`, `cancel/`, `start/`, `order/`, `quiet/`, `nostop/` and `log/` are created only
 by a client that has read a `FORMAT` it understands (section 15.2).
 
 `telemetry/` is optional, and its absence is normal: it exists only once a client has recorded
-something under `[telemetry] enabled = true` or `sample_log = true` (section 5.3), and such a
+something under `[telemetry] enabled = true` (section 5.3), and such a
 client creates it as it does `log/`. No admission reads it, it is not part of `FORMAT`, and a client
 that does not record does not create it and checks it only in `doctor --reset`, which handles it as
 it does `log/` whatever the switch says. A reader of the format needs nothing in it.
 [`docs/telemetry.md`](docs/telemetry.md) lists its files and their keys.
-
-**The forwarder's directory.** On macOS a run with a forwarder (section 17) keeps it in
-`<home>/.coreslot-fw/`, beside `$S` rather than in it; under the override, which gives a run a
-forwarder only in the CLI's test build (section 17), it is `$S/.coreslot-fw/`. It is not part of the layout or of `FORMAT`, and no admission reads it, but it
-passes the checks of sections 4.2 and 4.3 as `$S` does: a real directory of the user's, mode `0700`,
-not a symlink, not group- or world-writable, on a host-local filesystem, opened with `O_NOFOLLOW`
-below it. A client creates it with mode `0700` when it is absent and never changes one that exists.
-One that fails the checks, or a home whose real path contains a space, is no state error: no run
-gets a forwarder (`no-forwarder: address`, section 7.4). Each entry is a directory named
-`<pid>-<start>`, the run's pid in decimal, a dash, and the time its forwarder started in
-nanoseconds, in lower-case base 36. It holds `lock`, whose `flock(LOCK_EX)` its forwarder holds for
-as long as it serves, and `docker.sock`, which is either the forwarder's socket (mode `0600`) or,
-once the forwarder has ended, a symlink to the Docker socket it relayed to, so that whatever still
-holds the address keeps reaching Docker: the one path in the forwarder's directory that may be a
-symlink. An entry is born as `.new-<pid>-<start>`, its lock taken and its socket bound and
-chmodded before it is renamed to its name. Its address, `<dir>/<entry>/docker.sock`, is the socket's
-real path and at most 96 bytes, Docker Desktop's limit for a bind-mounted socket: under `/Users` a
-user name of up to 45 bytes. At most once an hour a run that gets a forwarder walks the directory,
-reading at most 65 536 names, and removes an entry or a birth whose lock it can take when it is a
-birth, its `docker.sock` is still a socket (its forwarder died before ending), or `docker.sock` is a
-symlink more than 30 days old by its own time. Nothing connects to a socket to probe it.
 
 Directory listings are bounded: a directory holds at most 65 536 entries. A reader MUST NOT read
 more than 65 537 entries of one directory, and a directory with more than 65 536 is a state error.
@@ -324,29 +269,22 @@ The directory is not a cache: liveness is decided by locks. Deleting or resettin
 client is live loses the reservations of its holds and is not supported. The CLI's `doctor
 --reset` runs inside the admission section and checks that no holds or tickets exist that some
 process still locks; only then does it remove the entries of `queue/`, `holds/`, `cancel/`,
-`start/`, `order/`, `vmwait/`, `quiet/` and `nostop/` (a start request, an override, a note and a mark name a waiting or running job, and none survives), `gen`, `watch.json`, `trim.json`,
-`watch-mode` (a reset returns the watchdog to the configuration's mode), `yield.json`, `degraded`
-and the `res/` directory a directory of another format may hold, and writes `FORMAT` naming
-format 7. It keeps `admit.lock`, `config.toml` and `needs.toml`: the
-format-stable file (section 15.1), whose inode live clients may hold open, and the configuration.
-When `FORMAT` names format 7, or format 6, 5, 4 or 3 (an upgrade: format 7 only changes what a hold reserves, format 6 adds `quiet/` and `nostop/`, format 5 `watch-mode`, `start/`, `yield.json`, the hold's optional `forced` and the ticket's
-optional `typical_s`, and
-format 4 `vmwait/` and optional Docker keys of tickets and holds), or is missing
-(which the first client writes as 7, section 15.1), the reset is a repair and keeps `log/` and
-`telemetry/` too: the run log is what every label's
-learned need and normal stall share come from (sections 20 and 23). When `FORMAT` names another
-format or cannot be read, it removes the entries of `log/` and `telemetry/` as well, and the CLI
-says so of the run log: every label learns its need
-again. To make the labels learn again without a format change, remove `log/runs.jsonl` and
+`start/`, `order/`, `quiet/` and `nostop/` (a start request, an override and a mark name a waiting or running job, and none survives), strays and temporaries included, `gen`, `watch.json`, `trim.json`,
+`watch-mode` (a reset returns the watchdog to the configuration's mode) and `degraded`, and the
+three names an earlier format may have left, the `vmwait/` and `res/` directories and `yield.json`;
+then it writes `FORMAT` naming format 8. It keeps `admit.lock`, `config.toml`, `needs.toml`, `log/`
+and `telemetry/`, whatever `FORMAT` named: the format-stable file (section 15.1), whose inode live
+clients may hold open, the configuration, and the run log, which is what every label's
+learned need and normal stall share come from (sections 20 and 23); a reader skips the lines it
+cannot parse (sections 7.10 and 23.6), so nothing is protected by removing them. To make the labels
+learn again, remove `log/runs.jsonl` and
 `log/runs.1.jsonl`; to set one label's need, pin it in the needs file (section 5.4). A reset
 never deletes, renames or replaces `admit.lock`. Whatever `FORMAT` names, missing, malformed or another format, it recreates
-the directory as format 7; a live hold or ticket of any format stops it. It does not reconcile
-first (section 10.4): it removes every entry of `queue/`, `holds/`, `cancel/`, `start/`, `order/`, `vmwait/`, `quiet/` and `nostop/` reconciliation
-would remove, and more. Temporary files directly in `$S` (section 11) are not entries it removes;
-the next reconciliation removes them once they are older than 30 s. Once it has
-recreated the directory, nothing being live, it also removes every entry and birth of the
-forwarder's directory whose lock is free, a symlink younger than 30 days included, and keeps the
-entries whose lock is held and the directory itself; a refused reset removes none.
+the directory as format 8; a live hold or ticket of any format stops it. It does not reconcile
+first (section 10.4): it removes every entry of `queue/`, `holds/`, `cancel/`, `start/`, `order/`, `quiet/` and `nostop/` reconciliation
+would remove, and more. Temporary files directly in `$S` (section 11) and names it does not know
+are not entries it removes; the next reconciliation removes those temporaries once they are older
+than 30 s.
 
 ## 5. Sizes and configuration
 
@@ -368,12 +306,12 @@ nothing is known of, is `max(1, min(4096, memory / 4))` MiB.
 
 ### 5.2 Sizes
 
-A size, in the configuration's `reserve` and `floor`, the needs file's `mem` and `docker_mem` and
+A size, in the configuration's `reserve`, the needs file's `mem` and
 the CLI's `--mem`, is a number of 1 to 6 ASCII decimal digits, optionally followed by `.` and 1 to 3 digits,
 then optionally `G` (GiB, also meant without a suffix) or `M` (MiB). Its value is the number in
 MiB, rounded up to a whole MiB (`"9.5G"` is 9 728 MiB, `"768M"` is 768 MiB, `"3"` is 3 072 MiB). In
 a TOML file a size may also be an integer, which counts GiB. A size of 0 is valid where the key
-allows it (`reserve`) and invalid where it does not (`floor`, a need). Any other value (a negative
+allows it (`reserve`) and invalid where it does not (a need). Any other value (a negative
 number, `"1.5T"`, more than 6 digits or 3 decimals, a boolean, a float, a table) is invalid.
 
 A need is at most `1073741824` MiB (1 PiB; section 7.3). Memory has no granularity: a need is
@@ -400,49 +338,20 @@ reserve = "1G"        # memory admission keeps free beyond every need (section 1
 
 [watch]
 mode = "enforce"      # or "observe": everything but the stop (section 23.6)
-sample_log = false    # deprecated, use [telemetry]; true: log every machine sample (section 23.6)
-yellow_points = 20    # the thresholds of section 23.4
-red_points = 40
-red_samples = 10
-gate_pages_s = 1000
-floor = "2G"          # a size
-calm_s = 10           # the waits of sections 12.4 and 23.5, in seconds
-post_kill_s = 15
-spacing_s = 3
-trim_window_s = 60    # the Go CLI's: the seconds of readings a trimmed hold follows (section 12.5)
-
-[platform]
-windows_warning = false   # default true (section 16)
 
 [telemetry]
 enabled = false       # true: record the wait of every run and a sample of the machine
-
-[docker]
-enabled = true        # false: read no Docker socket, give no run a forwarder, gate none
 ```
 
 - `[memory]`: `reserve`, a size (section 5.2), 0 allowed.
-- `[watch]`: `mode`, `"enforce"` or `"observe"`; `sample_log`, a boolean, deprecated in favour of
-  `[telemetry]`; `floor`, a size above 0;
-  `yellow_points`, `red_points`, `red_samples` and `gate_pages_s`, numbers above 0; the waits
-  `calm_s`, `post_kill_s` and `spacing_s`, numbers not below 0, where 0 waits not at all. A key that
+- `[watch]`: `mode`, `"enforce"` or `"observe"`. A key that
   is absent takes the release's default. The defaults and
   the values of the examples are not part of the format: a minor release may change them
-  (introduction). `trim_window_s` is the Go CLI's own key (section 12.5): a number of seconds from
-  2 to 3600, rounded up to a whole second, default 60. Unlike its neighbours it is lenient: any
-  other value reads as the default, with a warning where the configuration is shown, and never
-  makes the configuration invalid. No admission reads it, and another client may ignore it. It is
-  trim's window alone: the window a learned run follows over is learned per label (section 12.5).
-- `[platform]`: `windows_warning`, a boolean.
-- `[telemetry]`: `enabled`, a boolean, default `false`. With `true` the machine samples of
-  `sample_log` are taken too, while `sample_log = true` alone takes samples and records nothing
-  else. A `telemetry` that is not a table, or an `enabled` that is not a boolean, reads as
-  disabled and is not an error.
-- `[docker]`: `enabled`, a boolean, default `true`. With `false` a client reads no Docker socket and
-  gives no run a forwarder (section 17), so it gates no request (section 12.6). A `docker` that is not a
-  table, or an `enabled` that is not a boolean, reads as disabled and is not an error; a client
-  that shows the configuration says so as a warning.
-- `memory`, `watch` and `platform`, when present, MUST be tables; any other value of one of them is
+  (introduction). The watchdog's thresholds and waits are constants (section 22).
+- `[telemetry]`: `enabled`, a boolean, default `false`. With `true` the machine samples are
+  recorded too (section 23.6). A `telemetry` that is not a table, or an `enabled` that is not a
+  boolean, reads as disabled and is not an error.
+- `memory` and `watch`, when present, MUST be tables; any other value of one of them is
   invalid. Other tables and keys are ignored.
 
 A missing file means the defaults, with no notice. A file that is not valid TOML or violates the
@@ -464,24 +373,18 @@ mem = "3G"          # a size (section 5.2); the need, which learning never repla
 
 [needs."gate:docker"]
 no_restart = true   # a stop round never lists this label's runs (section 23.5)
-docker_forward = true   # macOS: give its runs a forwarder (section 17); false: never
-docker_mem = "4G"   # macOS: the Docker need its engaged runs are gated on (section 12.6)
 ```
 
-Each key of `[needs]` is a label, matched exactly. An entry's `mem` and `docker_mem` are sizes above
-0, and `no_restart` and `docker_forward` booleans; a known key with another value makes the entry
-unreadable. A key the reader does not know is ignored. `docker_forward` decides whether the label's
-runs get a forwarder (section 17): `true` whatever the label's history, `false` never, and absent by
-the label's Docker interest. An unreadable entry, or a needs file that does not load, gives no
-forwarder to a label with a Docker interest (`no-forwarder: needs-entry`, section 7.4): a switch
-that cannot be read never reads as on. `mem` is the need of the command's own process tree on the
+Each key of `[needs]` is a label, matched exactly. An entry's `mem` is a size above
+0, and `no_restart` a boolean; a known key with another value makes the entry
+unreadable. A key the reader does not know is ignored. `mem` is the need of the command's own process tree on the
 host, a container command's included, which it makes an ordinary request (section 12.1); the memory
-its containers take inside Docker's VM is `docker_mem`.
+its containers take inside Docker's VM is not counted.
 
 A **container command** is one whose argv[0] has the basename `docker`, `docker-compose` or
 `podman`, whatever the program is; `sh -c 'docker run ...'` is not one.
 
-> **Implementation note.** The Go CLI takes a run's need from `--mem`, else the label's `mem`, else
+> **Implementation note.** The CLI takes a run's need from `--mem`, else the label's `mem`, else
 > the 90th percentile of the figures of the label's last 20 counted runs (section 20) rounded up to
 > a whole MiB and at least 1, else, for a container command, 1 MiB, else the cold start (section 5.1). A
 > run's `victim` (section 7.4) is true only when it was started with `--restart=yes` and its label
@@ -517,7 +420,6 @@ ticket    = order-key "-" pid "-" seq [ "-" display ]
 hold      = start-ns  "-" pid "-" seq [ "-" display ]
 cancel    = order-key "-" pid "-" seq          ; the target ticket's identity
 order     = order-key "-" pid "-" seq          ; the target ticket's identity (section 7.12)
-note      = ticket                             ; its ticket's whole name (section 7.14)
 ticket-id = order-key "-" pid "-" seq          ; a ticket name without its display
 order-key = 20DIGIT            ; section 9
 start-ns  = 20DIGIT            ; wall clock at admission, nanoseconds
@@ -530,7 +432,9 @@ temporary = ".tmp-" pid "-" seq
 All numbers in names are decimal and zero-padded to a fixed length, so the byte order of the
 `order-key "-" pid "-" seq` prefix is the numeric order of (order-key, pid, seq). An order-key or
 start-ns is at most 18 446 744 073 709 551 615 (2^64 − 1); a 20-digit value above it makes the
-name invalid, as does any name that does not match the grammar. `display` contains
+name invalid, as does any name that does not match the grammar. A pid of 0 or above 2^31 − 1
+names no process, so such a name is no ticket's or hold's, and a hold name whose start-ns is above
+2^63 − 1, which no wall clock reaches, is no hold's (section 7.4). `display` contains
 no `-`, so a name splits on `-` into three or four fields. A writer MAY include a display; how it
 derives one from the label is not part of the protocol, and any derivation that matches the grammar
 conforms (the examples below replace each byte outside the set with `_` and keep the first 32).
@@ -584,8 +488,6 @@ Body:
 | `need_mib` | integer | `1..1073741824` (1 PiB); the memory the run needs, in MiB |
 | `created_ns` | integer | `≥ 0`; the run's arrival: the wall clock when the ticket was published, a restarted run's first arrival (section 24) |
 | `restart` | boolean | optional; `true` for a stopped run coming back (section 24), which waits under the restart conditions of section 12.4 |
-| `docker_need_mib` | integer | optional; `1..1073741824` when present; the Docker need of a gated request (section 12.6); absent for any other, and a writer omits it then |
-| `typical_s` | integer | optional; `≥ 0`; the run's typical run time in seconds (section 10.3), as its hold will carry it; `0` or absent when it has none, and a writer omits it then. A head reads it to find the short jobs behind it (section 10.3) |
 
 ### 7.4 Hold
 
@@ -616,11 +518,6 @@ its reservation, and passes that descriptor to its command as fd 3 (section 17).
 | `asked_mib` | integer | optional; `0..1073741824`; the need asked, written with `need_mib` by a holder whose run follows what it uses or that acted on a request to trim its hold (section 12.5); absent means `0`, which says that `need_mib` is the need asked, and a writer omits it then. A hold its run no longer measures reserves at least this (section 12.1) |
 | `trimmed` | boolean | optional; `true` once the holder acted on a request to trim its hold (section 12.5): `need_mib` then follows its footprint; absent means `false`, and a writer omits it then. No admission reads it |
 | `target_mib` | integer | optional; `1..1073741824` when present; the target its holder applies (section 12.5), written with `need_mib`, `asked_mib` and `trimmed` while the request the holder acts on carries one; absent otherwise, and a writer omits it then. It informs `status` and the waiting client; no admission reads it |
-| `docker_footprint_mib` | integer | optional; `0..1073741824`; while the run's forwarder sees its containers (section 17), how much they have grown since the run first touched each, as the run's last sample of them read it (section 23.1), `0` included; absent for a run without a forwarder, before its forwarder relays a first connection, and once the run has lost sight of them. It informs `status` alone |
-| `docker_note` | string | optional; at most 64 bytes of `[a-z0-9:. -]`; why the run's Docker work has no forwarder or is no longer counted: `no-forwarder: ` followed by `config`, `nested`, `state-dir`, `remote-host`, `needs-entry`, `switch`, `upstream`, `context`, `address` or `start` (section 17), `ungated: blind` once a run with a forwarder has lost sight of its containers, or `ungated: no-reading` or `ungated: oversized` for a gated request admitted without its Docker need (section 12.6). Only a run with a Docker interest (section 17) writes a `no-forwarder` note; absent when there is nothing to say, and a writer omits it then. It informs `status` alone, and a reader MUST accept a word it does not know |
-| `docker_need_mib` | integer | optional; `1..1073741824` when present; the Docker need the hold was admitted on (section 12.6), written while its run sees its containers; absent for any other hold, and a writer omits it then |
-| `docker_growth_mib` | integer | optional; `0..1073741824`; the growth of Docker's VM the hold reserves on the host (section 12.6); written with `docker_need_mib` alone, and every room takes it off (section 12.1) |
-| `docker_sampled_ns` | integer | optional; `≥ 0`; written with `docker_need_mib` alone: the wall clock of the reading that admitted the hold, then of its run's last sample of its containers (section 23.1) |
 | `forced` | boolean | optional; `true` when a forced start published the hold, whatever the room (section 13.4); absent means `false`, and a writer omits it then. No admission reads it |
 
 A body whose `pid` or `start_ns` differs from its name's is malformed. Comparing them needs the
@@ -635,9 +532,7 @@ the run writes `stops`, `victim`, `normal_share`, `learned`, `typical_cpu_s` and
 command's `container`, which hold for the attempt, except that finding a client in its tree clears
 `victim` and sets `container`, and a do-not-stop mark holds `victim` false while it stands (section
 23.5). Each tick (section 23.1) writes the measured keys,
-`cpu_ns` and `stall_ewma` among them, `docker_footprint_mib` and `docker_note` as the run's Docker part
-stands, which the first write after the command's start carries too, a gated hold's three Docker
-keys (section 23.1), with which it is published (section 12.6), and, while its run follows what
+`cpu_ns` and `stall_ewma` among them, and, while its run follows what
 it uses or once the holder has acted on a request to trim its hold, `need_mib` and `asked_mib`,
 with `trimmed` after a trim and `target_mib` while a target holds (section 12.5). Only
 the holder writes its body, at publication and then in place: one write at offset 0
@@ -658,10 +553,10 @@ live hold as section 7.2 says.
 ### 7.6 FORMAT
 
 `$S/FORMAT` holds the line `coreslot-protocol <n>` where `<n>` is 1 to 9 ASCII decimal digits, read
-as a decimal number; leading zeros are allowed (`04` is format 4) and writers write none. Writers
+as a decimal number; leading zeros are allowed (`08` is format 8) and writers write none. Writers
 write the line followed by one LF. Readers MUST accept the line with or without the final LF. Any
 other content (a sign, more than 9 digits, a CR or other whitespace, a second line) is a malformed
-`FORMAT`: a state error. A well-formed `<n>` other than 4, including 0, is a format this document
+`FORMAT`: a state error. A well-formed `<n>` other than 8, including 0, is a format this document
 does not define (section 15.2). Section 15 defines what a client does with it.
 
 ### 7.7 admit.lock
@@ -682,9 +577,7 @@ only inside the section and replaced with a plain `rename` (section 11). `gen` i
 
 A section bumps `gen` once when it publishes or removes a ticket or hold: enqueue (section 10.1),
 admission (12.1), publication of an unbudgeted hold (14), and removal of the
-client's own ticket after cancellation or withdrawal (13) or of its own hold (12.3); it also bumps
-`gen` once when it publishes or removes a note on its own (12.6), a note removed with its ticket
-taking the ticket's bump. The resume bump
+client's own ticket after cancellation or withdrawal (13) or of its own hold (12.3). The resume bump
 of section 10.2 is the one bump without such a change, and reconciliation increases `gen` when it
 removed anything (10.4). Publishing a cancel or start request does not bump `gen` (the owner polls
 `cancel/` and `start/` itself), nor does writing `FORMAT`, `degraded`, `watch.json`, `trim.json`, `watch-mode`, `admit.lock` or the run
@@ -704,7 +597,7 @@ starts a new record: `first_ns` is now and `count` is 1.
 ### 7.10 log/ (run log)
 
 `$S/log/runs.jsonl` holds one JSON object per line (section 20). Readers MUST skip lines they cannot
-parse.
+parse, and lines with a value outside its range (section 20).
 
 ### 7.11 watch.json
 
@@ -732,9 +625,15 @@ client that does not run the detector needs only these keys:
 The other keys under `sample` and `detector` are the detector's own state (the readings, the
 window, the rates, the excess, the leaky bucket, the yellow latch). A detector
 that finds them missing starts afresh; a client that does not run the detector ignores them.
+A writer leaves out a host reading it does not have rather than write it as 0, and a reader takes
+an absent reading as unknown.
 Times named `…_ns` under `detector` are on the host clock of the sample, not on the wall clock: a
 reader brings one to the present by adding the sample's age, `host_now = sample.host.wall_ns + (now
 − sampled_ns)`.
+
+> **Implementation note.** The CLI leaves `sample.host.psi_some_us`, `vm_volume_free_mib` and
+> `mem_available_mib` out where the platform does not report them, and writes no
+> `sample.jobs[].label`, `sample.jobs[].need_mib` or `sample.live`, which no client needs.
 
 ### 7.12 Order override
 
@@ -767,26 +666,21 @@ asks for no trim writes none, and its absence is normal. It is one JSON object:
 
 It is not a strict body. A missing file, one above 64 KiB, and one that is not a JSON object with
 an object under `holds` read as no request. Within `holds`, an entry whose key is not a hold id or
-whose value is not an object is skipped alone, and the others still count. Unknown keys, inside an
+whose value is not an object is skipped alone, and the others still count. Keys match exactly: a
+key in another case is unknown. Unknown keys, inside an
 entry or elsewhere, are ignored; an entry's `to_mib` is read by its holder alone (section 12.5).
 The file itself is checked as in section 4.2.
 
 It is written only inside the section and replaced with a plain `rename` (section 11), without a
 `gen` bump: no admission reads it. A writer adds the entry of the hold it asks for and keeps the
-entries of the other holds whose names `holds/` lists as it read them, keys included; it drops the
-rest. An entry of a hold that has ended therefore stays until a request is written
+entries of the other holds whose names `holds/` lists as it read them, keys included, and the
+top-level keys it does not know; it drops the rest. An entry of a hold that has ended therefore stays until a request is written
 once `holds/` no longer lists it, or a reset (section 4.4); nobody reads it. A rewrite that would
 make the file larger than 64 KiB is not written. A holder reads it outside the section, for its own hold's id (section 23.1).
 
-### 7.14 Note
+### 7.14 (not used)
 
-`$S/vmwait/<ticket>`, not lock-carrying: the **note** of a gated ticket (section 12.6), named by its
-ticket's whole name, an empty regular file of mode `0600`. It says, for as long as it exists, "on
-the host I fit; I wait for room in Docker's VM, or for a reading of it". Only its ticket's owner
-publishes or removes it, inside the section (sections 11 and 12.6); reconciliation removes one whose
-ticket is gone (section 10.4), and a reset every one (section 4.4). A reader goes by the name alone: it never reads a note's body, and a
-note that is not a regular file of the user still passes over the ticket of its name, whose owner
-would note it anyway.
+Format 8 has no file of this number; the sections after it keep theirs.
 
 ### 7.15 watch-mode
 
@@ -794,32 +688,34 @@ would note it anyway.
 client that never switches the mode writes none, and its absence is normal. It is one JSON object:
 
 ```json
-{"mode": "observe", "set_ns": 1795300000000000000, "until_ns": 0}
+{"mode": "observe", "set_ns": 1795300000000000000}
 ```
 
 | Key | Type | Content |
 |---|---|---|
 | `mode` | string | `"observe"` or `"enforce"` |
 | `set_ns` | integer | when it was written, informative |
-| `until_ns` | integer | when it ends, by the wall clock; `0` for until removed |
 
-The **effective mode** is the override's while the file parses, its `mode` is one of the two and its
-`until_ns` is `0` or later than the reader's wall clock; otherwise it is the configuration's `[watch]
-mode` (section 5.3). A file above 4 KiB, one that is not such an object, an unknown mode or a negative
-`until_ns` reads as no override. Every reader of the mode reads the effective mode: both ticks (section
+The **effective mode** is the override's while the file parses and its `mode` is one of the two;
+otherwise it is the configuration's `[watch]
+mode` (section 5.3). A file above 4 KiB, one that is not such an object or an unknown mode
+reads as no override. Keys match exactly: a key in another case is unknown, and an unknown key is
+ignored. An override has no end time: a file that carries the `until_ns` of an earlier format reads
+as a standing override until `coreslot watch config` or a reset removes it. A rewrite keeps the
+keys it does not know. Every reader of the mode reads the effective mode: both ticks (section
 23.1, the restart waiter's included, section 12.4), the stop rounds they write (section 23.5) and
 whatever a client reports. It is written and removed only inside the section, replaced with a plain
 `rename` (section 11), without a `gen` bump; it is read with no section. The file itself is checked as
 in section 4.2. Being in `$S`, it is per machine; the configuration file stays each machine's default,
-and an override wins over a later edit of it until removed or ended. A reset removes it (section 4.4).
+and an override wins over a later edit of it until removed. A reset removes it (section 4.4).
 The override is a convenience against no one: any process of the user can write it, as it can edit the
 configuration, and it refuses nothing; it changes only what the configuration already lets the same
-user change. A switch by hand has no end unless one is given, and `status` saying so is the reminder.
+user change. A switch by hand has no end, and `status` saying so is the reminder.
 
-> **Implementation note.** `coreslot watch observe|enforce [--for DURATION]` writes it, `--for` giving
-> `until_ns`; `coreslot watch config` removes it. `status` shows the source in its
+> **Implementation note.** `coreslot watch observe|enforce` writes it; `coreslot watch config`
+> removes it. `status` shows the source in its
 > watch line, and `status --json` carries `watch.mode`, `watch.mode_source` and `watch.mode_until_ns`
-> whether or not a job runs.
+> (always 0) whether or not a job runs.
 
 ### 7.16 Start request
 
@@ -827,30 +723,9 @@ user change. A switch by hand has no end unless one is given, and `status` sayin
 request's (section 7.5), `requester_pid` being the starter's. It asks the ticket's own run to start
 at once (section 13.4).
 
-### 7.17 yield.json
+### 7.17 (not used)
 
-`$S/yield.json` is the head's yield to short jobs (section 10.3), at most one. It is optional, and its
-absence is normal. It is one JSON object:
-
-```json
-{"head": "01791720000000000000-0000005120-000001", "start_ns": 1791720600000000000, "until_ns": 1791721200000000000, "last_pass_ns": 0}
-```
-
-| Key | Type | Content |
-|---|---|---|
-| `head` | string | the yielding head's ticket id |
-| `start_ns` | integer | `≥ 0`; when the yield started, by the host's wall clock |
-| `until_ns` | integer | `≥ 0`; the deadline it published, by the host's wall clock |
-| `last_pass_ns` | integer | `≥ 0`; when a short job last passed it; `0` before any |
-
-A record is **valid** when it parses, its `head` is the current head's id (section 10.3) and the
-reader's wall clock is before `until_ns`; any other record is stale. A file above 4 KiB or one that
-is not such an object reads as no record. Only the head writes it, and each short job that passes
-sets its `last_pass_ns`; it is written and removed only inside the section, replaced with a plain
-`rename` (section 11), without a `gen` bump, and read with no section. The file itself is checked as
-in section 4.2. Reconciliation removes it once its head's ticket is gone (section 10.4), the head
-removes a stale one, and a reset removes it (section 4.4). Any process of the user can write it: it is
-not a control, and the head ends its yield by its own clock whatever it says (section 10.3).
+Format 8 has no file of this number either.
 
 ### 7.18 Marks
 
@@ -879,7 +754,7 @@ hostile party, only against the user's own jobs that would start beside a quiet 
 watchdog's rounds. A quiet mark fails open: a missing mark holds nothing back, and a crash releases
 the hold's lock.
 
-> **Implementation note.** The Go CLI's `coreslot quiet <id>` and `coreslot no-stop <id>` mark a live
+> **Implementation note.** The CLI's `coreslot quiet <id>` and `coreslot no-stop <id>` mark a live
 > ticket or hold by the id `status` shows; `--off` removes the mark and, for a ticket admitted
 > meanwhile, the mark of every live hold of its run (the same `pid`, and the ticket's order key as its
 > `arrival_ns`). `status --json` gives every hold's and ticket's `quiet` and `no_stop`.
@@ -889,7 +764,7 @@ the hold's lock.
 `admit.lock` is the protocol's linearization point. Enqueue, admission, cancel, start and mark publication,
 reconciliation and run-log rotation MUST happen while holding
 `flock(LOCK_EX)` on it; so does every other publication (section 11), every write of `watch.json`
-and every removal of a ticket, hold, cancel or start request, mark, `yield.json` or temporary file. A refresh (section 10.2), a
+and every removal of a ticket, hold, cancel or start request, mark or temporary file. A refresh (section 10.2), a
 probe, the rewrite of a hold's own body and a run-log append happen outside it.
 
 - **Entry is non-blocking.** A client tries `LOCK_EX|LOCK_NB` and retries with backoff from 10 ms
@@ -898,9 +773,7 @@ probe, the rewrite of a hold's own body and a run-log append happen outside it.
   by its deadline gives up without having changed anything.
 - **The section never waits** for anything but the filesystem: no sleeping for memory, no lock
   other than non-blocking ones, bounded work. Reading the machine's memory and the host readings
-  (section 23.2) is bounded work: a few sysctls or `/proc` reads, no subprocess. Docker is never
-  read inside it: a gated request reads Docker's VM between two entries of one attempt (section
-  12.6).
+  (section 23.2) is bounded work: a few sysctls or `/proc` reads, no subprocess.
 - A client SHOULD prevent its own job-control stop while it holds any lock it took only
   momentarily: while inside the section, and while it holds the probe lock of a ticket or hold
   (section 6), inside the section or outside it. A process stopped holding a probe lock makes
@@ -913,11 +786,11 @@ probe, the rewrite of a hold's own body and a run-log append happen outside it.
   a client never installs signal handlers on behalf of its caller. `SIGSTOP` cannot be ignored: a
   process stopped inside the section blocks every admission on the machine until it continues or
   dies. This is the one exception to I5. The CLI's stop is deferred, not lost: in non-terminal mode
-  without `run --same-group` it forwards `SIGTSTP` to its command's process group and then stops
+  it forwards `SIGTSTP` to its command's process group and then stops
   itself, once it holds no momentary lock, and forwards `SIGCONT` to that group when it is
   continued.
 - On every entry, a client reads `FORMAT` before changing anything and acts on it as section 15
-  says; when `FORMAT` is missing it writes `coreslot-protocol 7` (section 11).
+  says; when `FORMAT` is missing it writes `coreslot-protocol 8` (section 11).
 - A crash inside the section releases the lock; every step is ordered so that a crash leaves either
   the old state or the new state plus dead files that reconciliation removes.
 - Leaving the section is closing the `admit.lock` descriptor.
@@ -978,13 +851,12 @@ waiter that cannot enter the section at once retries the bump at its next refres
 
 A waiter:
 
-- reads `gen` once per second; when its `gen` field changed, rescans `queue/` and lists `vmwait/`
+- reads `gen` once per second; when its `gen` field changed, rescans `queue/`
   (a change of `reconciled_ns` alone MAY also trigger a rescan, which does no harm);
 - each second, examines the tickets ahead of it, from the nearest: a dead one (its probe succeeds)
   is skipped; a gone one (it no longer exists: its probe fails with `ENOENT`) is skipped; a STALLED
-  one is skipped; an ignored (malformed, non-matching or stray) entry is skipped; a live ticket
-  with a note (section 12.6) is skipped, and still observed; the first live, non-stalled ticket
-  without a note ends the examination. When none is found the waiter is the head:
+  one is skipped; an ignored (malformed, non-matching or stray) entry is skipped; the first live,
+  non-stalled ticket ends the examination. When none is found the waiter is the head:
   this examination is the **election**, and the waiter enters the section and tries admission
   (section 12);
 - in each election also watches the **front window**: the first 4 tickets of the queue that are
@@ -992,16 +864,13 @@ A waiter:
   even when the examination ended before reaching them. Watching the front window keeps every
   waiter's timers on the front of the queue running; the election's rule is unchanged. A dead
   ticket that is not yet removed still takes a slot of the window until reconciliation removes it
-  (section 10.4). A gated waiter also watches every gated ticket ahead of it beyond the window,
-  whose Docker needs its VM test sums (section 12.6), so that STALLED applies to them too; one it
-  has never observed counts until it has watched it for the stall time;
+  (section 10.4);
 - checks `cancel/` for its own ticket id on every poll (section 13.1), then `start/` (section 13.4),
   wherever it is in the queue and before any wait for its next election;
 - as head, retries admission with backoff from 0.25 s up to 0.5 s, repeating the election (with a
   rescan when `gen` changed) before each attempt;
 - behind a live ticket, when its run has a typical run time or its request is a container request
-  (section 12.1), makes a single admission attempt per election to pass the head (below), and as head
-  may yield to short jobs (below).
+  (section 12.1), makes a single admission attempt per election to pass the head (below).
 
 **Passing.** A run's **typical run time** `d`, in whole seconds, is learned from its label's
 counted runs (section 20) when it starts, and its hold carries it as `typical_s`; a run of a label
@@ -1016,8 +885,8 @@ ticket of the re-election (section 12.1 step 5). A waiter is admitted ahead of t
    its `footprint_mib` covers the head's need, where a live hold is expected to end
    `max(0, typical_s − (now − start_ns) / 10^9)` seconds from now. A hold with `typical_s` 0 is never
    expected to end: when the others do not cover the head's need, `W` is unknown. When the head's
-   ticket has `restart`, `W` is at least the calm it still needs (section 12.4): `calm_s`, less
-   `host_now − calm_since_ns` while the stored sample is fresh and green. With no live hold the head
+   ticket has `restart`, `W` is at least the calm it still needs (section 12.4): the calm of 10 s
+   (section 22), less `host_now − calm_since_ns` while the stored sample is fresh and green. With no live hold the head
    starts by the idle rule (section 12.4), so its expected wait is 0 and nobody passes, a container
    request included (section 12.1);
    or it **goes out of turn**, whatever `W` is (known or unknown): the head's need does not fit the
@@ -1046,72 +915,8 @@ is never stopped for it. A waiter without a typical run time never enters the se
 while a live ticket is ahead of it, unless it is a container request, which while a hold is live needs
 no pass (section 12.1) and leaves the head its place.
 
-> **Implementation note.** The Go CLI's typical run time is the 90th percentile of the `ran_s` of
+> **Implementation note.** The CLI's typical run time is the 90th percentile of the `ran_s` of
 > the window its need is learned from (section 5.4), rounded up to a whole second and at least 1.
-
-**Short jobs past a long head.** A head that could start now may let short jobs go first, by a
-deadline it publishes in `yield.json` (section 7.17). A waiter `w` behind the head `h` in effective
-order (section 9) is **short** when its ticket is live (its lock cannot be taken), it has no note
-(section 7.14), no `restart` and a ticket `typical_s` in `1..120`, and it fits the room but would not
-fit beside the head (`need_w ≤ room < need_w + need_h`). The head keeps no STALLED verdict on the
-tickets behind it: a stopped owner's ticket can be short, and the no-taker rule below ends a yield it
-cannot use.
-
-The head **starts a yield** at an attempt that would admit it (section 12.1, after the VM test and
-before the level gate records the start, so a yield uses no spacing slot) when: the headroom was read
-and its need fits the room; the kernel's pressure level is normal (as for going out of turn); its
-typical run time is at least 600 s; it has no `restart`, is no container request, has no order
-override (section 7.12) and never yielded before; and a short waiter is behind it. It writes the
-record with `start_ns` now and `until_ns` now plus a quarter of its typical run time (10 min for a
-40-min head), capped at its own wait deadline less 60 s when it has one, and does not yield when that
-cap is not more than 3 s away. It publishes no hold and keeps waiting. A head with no hold live may
-yield: the idle rule is for a head that cannot fit.
-
-The head **ends its yield**, removes the record and is admitted as usual at that or a later attempt,
-when: its wall clock reaches `until_ns`; its own monotonic clock says the yield's length has passed
-since it started (a backward step of the wall clock cannot lengthen it); a short job overruns (a live
-hold whose `arrival_ns` is at or after the head's effective order key has a `typical_s` above 0 and
-has run longer than it; a hold with none never counts); nobody takes it: it has fit the room for 3 s
-in a row by its monotonic clock with `last_pass_ns` unchanged, the count restarting whenever an
-attempt of the head finds it not fitting (its need over the room, a quiet job's window, or its
-Docker part short of Docker's VM or unread) or a pass is noted, and going on through any other
-exit, such as a read of Docker's VM or the level gate, so each short job that ends gives the next 3 s, which is at least two
-of its elections; its record is missing or names another ticket (another head removed it as stale:
-it leaves that file); or another ticket becomes head. Every end is final: a ticket yields at most
-once.
-
-A waiter **passes as short**, besides fitting the room and the level gate as any admission, when a
-valid record names the head, it is short (from its own request; a noted waiter is not), it is
-expected to end by the deadline (`now + d ≤ until_ns`), no short job overruns, and the kernel's
-pressure level is normal. The `no_holds` restriction does not apply to it. In the admitting section
-it sets the record's `last_pass_ns` to now. Several short jobs may start, side by side or one after
-another, as the room allows. While a valid record names the head no other pass applies, even while a
-short job holds the room the head needs: a pass by duration or out of turn could run past the
-deadline, and the head's bound below rests on it. A record whose deadline has passed is not valid, so
-today's passes decide again even before the head removes it.
-
-**The head's bound.** Every short job starts expected to end by the deadline, so the head starts by
-the deadline, or as soon as the room allows after it: the delay past the deadline is the overrun of
-the short jobs running then, never a chain, since an overrun ends the yield and stops new passes. At
-a wait deadline of its own the head may still time out as a head that never yielded would.
-
-**What the yield's rules rest on.** No rule of the yield stops a hostile party: any process of the
-user can write `yield.json`, as it can start or move a ticket. Each rule guards the head against one
-way the yield could outlast its worth:
-- **The deadline** guards against a stream of short arrivals that would keep the head waiting for
-  ever. The head computes it from its own `typical_s`, waiters only read it, and the head's own
-  monotonic clock ends the yield whatever the file says.
-- **The thresholds** (a head of at least 600 s, a short job of at most 120 s) guard against a
-  learned typical run time that understates. A waiter's `typical_s` comes from its label's run log
-  (section 5.4); a short job that runs long costs one overrun, which ends the yield.
-- **The no-taker rule** guards against a yield nobody uses, such as a short waiter whose owner has
-  stopped. It reads `last_pass_ns`, which only a passer's admitting section writes, and it refuses no
-  one; it only ends the yield sooner.
-- **The pressure test** guards against a room that the kernel is already reclaiming. It reads the
-  kernel's pressure level; where the level cannot be read, nothing yields, as today.
-- **The overrun rule** guards against a passer that runs long while more passers follow it. It reads
-  the live hold's own `start_ns` and `typical_s`, which the passer's run writes; a hold without
-  `typical_s` never counts.
 
 Only a non-conforming actor removes a live ticket (reconciliation removes dead ones only). A waiter
 whose own ticket's name disappears while it still holds the ticket's descriptor keeps waiting. It
@@ -1144,15 +949,14 @@ neither does a reset (section 4.4), and neither does a watchdog tick (section 23
    the file **while still holding the probe lock**, then closes it (an entry whose name matches but
    that is not a regular file of the user, section 4.2, is ignored and counted, never probed or
    removed, and reconciliation goes on and writes `gen` as usual);
-2. removes every cancel request in `cancel/`, every start request in `start/`, every order override in `order/` and every note in
-   `vmwait/` whose ticket is gone: its ticket is any `queue/` entry
+2. removes every cancel request in `cancel/`, every start request in `start/` and every order override in `order/`
+   whose ticket is gone: its ticket is any `queue/` entry
    that is not ignored as a stray (section 4.2) whose name matches the ticket grammar and whose
-   first three fields are that id (for a note, whose name is the note's), whatever its body. An entry ignored as a stray (a wrong type,
-   owner or mode) is not an entry for this purpose: it never protects a cancel or start request, an
-   override or a note. It also removes `yield.json` when its `head` is no such ticket, or it is no
-   record (section 7.17), and every mark in `quiet/` and `nostop/` whose id is neither such a ticket's
+   first three fields are that id, whatever its body. An entry ignored as a stray (a wrong type,
+   owner or mode) is not an entry for this purpose: it never protects a cancel or start request or an
+   override. It also removes every mark in `quiet/` and `nostop/` whose id is neither such a ticket's
    nor a hold's that step 1 left in place;
-3. removes every temporary file (`.tmp-*`) in `$S`, `queue/`, `holds/`, `cancel/`, `start/`, `order/`, `vmwait/`, `quiet/` and `nostop/` whose mtime is
+3. removes every temporary file (`.tmp-*`) in `$S`, `queue/`, `holds/`, `cancel/`, `start/`, `order/`, `quiet/` and `nostop/` whose mtime is
    older than 30 s;
 4. writes `gen` with `reconciled_ns` set to the current wall clock, and with `gen` increased by one
    if it removed anything.
@@ -1163,7 +967,7 @@ whole machine.
 ## 11. Atomic publication
 
 Inside the section, a publication of a ticket, hold, cancel or start request, mark, order override, `gen`, `FORMAT`,
-`degraded`, `watch.json`, `trim.json`, `watch-mode` or `yield.json`:
+`degraded`, `watch.json`, `trim.json` or `watch-mode`:
 
 1. creates `<dir>/.tmp-<pid>-<seq>` with `O_CREAT|O_EXCL|O_NOFOLLOW|O_CLOEXEC`, mode `0600`, in the
    target's directory; on `EEXIST` (a young leftover of an earlier process with the same pid) the
@@ -1183,7 +987,7 @@ Inside the section, a publication of a ticket, hold, cancel or start request, ma
      is already requested; the canceller removes its temporary and reports the cancellation as
      already requested, which is not an error (section 13.1). A start request and a mark are
      published the same way (sections 13.4 and 7.18);
-   - order override, `gen`, `FORMAT`, `degraded`, `watch.json`, `trim.json`, `watch-mode`, `yield.json`: with a plain `rename`,
+   - order override, `gen`, `FORMAT`, `degraded`, `watch.json`, `trim.json`, `watch-mode`: with a plain `rename`,
      which replaces an existing file.
 
 The writer keeps its original descriptor: writing the body never closes the only lock-carrying
@@ -1195,11 +999,6 @@ removed by reconciliation; no client removes another writer's temporary in any o
 entry; the entry stays published, and reconciliation removes the extra name once its mtime is
 older than 30 s (section 10.4).
 
-A note (section 7.14) has no body, so it needs no temporary: its owner creates it at its name with
-`O_CREAT|O_EXCL|O_NOFOLLOW|O_CLOEXEC`, mode `0600`, and closes it. `EEXIST` means the note is
-already published, which is not an error; a `vmwait/` that already holds 65 536 entries is a state
-error (section 4.4).
-
 ## 12. Admission
 
 ### 12.1 Steps
@@ -1208,15 +1007,13 @@ The room is
 
 ```
 room = headroom − reserve − Σ over live holds of max(0, need − footprint)
-                           − Σ over live holds of docker_growth
 ```
 
 where `headroom` and `reserve` are the readings of section 5.1 and the configuration (section 5.3),
 and a **live hold** is a well-formed hold of `holds/` whose probe fails because some process holds
 it. A live hold contributes what it reserves, `need`, less its `footprint_mib`, and nothing when
-the footprint is the larger or `need` is 0 (a run outside the budget), and its `docker_growth_mib` in full:
-the growth of Docker's VM it reserves on the host (section 12.6), 0 when absent. A live hold whose
-body does not parse contributes the cold start need (section 5.1) in full, and no growth. Stray and gone holds are left out.
+the footprint is the larger or `need` is 0 (a run outside the budget). A live hold whose
+body does not parse contributes the cold start need (section 5.1) in full. Stray and gone holds are left out.
 A hold **reserves** its `need_mib` while its run measures it: its body is well formed,
 `child_exited` is false and `sampled_ns` is at most 6 s old, as section 23.3 has a running hold.
 Otherwise it reserves the larger of `need_mib` and `asked_mib`: a run that ticks late or whose
@@ -1242,20 +1039,16 @@ Inside the section the head, a waiter that may pass it (section 10.3) or a conta
    unknown nothing gates the head. A head whose request does not fit MAY delay its idle start
    while memory outside coreslot grows, for a bound it keeps, after which it starts as above: the
    idle start stays reachable for a request the room never fits;
-5. repeats the election (section 10.3) over a fresh listing of `queue/` and `vmwait/`, the
+5. repeats the election (section 10.3) over a fresh listing of `queue/`, the
    **re-election**: every well-formed ticket ahead of it in order is probed, and if any is neither
-   dead nor STALLED for this observer (its mtime from the listing counts as an observation) nor
-   noted (section 12.6), the head leaves the section
-   and waits, unless it may pass the first of them (section 10.3), as short included. A ticket the head has never
+   dead nor STALLED for this observer (its mtime from the listing counts as an observation), the head leaves the section
+   and waits, unless it may pass the first of them (section 10.3). A ticket the head has never
    observed, such as one published after its election, counts as live;
 6. while a hold is live, applies the level gate (section 12.4) and leaves and waits if it holds the
    request back;
 7. publishes its hold (section 7.4), moves its ticket's marks to the hold (section 7.18), closes its
-   ticket descriptor, unlinks its ticket and its order override, start request and note if it has
+   ticket descriptor, unlinks its ticket and its order override and start request if it has
    them, bumps `gen`, and leaves the section.
-
-A gated request (section 12.6) also passes its VM test between steps 6 and 7. A head that passed
-them may then yield to short jobs instead of step 7 (section 10.3), before step 6 records its start.
 
 **The confirmation (step 6a).** A footprint is its run's last write, up to a few seconds old, while
 the headroom is read now: memory a run has just freed would count both as free and as still used.
@@ -1281,21 +1074,17 @@ processes is measured at 0 and so charged its whole need; a client MUST write as
 whose descendants run the command. No hostile party is in view: the confirmation reads only the
 kernel, inside the section, and no hold body moves it beyond its own `need_mib`.
 
-> **Implementation note.** The Go CLI's head no longer delays its idle start (its bound is 0): the
-> headroom's fall it judged also counted the growth of coreslot's own containers in Docker's VM, so
-> a head waited for jobs that had just ended.
+> **Implementation note.** The CLI's head does not delay its idle start (its bound is 0).
 
 A **forced start** (section 13.4) takes step 1 and then step 7 alone: no step 1c, no room, no idle rule, no
-re-election, no level gate, no confirmation, and no VM test. Its hold says its full need, its ticket's `arrival_ns`
-and `forced`, and it records no start for the level gate's spacing (section 12.4). A gated run's
-hold carries the Docker keys of a reading taken outside the section, as a gated admission's does
-(section 12.6), and none when no reading can be had.
+re-election, no level gate and no confirmation. Its hold says its full need, its ticket's `arrival_ns`
+and `forced`, and it records no start for the level gate's spacing (section 12.4).
 
 A **container request** is the request of a container command (section 5.4) whose need neither its
 caller nor a `mem` in the needs file named: a person who pins a need chose to reserve it and to wait
 for it. A client MAY make a container request of such a command, and MUST NOT make one of anything
 else. While a hold is live it waits only on real memory: its room leaves out the live holds, so it
-is `headroom − reserve`, less the holds' `docker_growth_mib` when it is gated, and step 5 does not apply, so it needs no pass and starts ahead of any live
+is `headroom − reserve`, and step 5 does not apply, so it needs no pass and starts ahead of any live
 ticket, at most once per election (section 10.3). With no hold live it is an ordinary ticket: step 5
 applies, so the head goes first by the idle rule. Steps 4 and 6 apply as to any request, so while a
 hold is live it waits while the level gate holds it and while the headroom is below the reserve plus
@@ -1303,7 +1092,7 @@ its need. Only its own process knows a request is one: no body carries a request
 `container` key (section 7.4) says something else, that the run is container work, for `status`; no
 admission reads it.
 
-> **Implementation note.** The Go CLI makes a container request of every container command with
+> **Implementation note.** The CLI makes a container request of every container command with
 > neither `--mem` nor a `mem` in the needs file.
 
 ### 12.2 Oversized request
@@ -1313,8 +1102,8 @@ the reserve. With the headroom known, such a request starts only under the idle 
 is live, a start no container request behind it takes (section 12.1). While its remaining growth,
 the need less its footprint, exceeds the headroom less the reserve, no later ordinary request starts
 beside it; a container request may.
-The hold's `need_mib` is published as the need asked, and `CORESLOT_GRANTED_MEM` is the need
-asked. A CLI run says so once, before it queues, when the headroom is known.
+The hold's `need_mib` is published as the need asked. A CLI run says so once, before it queues,
+when the headroom is known.
 
 ### 12.3 After the command exits
 
@@ -1356,16 +1145,16 @@ defines it:
 - fresh and `detector.level` is yellow, red or floor: nothing new starts. Unknown does not hold a
   request back;
 - unknown: the gate holds nothing back;
-- otherwise (green): for `calm_s` after `yellow_cleared_ns`, at most one request starts per
-  `spacing_s`: an admission is recorded in `detector.last_admit_ns` once it is made (a gated
-  request's after its VM test, section 12.6), and no further request starts
-  until `spacing_s` has passed since the recorded one. Spacing applies only while the stored
+- otherwise (green): for the calm of 10 s after `yellow_cleared_ns`, at most one request starts per
+  3 s, the spacing (section 22): an admission is recorded in `detector.last_admit_ns` once it is
+  made, and no further request starts
+  until 3 s have passed since the recorded one. Spacing applies only while the stored
   sample's `wall_ns` is not 0 and neither `yellow_cleared_ns` nor `last_admit_ns` is later than
   `host_now`: a host clock that restarted (a reboot keeps `watch.json`) spaces nothing.
 
 A **restarted** run (section 24) that finds a hold live first takes its part in the tick (section
 23.1), as a running command's run does, so that calm is measured when no run ticks. It then needs a
-fresh sample, the level green, the level calm for `calm_s` (`host_now − calm_since_ns ≥ calm_s`),
+fresh sample, the level green, the level calm for 10 s (`host_now − calm_since_ns ≥ 10 s`),
 and, when the headroom is known, a room of at least its need plus `max(256 MiB, need / 10)`. With
 no hold live, the idle rule starts it like any other.
 
@@ -1394,8 +1183,7 @@ A holder MAY also lower `need_mib` without a request, to follow what its run use
 writes `asked_mib` in every rewrite and no `trimmed`. A reader of a hold, admission and the watchdog
 included, takes what it reserves by section 12.1's rule, which every client must apply.
 
-> **Implementation note.** `coreslot trim <hold-id>`, or `coreslot trim --label LABEL` for the one
-> live hold reserving memory with that label, writes the request (its exit statuses are section
+> **Implementation note.** `coreslot trim <hold-id>` writes the request (its exit statuses are section
 > 19's; a live hold whose body does not parse is not refused), then waits outside the section
 > (section 22) for the hold to show `trimmed` and says what the hold reserves. `coreslot trim
 > <hold-id> --to SIZE` (SIZE as `--mem` reads it) writes `{"to_mib": N}` instead: inside the
@@ -1408,121 +1196,22 @@ included, takes what it reserves by section 12.1's rule, which every client must
 > attempt's window of readings is full and then `min(A, recent + m)`: `A` the need asked,
 > `recent` the largest reading of the window, the newest included, and `m = max(256 MiB, A / 10)`.
 > A reading is one listing of the tree that succeeded (section 20, every 1 s); the window spans
-> `[watch] trim_window_s` (section 5.3) of them, counted from the attempt's start. A command that
+> 60 s of them (section 22), counted from the attempt's start. A command that
 > grows past its reservation, or a machine that runs short meanwhile, is the watchdog's: stop
 > rounds take the newest victims as section 23.5 has them, which may be another run's command. A
 > trimmed run that is stopped comes back (section 24) with the need it had at its start or the
 > stopped attempt's peak, whichever is larger, under a new hold that is not trimmed. For container
 > work the reservation follows the client's own memory alone (section 23.5).
 >
-> The Go CLI also makes a run **follow** without a request when its need was not pinned with
-> `--mem` or the needs file (a learned need or the cold start), it had no Docker interest at its start (section 17: a container
-> command, a label whose counted runs had container work, or a `docker_mem` need), its need is not
+> The CLI also makes a run **follow** without a request when its need was not pinned with
+> `--mem` or the needs file (a learned need or the cold start), its command is no container
+> command and no counted run of its label's window was container work, its need is not
 > oversized (section 12.2) and it is the run's first attempt. Its window spans the label's window
 > `W` (section 20) of readings instead of trim's, with the same formula, written at every tick from
 > the attempt's start. A run that becomes container work stops following and writes `need_mib = A`
 > without `asked_mib` at every later tick, so that a write that failed repeats; a trim makes a
 > following window the shorter of the two, and never lengthens one. A restart does not follow: the
 > regrowth its stopped attempt was stopped for may be what its window missed.
-
-### 12.6 A gated request
-
-A **gated** request waits for room inside Docker Desktop's VM as well as on the host, and its hold
-then reserves on the host the growth of the VM that its containers may still cause. A client MAY
-gate the request of a run that has a Docker need and sees its containers through a forwarder
-(section 17); without one a run cannot see what its need turns into, so a Docker need on any other
-run is ignored, never refused. Only a gated ticket's own process judges its Docker part, and no
-client infers what another ticket waits for: every other client needs from this section only the
-holds' growth in its room (section 12.1) and the passing over a noted ticket (below).
-
-**A reading** of Docker's VM is taken outside the section. It gives `V`, the VM's memory as the
-engine reports it; `free_est`, `V` less the memory usage of every running container (less its
-inactive file pages, as `docker stats` counts it); `vm_now`, the footprint on the host of the VM's
-process now; and its **instant**, the wall clock just before its first request. It is complete or
-it is none: a call that fails or misses a 2 s deadline, an engine other than Docker Desktop, or a VM
-process that is not identified makes a **failed** reading. In MiB:
-
-```
-docker_reserve = min(3072, V / 4)                                       (integer division)
-docker_room    = free_est − docker_reserve
-                          − Σ over live gated holds of max(0, docker_need − docker_footprint)
-left           = max(0, docker_need − docker_footprint)
-growth         = min(max(0, V − vm_now), 2 × left)               on Apple's hypervisor
-growth         = min(max(0, V − vm_now), (3 × left + 1) / 2)     on Docker VMM   (integer division)
-```
-
-A **live gated hold** is a live hold (section 12.1) whose body carries `docker_need_mib`; an absent
-`docker_footprint_mib` counts 0. The factor, 2 or 3/2 rounded up, is the most Docker's VM was
-measured to take on the host per MiB its containers newly reached: on Apple's hypervisor a
-transient that touches twice what it keeps grows the VM by twice, and the VM keeps those pages; on
-Docker VMM the same transient is given back within seconds and what stays was at most 1.48 times.
-The backend is that of the VM process the reading identified (the implementation note below); only
-the run that writes `docker_growth_mib` computes it, and every other client reads the number. The
-first term is what the VM can still take at all.
-
-**An attempt.** A gated ticket attempts when any ticket would (sections 10.3 and 12.1), through steps
-1 to 6 of section 12.1. Its **host test** is steps 4 and 6, the room and the level gate, with its own
-`need_mib` and nothing for its own growth; the idle rule is the host's and never skips the VM test.
-Once steps 1 to 6 let it in, its **VM test** passes on the reading in hand when
-
-```
-docker_need ≤ docker_room − Σ over live gated tickets ahead of it of docker_need
-```
-
-The tickets summed are those ahead of it that carry `docker_need_mib`, noted or not, live for this
-observer as in the re-election (step 5), except one whose `docker_need_mib` is above
-`V − docker_reserve` by this reading, which can never be gated (below). So a later gated request
-never takes VM room an earlier one waits for, and a small one starts beside a large one when the VM
-holds both.
-
-A ticket reads at most once per 2 s. When steps 1 to 6 let it in, this attempt has taken no reading
-and the one in hand is 2 s old or more, it leaves the section, reads, and enters again at once from
-step 1: the same attempt, not a new one of section 10.3's "once per election". A reading whose
-instant is earlier than the `docker_sampled_ns` of a live gated hold would count that hold's latest
-growth as free twice: the ticket leaves, reads again and enters again, once per attempt; a second
-such reading ends the attempt without a note. An attempt therefore enters the section at most three
-times. When both tests pass, the level gate records the start (section 12.4) and the ticket is
-admitted (step 7): its hold is published with `docker_need_mib`, `docker_sampled_ns` the reading's
-instant and `docker_growth_mib` the `growth` of the reading's `V`, `vm_now` and backend, and a
-Docker footprint of 0 (a restart's own, section 24.1), so that no admission sees the hold
-without it.
-
-**The note.** When the VM test fails, or the reading failed, the ticket publishes its note (section
-7.14) in that section, unless it has one, it makes a single attempt (a no-wait try then reports that
-it would wait), or it published one less than 2 s ago: each publication bumps `gen` (section 7.8)
-and every waiter re-lists on a bump, so a ticket whose VM test swings between attempts would
-otherwise wake them all at each one. It removes the note at an attempt whose host test fails, when
-its Docker part goes ungated, and with its ticket. Every run, gated or not, passes
-over a live ticket that has a note in its election and re-election (sections 10.3 and 12.1 step 5):
-the first live ticket without a note is its head, and when there is none it is the head itself and
-the idle rule is its. So a run that needs only the host never waits for a ticket that waits only
-for the VM. Nothing is reserved on the host for a noted ticket, and the runs that pass it may take
-host memory it needs. A note is as old as its owner's last attempt that changed it.
-
-**Ungated.** After 8 failed readings in a row (a count, not a clock: a success resets it, and a
-suspended process misses none), or at the first reading by which its Docker need is above
-`V − docker_reserve` (**oversized**), the ticket's Docker part is **ungated**: it removes its note,
-waits as an ordinary ticket from then on, and its hold carries no Docker need, only the
-`docker_note` `ungated: no-reading` or `ungated: oversized`. Its ticket keeps its body, so the gated
-tickets behind it still sum its `docker_need_mib`, unless it is oversized, until it is admitted or
-leaves. Readings are taken only at attempts that steps 1 to 6 let in, so a gated head short of host
-memory counts none.
-
-**What a gated hold reserves.** Its `docker_growth_mib` comes off every room (section 12.1) for as
-long as it is live, and its holder rewrites it at each sample of its containers (section 23.1). It
-is 0 once the containers have taken their need, and on a VM grown to its size (`vm_now ≥ V`). The
-VM test never passes by duration: a run's end does not free VM room while its containers outlive
-it, and the head's expected wait `W` (section 10.3) adds back no `docker_growth_mib`.
-
-> **Implementation note.** The Go CLI gates an engaged run (section 17) whose label has a
-> `docker_mem` (section 5.4). Its reading first looks for Docker's VM process, the one process
-> running `com.apple.Virtualization.VirtualMachine` (Apple's hypervisor) or `com.docker.sailor`
-> (Docker VMM) in the resource coalition of a process running `com.docker.backend`, and opens no
-> socket when it finds none; then it asks the engine for `/info`, the running containers and the
-> stats of each. `vm_now` is that process's physical footprint: on Apple's hypervisor the most the
-> guest has touched, which does not fall while the VM runs; on Docker VMM what the guest holds now,
-> file cache included, which falls within seconds of the guest freeing memory. README, "Waiting for
-> Docker's VM", says what the reservation does not hold back.
 
 ## 13. Cancellation and withdrawal
 
@@ -1539,7 +1228,7 @@ requested; that is not an error. On finding it, the owner closes its ticket desc
 is dead at once), removes the ticket, the cancel request, and its order override, start request and marks, if any, in its next section if it can enter one
 (bumping `gen`, section 7.8), and stops: the CLI exits with the refusal code.
 
-> **Implementation note.** The Go CLI checks `queue/` first and refuses, with a diagnostic that no
+> **Implementation note.** The CLI checks `queue/` first and refuses, with a diagnostic that no
 > such ticket is waiting, when there is none.
 
 ### 13.2 Withdrawal
@@ -1569,7 +1258,7 @@ as usual. The owner removes its override with its ticket (sections 12.1 step 7 a
 reconciliation removes one whose ticket is gone (section 10.4). Any process of the user may move any
 ticket, as it may cancel one: a move is a convenience, not a control.
 
-> **Implementation note.** The Go CLI's `coreslot move` takes a ticket id or `--label`, and exactly
+> **Implementation note.** The CLI's `coreslot move` takes a ticket id or `--label`, and exactly
 > one of `--first`, `--last`, `--before <id>` and `--after <id>`.
 
 ### 13.4 Start now
@@ -1592,8 +1281,8 @@ ordinary restart ticket (section 24): the force does not survive the stop. A run
 the request never acts on it, and the request stays until its ticket goes. Any process of the user
 may start any ticket, as it may cancel one: a start is the user's choice, not a control.
 
-> **Implementation note.** The Go CLI's `coreslot start` takes a ticket id or `--label`, and waits up
-> to 8 s for the run to start; `--no-wait` returns once the request is written. `status --json` lists
+> **Implementation note.** The CLI's `coreslot start` takes a ticket id and waits up
+> to 8 s for the run to start. `status --json` lists
 > pending requests in `start_requests`, each `unanswered` once older than 10 s while its ticket still
 > waits, and marks a forced hold `forced`; the `admitted` telemetry line's `pass` is `forced`.
 
@@ -1631,7 +1320,7 @@ A run whose wait timed out and that runs anyway (the CLI's `--on-timeout run`) w
 unbudgeted hold, exports `CORESLOT_UNBUDGETED=<reason>` and records the reason in its run-log
 line's `fail_open`, but it writes no `degraded` record. The same `FORMAT` rule applies.
 
-> **Implementation note.** The Go CLI's reason for such a run is `timeout`.
+> **Implementation note.** The CLI's reason for such a run is `timeout`.
 
 `status` reports degraded mode and exits 3 until `coreslot doctor --clear` removes the record. It
 also exits 3 while a state error makes runs fail open (section 19).
@@ -1644,12 +1333,13 @@ also exits 3 while a state error makes runs fail open (section 19).
 the layout other than `admit.lock`). Every format keeps `admit.lock`, an exclusive `flock` held
 only briefly by whoever changes admission state.
 
-A client that finds no `FORMAT` writes `coreslot-protocol 7` inside the section. Writing a newer
+A client that finds no `FORMAT` writes `coreslot-protocol 8` inside the section. Writing a newer
 `FORMAT` is the business of the release that introduces it.
 
 ### 15.2 A format this client does not implement
 
-A state directory whose format is not 6 is not used. A client that finds another format leaves
+A state directory whose format is not 8 is not used: a client implements format 8 alone, and
+any other number, lower or higher, is another format. A client that finds another format leaves
 the state directory as it found it and takes no part in the budget: it publishes nothing and
 writes nothing (no ticket, hold, log, degraded record, `gen` bump, `watch.json`, `trim.json`, `watch-mode` or
 `admit.lock` body), and its run fails open (section 14) with one notice that names the format and
@@ -1663,20 +1353,15 @@ remove the file: that would be a write into a format it does not implement.
 Every other operation that would write follows the same rule, except a reset (section 4.4): under
 another format a client publishes no cancel or start request, trim request or unbudgeted hold, records and clears no
 `degraded`, and does not remove its own hold after a run. A fail-open run still
-runs its command but writes nothing. `coreslot doctor --reset` recreates the directory as format 7
-when nothing of either format is live, the other format's run log removed with the rest, except a
-format-6, format-5, format-4 or format-3 directory's, which the upgrade keeps (section 4.4).
+runs its command but writes nothing. `coreslot doctor --reset` recreates the directory as format 8
+when nothing of either format is live, keeping the run log (section 4.4).
 
-> **Implementation note.** The Go CLI refuses cancellation, a start, a mark, a trim and `doctor --clear` under
+> **Implementation note.** The CLI refuses cancellation, a start, a mark, a trim and `doctor --clear` under
 > another format, with the same notice.
 
 ## 16. Windows
 
-The CLI runs the command without a budget and prints one warning per run; `[platform]
-windows_warning = false` silences it; strict mode refuses instead. `status`, `cancel`, `start`, `trim`
-and `doctor` exit 70 on Windows (there is no budget to inspect, cancel, start, trim or repair), and their
-`--help` exits 0.
-There is no watchdog on Windows.
+The CLI does not build for Windows.
 
 ## 17. Descriptor and environment contract
 
@@ -1687,73 +1372,26 @@ places them above. It sets this environment:
 
 | Variable | Value |
 |---|---|
-| `CORESLOT_GRANTED_MEM` | the memory the run asked for, in MiB: its need, also for a run outside the budget; it stays the need asked when the hold follows its run or is trimmed (section 12.5) and reserves less |
 | `CORESLOT_HOLD` | the hold's name, when the run passes a hold descriptor, which is always fd 3 |
 | `CORESLOT_UNBUDGETED` | the reason, for a fail-open or unbudgeted pass-through run |
 | `CORESLOT_TELEMETRY` | `1`, for a run that is recording (section 5.3); absent otherwise, an inherited value included |
-| `DOCKER_HOST` | `unix://<address>`, the address of the run's forwarder, for an engaged run (below), replacing what it inherited; otherwise the inherited value, untouched |
 
 Every descriptor the run itself opens under `$S` outside this contract stays close-on-exec (section
 4.2). A run that starts its command again after a stop (section 24) builds the contract from the
 hold of the new attempt: `CORESLOT_HOLD` names that hold.
 
 A run that is not a pass-through (section 18 rules 1 and 2) builds this contract from its own hold
-only. An ordinary or `--independent` request, a fail-open run removes every inherited
-`CORESLOT_GRANTED_*`, `CORESLOT_HOLD` and `CORESLOT_UNBUDGETED` from the command's environment
-before setting their own, and closes (does not pass on) exactly the inherited descriptor 3 when
+only. An ordinary request or a fail-open run removes every inherited `CORESLOT_HOLD`,
+`CORESLOT_UNBUDGETED` and `CORESLOT_TELEMETRY`, and every variable whose name begins
+`CORESLOT_GRANTED_` (a format-7 client's), from the command's environment before setting its own, and closes (does not pass on) exactly the inherited descriptor 3 when
 `CORESLOT_HOLD` is set, so that a grandchild does not keep a hold that is not its parent's alive.
 A descriptor 3 that is not a regular file cannot be a hold's (its number was reused after a
 launcher closed the original), and a client SHOULD leave it open. Every other inherited descriptor (a jobserver pipe, `LISTEN_FDS` sockets, the
 user's redirections) is passed through untouched, and `CORESLOT_STATE_DIR` is not hold context and
 is passed on.
 
-> **Implementation note.** The Go CLI closes the named descriptor only when it is a regular file at
+> **Implementation note.** The CLI closes the named descriptor only when it is a regular file at
 > fd 3 or above.
-
-**The forwarder (macOS).** A run may put a forwarder between its command and Docker Desktop: a
-process of its own (the CLI starts `coreslot forward` from its own executable, in a process group of
-its own) that relays every byte between the command and Docker's socket, and reads the stream only
-for the containers the command creates or touches (section 23.1). It keeps their references and
-nothing else of the stream, and logs none of it. A run is **engaged** when all of these hold; it
-judges the first five once, before it queues, and the last at its first admission, and the first
-condition that fails names its note (section 7.4):
-
-1. The Docker features are on: `[docker] enabled` is true (`config`, section 5.3), the run inherits
-   no parent's context (`nested`: a pass-through or an `--independent` run inside another run's
-   command takes none, its Docker work being its parent's), `$S` is not overridden (`state-dir`),
-   and `DOCKER_HOST` is unset or names a unix socket (`remote-host`).
-2. Its label's needs entry and needs file read (`needs-entry`), and the entry has no
-   `docker_forward = false` (`switch`, section 5.4).
-3. Its label has a **Docker interest**: its command is a container command (section 5.4), a counted
-   run of its label's last 20 (section 20) carries `container`, or its entry has
-   `docker_forward = true` or a `docker_mem` (section 12.6). A run without one is never engaged and
-   says nothing.
-4. The upstream, the socket the user's `DOCKER_HOST` names or else Docker Desktop's own
-   `<home>/.docker/run/docker.sock`, is the same file as Docker Desktop's, by device and inode after
-   following symlinks (`upstream`, also when Docker is not running).
-5. Unless the user set `DOCKER_HOST`, which wins over a context in the CLI too, the context the user
-   selected is none, `default` or `desktop-linux` (`context`): `DOCKER_CONTEXT`, else the
-   `currentContext` of `config.json` in `DOCKER_CONFIG` or else `<home>/.docker`; a missing or
-   unparsable file selects none. coreslot starts no `docker` for it. This step is a convenience
-   against an accident of the user's own Docker configuration, not a control; it never refuses a
-   run, it only withholds the forwarder. The run's line names the context; the hold's note does not.
-6. At the run's first admission, the forwarder's directory and an address of at most 96 bytes can
-   be had (`address`, section 4.4), and the forwarder starts and reports that it is ready within 2 s
-   (`start`).
-
-A run that is not engaged runs its command with the environment untouched and its Docker work
-unattributed; with a Docker interest it carries the note in its hold and says it once, unless the
-user turned the forwarder off (`docker_forward = false` or `[docker] enabled = false`), whatever
-reason came first. An engaged run sets `DOCKER_HOST` for its command. The forwarder
-gets the read end of a pipe that only the run
-writes and the write end of one on which it reports what it saw; the run's ends of both are
-close-on-exec, so the command never inherits them. When the run ends it closes its end: the
-forwarder swaps a symlink to the upstream over its socket (section 4.4), serves only the connections
-already open, and exits when the last one closes. The run does not wait for it, so a stream the
-command left open in the background (`docker compose logs -f &`) keeps running, and `doctor` lists
-such a forwarder. A forwarder that dies first has its address swapped by the run at once, and the
-run stops counting its containers (`ungated: blind`). A relayed connection makes the run container
-work, as a client the run's scan finds does (section 23.5).
 
 On Linux a run SHOULD raise its own `oom_score_adj` to 500, never lowering a higher one, before it
 starts the command, which inherits it, so that the kernel's out-of-memory kill takes a coreslot
@@ -1767,26 +1405,16 @@ its score alone: the kernel would kill a container's client and leave the contai
 A run decides its context from the environment it inherited ("set" as defined in section 1: an
 empty variable is absent), in this order:
 
-1. `CORESLOT_UNBUDGETED` is set (and the run is not `--independent`): it runs unbudgeted with its
+1. `CORESLOT_UNBUDGETED` is set: it runs unbudgeted with its
    need, prints a notice, passes the variable on, and writes no degraded record of its own.
-2. `CORESLOT_HOLD` names a hold (and the run is not `--independent`) whose pid is an ancestor of
+2. `CORESLOT_HOLD` names a hold whose pid is an ancestor of
    the run and whose fresh probe in `$S/holds/` fails (some process holds it): it is a
    **pass-through**, inside its parent's reservation. It does not queue, enter the section or lock
-   anything. It runs with its need, or with the parent's `CORESLOT_GRANTED_MEM` when that is less
-   (the CLI says so when the need was given as `--mem`); it passes the parent's descriptor on
-   unchanged and sets `CORESLOT_GRANTED_MEM` to the narrowed value. A hold that is malformed, dead, gone or
+   anything. It passes its parent's descriptor on unchanged and sets nothing. A hold that is malformed, dead, gone or
    not an ancestor's, or a `$S` that cannot be resolved, makes the run an ordinary request: a
    parent that holds the budget is always an ancestor whose hold is live. (When the process table
-   cannot be read, the Go CLI takes the hold's pid for an ancestor's.)
-3. With `--independent`, a run that rule 2 would make a pass-through and that has a live
-   quiet-marked hold (section 7.18) among its ancestors takes the path it would take without
-   `--independent`: rule 1 when `CORESLOT_UNBUDGETED` is set, else rule 2. Queued, it would wait for
-   the window its own job holds while that job waits for it. It lists `quiet/` without the section,
-   resolves each mark to a live hold through a listing of `holds/` and a probe, and tests every such
-   hold's pid against one reading of the process table, which counts as an ancestor's when it cannot
-   be read; it decides once, at its start. A run outside every grant, and one whose quiet ancestor's
-   own run has exited, queues and waits for the window like any job.
-4. Otherwise, or with `--independent`, it is an ordinary request.
+   cannot be read, the CLI takes the hold's pid for an ancestor's.)
+3. Otherwise it is an ordinary request.
 
 A pass-through, valid (rule 2) or unbudgeted (rule 1), enters no section and writes nothing under
 `$S`: no ticket, hold, `gen` bump, degraded record or run-log line. It has no
@@ -1797,16 +1425,11 @@ The one exception is telemetry: a run recording it (section 5.3) gives its comma
 `CORESLOT_TELEMETRY=1`, and a pass-through that inherited it, reads `$S` without error and finds a
 FORMAT it understands appends its own lines to `$S/telemetry/events.jsonl`, outside any section.
 
-A pass-through takes no forwarder (section 17): its Docker work is its parent's, which the
-parent's forwarder sees when the parent has one. An `--independent` run inside another run's
-command takes none either (`no-forwarder: nested`).
-
-A run whose `CORESLOT_HOLD` names such a hold, a pass-through or an `--independent` run, keeps its
-command in the process group it inherited, as `--same-group` does, so that a stop round's kill of
-its parent's command reaches it; such a run is never a victim itself (section 23.5).
+A pass-through keeps its command in the process group it inherited, so that a stop round's kill
+of its parent's command reaches it.
 
 Nested runs are **not** budgeted against each other: two siblings started together under a 3 GiB
-reservation both run with 3 GiB. A parent that wants concurrent children partitions its reservation
+reservation both run inside it. A parent that wants concurrent children partitions its reservation
 itself.
 
 ## 19. Exit status
@@ -1815,11 +1438,12 @@ itself.
 |---|---|
 | child's own | the command ran (`128 + signal` when killed) |
 | 130 | interrupted while waiting (`Ctrl-C`) |
-| 75 | refusal (section 14), including giving up after 3 stops (section 24); `--refusal-code` changes it for commands whose own 75 matters; `cancel`: the request was not published (no such waiting ticket, an ambiguous label, a state error, a format it does not implement, or the admission section held for longer than its bound); `start`: the request was not published, for the same reasons, while a run that does not answer within the wait is exit 0; `move`: nothing was moved, for the same reasons or because the ticket it is placed by is not waiting; `trim`: no request was written (no such live hold, a hold whose command has exited, a label that names no live hold reserving memory or several, no state directory yet, a state error, a format it does not implement, or the admission section held for longer than its bound), while a hold that reserves nothing, which has nothing to lower, and a run that does not answer within the wait are exit 0; `stop`: nothing was sent (no such live hold, a hold that is not `victim` or whose command has exited, a `pid` not known to be its run's process or a process table that cannot be read, a signal that fails because the process exited meanwhile or is not the user's, no state directory yet, a state error, or a format it does not implement); `watch`: the mode was not changed (no state directory yet, a state error, a format it does not implement, or the admission section held for longer than its bound); `quiet` and `no-stop`: nothing was marked (no live ticket or hold with that id, a state error, a format it does not implement, or the admission section held for longer than its bound), and with `--off` no such mark was found on the id or on a live hold of its ticket's run; `doctor --clear`: the record is kept because `FORMAT` is malformed or names a format it does not implement; `doctor --reset`: nothing is removed because something is live (a hold, a ticket, a client inside the admission section) |
+| 75 | refusal (section 14), including giving up after 3 stops (section 24); `cancel`: the request was not published (no such waiting ticket, an ambiguous label, a state error, a format it does not implement, or the admission section held for longer than its bound); `start`: the request was not published, for the same reasons, while a run that does not answer within the wait is exit 0; `move`: nothing was moved, for the same reasons or because the ticket it is placed by is not waiting; `trim`: no request was written (no such live hold, a hold whose command has exited, no state directory yet, a state error, a format it does not implement, or the admission section held for longer than its bound), while a hold that reserves nothing, which has nothing to lower, and a run that does not answer within the wait are exit 0; `stop`: nothing was sent (no such live hold, a hold that is not `victim` or whose command has exited, a `pid` not known to be its run's process or a process table that cannot be read, a signal that fails because the process exited meanwhile or is not the user's, no state directory yet, a state error, or a format it does not implement); `watch`: the mode was not changed (no state directory yet, a state error, a format it does not implement, or the admission section held for longer than its bound); `quiet` and `no-stop`: nothing was marked (no live ticket or hold with that id, a state error, a format it does not implement, or the admission section held for longer than its bound), and with `--off` no such mark was found on the id or on a live hold of its ticket's run; `doctor --clear`: the record is kept because `FORMAT` is malformed or names a format it does not implement; `doctor --reset`: nothing is removed because something is live (a hold, a ticket, a client inside the admission section) |
 | 64 | usage error, including `trim --to` with a SIZE above the need the hold asked (no request is written) |
 | 126 / 127 | the command is not executable / not found |
 | 70 | internal error: something other than a state error, a refusal or a usage error stopped the command from running |
 | 3 | `status`: runs fail open, because degraded mode is recorded or a state error (an unusable directory, a malformed `FORMAT` or one naming a format this client does not implement, an invalid configuration) stands; `doctor`: degraded mode is recorded and nothing else is wrong |
+| 0 | `doctor --reset`: the reset went ahead, whatever the report after it finds |
 | 1 | `doctor`: it found a problem (an unusable directory, filesystem, configuration, or a `FORMAT` that is malformed or names a format this client does not implement), including a state error that keeps `--clear` or `--reset` from acting or leaves `--reset` partial; the `FORMAT` refusal of `--clear` is 75 |
 
 A state error (section 14) is never exit 70: `run` fails open (or refuses under `--strict`),
@@ -1908,12 +1532,19 @@ ends the run carries neither mark and counts like any other. A **counted** run i
 labelled, not a pass-through, not run outside the budget (`fail_open` empty) and has no `stops`: only
 counted runs say what a label needs (section 5.4) or what its stall baseline is.
 
+A reader skips and counts a line longer than 4 KiB, one it cannot parse, and one with a value
+outside its range: a `time_ns` below 0; a `waited_s`, `ran_s`, `user_s` or `sys_s` below 0 or above
+9 223 372 036 (its nanoseconds would not fit 63 bits); a `mem_peak_kib` or `mem_sustained_kib` below
+0 or above 2^40; a `tick_share` outside `0..1`; a `stops` below 0 or above 2^32 − 1; an `exit`
+outside the signed 32-bit range; or a `label` above 128 bytes. A `mem_window_s` outside
+`(0, 86400]` reads as absent, as above.
+
 The log MUST NOT contain argv or the environment; labels are recorded, so they must not carry
 secrets. A client that finds `runs.jsonl` at or above 10 MiB before appending rotates it
 inside the section: re-checks the size, then renames it to `runs.1.jsonl` (replacing the previous
 generation). One generation is kept.
 
-> **Implementation note.** To fit a line into 4 KiB the Go CLI shortens `fail_open`. It samples
+> **Implementation note.** To fit a line into 4 KiB the CLI shortens `fail_open`. It samples
 > memory on macOS and Linux and writes the rusage's peak elsewhere when it knows it. `coreslot
 > stats` and `coreslot report` read both generations of the log and skip lines that do not
 > parse. A label's need is the 90th percentile of its last 20 counted runs' figures, rounded up to a
@@ -1927,9 +1558,8 @@ generation). One generation is kept.
 ## 21. Worked examples
 
 All examples use one Linux machine: `MemTotal` is 16 GiB (`memory = 16384`), the configuration
-declares `[memory] reserve = "1G"` and, in `[watch]`, `yellow_points = 20`, `red_points = 40`,
-`red_samples = 10`, `gate_pages_s = 1000`, `floor = "2G"`, `calm_s = 30`, `post_kill_s = 15` and
-`spacing_s = 3`, and `$S` is `/home/ana/.local/state/coreslot`. `FORMAT` is `coreslot-protocol 5`
+declares `[memory] reserve = "1G"`, the watchdog's constants are those of section 22, and `$S`
+is `/home/ana/.local/state/coreslot`. `FORMAT` is `coreslot-protocol 8`
 unless stated. Listings show the entries under `$S` that matter; `[L]` marks a file whose lock is
 held by a live process. `T0` is 2026-10-11T12:00:00Z, `1791720000000000000` ns. Each example is
 independent of the others; except in section 21.6, `reconciled_ns` in `gen` is less than 30 s old
@@ -1938,17 +1568,15 @@ and hold names and their temporaries from one counter and the temporaries of `ge
 `degraded` and `watch.json` from another; any numbering conforms (section 7.1).
 
 The examples use the `coreslot` CLI, which is not part of the protocol: `coreslot run [--mem SIZE]
-[--label L] [--timeout D] [--on-timeout run|fail] [--no-wait] [--strict] [--independent]
-[--same-group] [--refusal-code N] -- COMMAND...`. Without `--mem` the need is the label's entry in
+[--label L] [--timeout D] [--on-timeout run|fail] [--no-wait] [--strict] -- COMMAND...`. Without `--mem` the need is the label's entry in
 the needs file (section 5.4), else what the label's last counted runs needed (section 20), else
 1 MiB for a container command (section 5.4), else the cold start (section 5.1). `--timeout` defaults to 0, no limit, and is one deadline from the run's start for
 every wait of every attempt, restarts included; it never stops a running command; a negative one is a usage error. `--on-timeout`
 defaults to `fail`, so a `--timeout` that expires refuses; with `run` an ordinary request runs
 outside the budget, while a restart (section 24) refuses whatever `--on-timeout` says. Strict mode
-is `--strict`; `--refusal-code` defaults to 75. The other
-commands are `coreslot status [--json] [--observe DURATION]`, `coreslot cancel <ticket-id>`,
-`coreslot cancel --label LABEL`, `coreslot start <ticket-id> [--no-wait]`, `coreslot start --label LABEL
-[--no-wait]`, `coreslot trim <hold-id>`, `coreslot trim --label LABEL`,
+is `--strict`. The other
+commands are `coreslot status [--json] [--docker]`, `coreslot cancel <ticket-id>`,
+`coreslot cancel --label LABEL`, `coreslot start <ticket-id>`, `coreslot trim <hold-id> [--to SIZE]`,
 `coreslot doctor [--clear] [--reset]`,
 `coreslot stats [--label LABEL] [--json]`, `coreslot report [--days N] [--json]` and
 `coreslot version`.
@@ -2040,7 +1668,7 @@ holds/01791720600000000000-0000007300-000004-gate_big [L]
  "victim": false, "learned": false, "child_exited": false}
 ```
 
-The CLI starts the command with fd 3 = the hold and `CORESLOT_GRANTED_MEM=3072`,
+The CLI starts the command with fd 3 = the hold and
 `CORESLOT_HOLD=01791720600000000000-0000007300-000004-gate_big`. Had no hold
 been live, the idle rule would have started the request whatever the headroom said; had the room
 been 3 000 MiB, the head would have left the section and tried again at its next election.
@@ -2130,15 +1758,14 @@ queue/01791721200000000000-0000009200-000001-gate          [L]
 
 ### 21.7 Pass-through
 
-Under the run of section 21.3 (fd 3 = hold, `CORESLOT_GRANTED_MEM=3072`,
+Under the run of section 21.3 (fd 3 = hold,
 `CORESLOT_HOLD=01791720600000000000-0000007300-000004-gate_big`), the command starts
 `coreslot run --mem 4G -- make test`.
 
 The nested run finds `CORESLOT_HOLD` set, pid 7300 among its ancestors, and a fresh probe of
-`holds/01791720600000000000-0000007300-000004-gate_big` that fails: some process holds it. It runs
-with `min(4096, 3072) = 3072` MiB, saying so because its need was given as `--mem`, starts
-`make test` with the same descriptor, and passes `CORESLOT_HOLD` on unchanged with
-`CORESLOT_GRANTED_MEM=3072`.
+`holds/01791720600000000000-0000007300-000004-gate_big` that fails: some process holds it. It
+starts `make test` with the same descriptor and passes `CORESLOT_HOLD` on unchanged, setting
+nothing.
 
 A pass-through does not enter the section, lock anything or append a run-log line: `$S` is
 unchanged before and after.
@@ -2158,7 +1785,7 @@ The run of section 21.3 ticks at 12:10:02 (`1791720602000000000`). The kernel re
    ```
 2. It enters the section. The stored sample of `watch.json` is 3.2 s old, more than one period, so
    it takes the machine sample: the paging counters rose by 40 pages per second (below
-   `gate_pages_s`, so the gate is closed), and the two live holds report their deltas. For this hold
+   1 000, so the gate is closed), and the two live holds report their deltas. For this hold
    `S = 0.3 / 1.9 = 15.8 %`; its label has no counted run, so the hold is learning, no part of
    `E`, and `E` is 0. The detector stays green, and the bucket stays 0. The run replaces
    `watch.json` with the new sample (`sampled_ns` = `1791720602000000000`, `detector.level` 0) and
@@ -2167,7 +1794,7 @@ The run of section 21.3 ticks at 12:10:02 (`1791720602000000000`). The kernel re
 
 ### 21.9 Stop round and restart
 
-At 12:14:40 the detector's bucket reaches `red_samples` and the sample leaves the level red. Four
+At 12:14:40 the detector's bucket reaches 10 and the sample leaves the level red. Four
 holds are live: `pool:a` (arrival 11:43:20, need 4 096 MiB, footprint 1 536 MiB), `gate:big`
 (arrival 12:09:00, 3 072 / 1 984), `lint` (pid 7400, arrival 12:13:00, 2 048 / 2 300) and `watcher`
 (pid 7500, arrival 12:14:00, 1 024 / 900), whose label has `no_restart = true`. The headroom reads
@@ -2191,7 +1818,7 @@ holds are live: `pool:a` (arrival 11:43:20, need 4 096 MiB, footprint 1 536 MiB)
 
    Its new ticket is `queue/01791720780000000000-0000007400-000010-lint`, the order key being its
    first arrival, with `need_mib` 2 300 (at least the larger of its peak and its start need). It starts
-   again when it is admitted, the level has been green for 30 s and the room is at least `2 300 +
+   again when it is admitted, the level has been green for 10 s and the room is at least `2 300 +
    max(256, 230) = 2 556` MiB. The new hold has `"arrival_ns": 1791720780000000000` and, from its first tick,
    `"stops": 1`.
    After a third stop the run prints `coreslot: gave up after 3 memory stops (run <hold>)`, naming
@@ -2290,22 +1917,6 @@ The room is now `1024 − 2048 = −1024` MiB. Pid 5120 keeps its place at the h
 memory frees up. Had a red round come, it would list a run that arrived after 12:01:40 before pid
 6000's.
 
-### 21.12 Yield
-
-The room is 4 096 MiB and no hold is live. Pid 5120 heads the queue with 3 072 MiB and a typical run
-time of 2 400 s (40 min); behind it pid 6000 needs 2 048 MiB with `typical_s` 60, and pid 6100
-2 560 MiB with `typical_s` 90. Each would fit alone and neither beside the head (4 096 − 3 072 = 1 024).
-
-At 12:10:00 pid 5120 could start. It finds both short, writes `yield.json` with `start_ns`
-1791720600000000000 and `until_ns` 1791721200000000000 (12:20:00), and keeps waiting. At its next
-election pid 6000 passes as short (it ends by 12:11:00, before the deadline), publishes its hold and
-sets `last_pass_ns`. Pid 6100 does not fit beside it and waits; so does the head.
-
-At 12:11:05 pid 6000 is still running, past its 60 s: an overrun. The head removes the record at its
-next attempt; pid 6100, which would otherwise pass once pid 6000 ends, no longer finds a record. When
-pid 6000 ends at 12:11:20, the head fits and starts; pid 6100 starts after it as usual. The head waited
-80 s for a job that saved pid 6000 a 40-min wait.
-
 ## 22. Timing constants
 
 | Constant | Value |
@@ -2326,17 +1937,14 @@ pid 6000 ends at 12:11:20, the head fits and starts; pid 6100 starts after it as
 | stored sample | the period's below 1.5 s; fresh up to 6 s; a gap above 6 s or a 1 s clock skew |
 | restart | gives up after 3 stops; margin `max(256 MiB, need / 10)` |
 | stall share smoothing | time constant 10 s (`stall_ewma`) |
-| trim window (CLI) | `[watch] trim_window_s` of readings, 60 s by default |
+| trim window (CLI) | 60 s of readings |
+| calm | 10 s: the spacing's window after a level clears, and what a restart waits for |
+| spacing | at most one start per 3 s within the calm after a level clears |
+| post-kill wait | 15 s after a stop round before the next |
+| levels | yellow at 20 points of `E`; red at 40 points, with a bucket of 10 samples; the paging gate at 1 000 decompressions and swap-ins per second; the floor at 2 GiB of swap room |
 | following window (CLI) | 1.5 × the label's largest `mem_window_s`, at least 120 s, at most 86 400 s, from 3 counted runs that carry one; 600 s otherwise; not configurable |
 | trim answer (CLI) | waited for up to 8 s, read every 0.25 s outside the section |
 | trim section entry (CLI) | within 1 s, else refused |
-| a forwarder's ready report | within 2 s of its start |
-| a run's containers (macOS) | sampled every third tick (6 s), a gated run's every tick (2 s) until their footprint reaches its Docker need; off the tick, under one 2 s deadline per sample; at most 256 per run, a 257th makes the run blind |
-| the tap | reads a request or response head of at most 64 KiB; a longer one makes the run blind |
-| forwarder entries | the walk at most once an hour, at most 65 536 names; a swapped entry removed 30 days after its forwarder ended |
-| a gated ticket's reading | at most once per 2 s, under one 2 s deadline; one more at once when its instant is too early; ungated after 8 failed in a row |
-| a gated ticket's note | published at most once per 2 s |
-| a gated hold's growth | rewritten at each sample of its containers (2 s until they reach its need, then 6 s) |
 
 ## 23. The watchdog
 
@@ -2357,24 +1965,6 @@ start until it exits, in both modes of section 23.6. Each tick:
    `footprint_mib` (the tree's footprint, as section 20 measures it), `d_user_ns`, `d_sys_ns` and
    `d_page_wait_ns` (the tree's times since the run's previous tick), `cpu_ns`, `stall_ewma` and
    `no_cpu_s` (section 7.4) and `sampled_ns`. It sets `child_exited` once, when the command has exited.
-   A run with a forwarder (section 17) also writes `docker_footprint_mib` and `docker_note`. Every
-   third tick (6 s) it starts a sample of its containers' usage, and a gated run (section 12.6) every
-   tick until the sample's footprint reaches its Docker need, so that its hold's growth drops one tick
-   after its containers grew. Each sample runs outside the tick and under one 2 s deadline, from the
-   upstream socket, never through its forwarder; each tick writes the last sample done, so an engine
-   that hangs never delays a tick. A container counts by what it grew since the
-   run first touched it: one the command created from 0, one it only touched from its usage when the
-   run first read it after that touch, also off the tick; one that is gone counts 0. The run loses
-   sight of them, and writes `ungated: blind` without a footprint from then on, when its forwarder
-   dies, its tap loses track of a connection, a reference cannot be resolved, or a 257th container
-   appears.
-   A gated hold (section 12.6) keeps its three Docker keys while its run sees its containers. At
-   each sample of them that completes, its run writes `docker_sampled_ns`, the sample's end, and
-   `docker_growth_mib`, the `growth` of section 12.6 from its Docker need, the sample's footprint, the `V` of the
-   reading that admitted it, and `vm_now` and the backend of the VM process it last identified, looked for
-   again once that process is gone; when it finds none it keeps the last `docker_growth_mib`, since
-   unknown is not zero. A run that loses sight of its containers, or whose forwarder did not start,
-   writes none of the three from then on, and its hold reserves no growth.
    `stops`, `victim`, `normal_share`, `learned` and `typical_cpu_s` hold for the attempt: the run
    writes them once, when its command starts, before its first tick, except `victim`, which a
    do-not-stop mark of its hold holds false: the run reads the mark before every write of its hold
@@ -2451,7 +2041,7 @@ victim (every running hold is the oldest, learning, never a victim or marked do-
 say that the watchdog is protecting but that a round can stop no running command.
 A command is judged only once a run of its label has
 completed with a `tick_share` (a run shorter than one tick, or whose every gate was open or unread, leaves the label learning); until then only a floor round stops it (section 23.5). The **paging gate** is open when the
-decompressions and swap-ins together rose by at least `gate_pages_s` per second over the period or,
+decompressions and swap-ins together rose by at least 1 000 per second over the period or,
 where the kernel reports it, the memory stall `some` rose. The gate only tells memory work from
 other system time. On Linux the stall rises in almost every period, so there the gate is nearly
 always open and tells nothing.
@@ -2470,17 +2060,17 @@ below that applies.
   needs no rate, so a pair that cannot be compared but whose current reading was read
   (`wall_ns > 0`) is still tested for it, and is floor when it holds; an empty sample never is.
   An optional reading the platform lacks (the memory stall, page wait) is not unknown.
-- **Yellow:** `E ≥ yellow_points` with the gate open in 2 of the last 3 samples. It clears when `E`
-  stays below `yellow_points` for 15 samples in a row, and when the red bucket's freshness rule
+- **Yellow:** `E ≥ 20` points with the gate open in 2 of the last 3 samples. It clears when `E`
+  stays below 20 for 15 samples in a row, and when the red bucket's freshness rule
   below empties the bucket, so that yellow does not outlast a pause.
-- **Red:** a leaky bucket: +1 for a sample with `E ≥ red_points` and the gate open,
-  −0.5 for any other comparable sample, never below 0, never above `red_samples`. It keeps only
+- **Red:** a leaky bucket: +1 for a sample with `E ≥ 40` points and the gate open,
+  −0.5 for any other comparable sample, never below 0, never above 10. It keeps only
   fresh evidence: a real reading whose host clock is more than 20 s after that of the last real
   reading, or before it, empties it and clears the yellow latch. Nothing else does, so a sleep
   shorter than that keeps both, as does an empty sample between two real readings.
-  Red while it is at `red_samples`, so the first sample after the danger leaves red.
+  Red while it is at 10, so the first sample after the danger leaves red.
 - **Floor:** the swap room (the free space of the swap volume plus the unused swap on macOS;
-  `SwapFree` plus `MemAvailable` on Linux) is under `floor`, and swap used grew by at least 256 MiB
+  `SwapFree` plus `MemAvailable` on Linux) is under 2 GiB, and swap used grew by at least 256 MiB
   over the last 20 s.
   It is an edge: a calm machine with little room never reaches it. Without swap, swap used never
   grows: on a Linux host without swap the floor never fires and the kernel's own out-of-memory
@@ -2493,7 +2083,8 @@ yellow, red or floor to green, unknown samples between the two left out.
 
 ### 23.5 Stop rounds
 
-A **round** is due when a sample leaves the level at red or floor, `post_kill_s` has passed since
+A **round** is due when a sample leaves the level at red or floor, the post-kill wait of 15 s
+(section 22) has passed since
 the last round, and every hold the last round listed is gone, reports `child_exited` or no longer
 has `victim` true. Rounds are one at a time.
 
@@ -2528,7 +2119,7 @@ has `victim` true. Rounds are one at a time.
    is red, by coreslot's own measurements of the label; it never changes the order of the
    victims, and the floor stays the safety net.
 
-   > **Implementation note.** The Go CLI's `cpu_ns` sums the deltas of its tree listings, which
+   > **Implementation note.** The CLI's `cpu_ns` sums the deltas of its tree listings, which
    > miss what a process spent between the last listing and its exit, so its progress reads low
    > against `typical_cpu_s`, which comes from the reaping `wait4`: the rule errs towards stopping.
 2. A run kills only its own command, only when its own hold's name is in the list. It sends
@@ -2537,7 +2128,7 @@ has `victim` true. Rounds are one at a time.
    run's supervisor. That is the one control: no other signal, no pid list.
 3. No new round starts until every listed hold reports `child_exited`, is gone or no longer has
    `victim` true (a run that became container work ignores the stop, and may run for hours), and
-   `post_kill_s` has passed, except that under `mode = "enforce"` a round written in observe mode
+   the post-kill wait has passed, except that under `mode = "enforce"` a round written in observe mode
    (`detector.observed`), whose holds never exit, holds nothing back.
 
 The oldest running hold, a hold whose run did not declare its command safe to run again (the
@@ -2549,7 +2140,7 @@ by a `SIGKILL` it did not send does not restart it (section 24.3). The kill reac
 process group only: a descendant that left it (`setsid`, a daemon) survives the stop and may still
 hold memory, ports or files when the command comes back, although its footprint counted as freed.
 
-> **Implementation note.** The Go CLI's `coreslot stop <hold-id>` stops a run by hand. On the host
+> **Implementation note.** The CLI's `coreslot stop <hold-id>` stops a run by hand. On the host
 > that runs the hold it reads the hold as `status` does, needs it live, with `victim` true and no
 > `child_exited`, and reads the process table just before the signal: the process at the hold's
 > `pid` (2 or above) must have started no later than its `start_ns` plus 1 s. It then sends `SIGTERM`
@@ -2570,11 +2161,9 @@ start. A stop in the window before the hit can still stop the run. A run outside
 ticking hold to mark and scans for its run-log line alone; a pass-through (section 18) writes no
 line and does not scan. The scan sees only the run's own tree, at its own pace: a client that
 connects by TCP, a call shorter than a second and a client outside the tree are not seen, and such
-work stays ordinary. A run with a forwarder (section 17) scans as well, for a client that bypasses
-the forwarder, and is also container work from the first connection its forwarder relays, which
-sees a library client and a call shorter than a second too.
+work stays ordinary.
 
-> **Implementation note.** The Go CLI reads `p_comm` and, on macOS, the peer path of each unix
+> **Implementation note.** The CLI reads `p_comm` and, on macOS, the peer path of each unix
 > socket with `proc_pidfdinfo`. On Linux it reads the name in `/proc/PID/stat` alone: a client socket has no path
 > of its own there, so a library client stays ordinary work.
 
@@ -2601,8 +2190,8 @@ the mode at the run's own later tick.
 The mode is the effective mode of section 7.15: this machine's override while it holds, else the
 configuration's. A round already written keeps its mode (section 23.5): an enforce round written before a
 switch to observe still stops the runs it listed. With the effective mode observe every step runs, the stop list included, except the kill: a run whose hold
-is listed reports `would stop <label> (<reason>)` and goes on. With `sample_log = true`
-(deprecated) or `[telemetry] enabled = true` the ticker that takes a machine sample appends one JSON line to
+is listed reports `would stop <label> (<reason>)` and goes on. With `[telemetry] enabled = true`
+the ticker that takes a machine sample appends one JSON line to
 `$S/telemetry/samples.jsonl` with the readings, `E`, the level and the bucket, in either mode. The
 file informs and no admission reads it. The ticker rotates it and `events.jsonl` inside the section,
 each to one older generation at 256 MiB, and a reader skips lines it cannot parse.
@@ -2621,13 +2210,9 @@ its start.
 It waits as any request does and, in addition, under the restart conditions of section 12.4; on admission it
 starts the same command again, under a new hold whose `stops` is the number of stops so far.
 A run with `--no-wait` does not come back, since a restart waits for calm: it refuses with the
-refusal code, naming the stop. A forwarder (section 17) belongs to the run, not to an attempt: the
-command started again gets the same `DOCKER_HOST`, and its containers keep counting from their
-first touch. A run with a Docker need (section 12.6) that still sees them comes back gated on it,
-and its new hold's first `docker_growth_mib` takes the stopped attempt's last Docker footprint; the
-restart conditions of section 12.4, its margin included, concern its host need alone.
+refusal code, naming the stop.
 
-> **Implementation note.** When the run's start need was learned (section 5.4), the Go CLI asks for
+> **Implementation note.** When the run's start need was learned (section 5.4), the CLI asks for
 > the larger of the reached peak and the 90th percentile of the `mem_peak_kib` of the label's last
 > 20 counted runs, so that a stopped run comes back with its bursts reserved.
 

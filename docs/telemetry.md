@@ -2,12 +2,7 @@
 
 With `[telemetry] enabled = true` coreslot keeps a local record of what the machine and each run
 did in `$S/telemetry/`. It is off by default. coreslot sends nothing anywhere and opens no network
-connection itself; while the record is on, a run doing container work reads memory from the local Docker
-socket, a unix socket ([`containers`](#containers)). That is not the only Docker reading: on macOS a run
-with a forwarder relays whatever connects to the forwarder's socket, and what is still open after its
-command, and reads its own containers' memory every 6 s, and a run with a Docker need reads Docker's
-VM while it waits, at most once every 2 s plus one immediate retry, record or not ([README](../README.md#how-it-decides)). `[watch] sample_log = true`, deprecated,
-writes `samples.jsonl` alone and nothing else.
+connection itself, and the record reads no Docker socket.
 
 The directory is optional and its absence is normal: no admission reads it, and it is not part of
 `FORMAT` ([`PROTOCOL.md` section 4.4](../PROTOCOL.md#44-layout)).
@@ -15,8 +10,8 @@ The directory is optional and its absence is normal: no admission reads it, and 
 | file | what it holds |
 |---|---|
 | `samples.jsonl`, `samples.1.jsonl` | one line per machine sample |
-| `events.jsonl`, `events.1.jsonl` | one line per event of a run, and the machine-wide `memory` and `containers` lines |
-| `memory.stamp`, `containers.stamp` | when each machine-wide line was last claimed; no content that matters |
+| `events.jsonl`, `events.1.jsonl` | one line per event of a run, and the machine-wide `memory` line |
+| `memory.stamp` | when the machine-wide line was last claimed; no content that matters |
 
 Each log is JSON lines. The tick that writes samples rotates `samples.jsonl` and `events.jsonl`,
 each to one older generation at 256 MiB, so while anything ticks the directory stays within about
@@ -26,8 +21,8 @@ removed, renamed or given another meaning; a new key does not raise it, so a rea
 it does not know.
 
 The record holds labels (an auto-label copies the command's shape, as README's "Labels are automatic" defines it, and
-the repository's directory name, as the run log does), process names, which are executable file names,
-and container image names. A `waiting` line's `holders` carry hold names, which embed up to 32 bytes
+the repository's directory name, as the run log does) and process names, which are executable file
+names. A `waiting` line's `holders` carry hold names, which embed up to 32 bytes
 of a label. It holds no command line, environment or whole path, and every reason in it is a closed
 code.
 
@@ -45,7 +40,7 @@ The boot clocks compare only within one boot.
 - `hold` on `admitted` and `ended` is a hold of the sample lines' `jobs` and `stop`.
 - `ended.record.time_ns` is the `time_ns` of the run's line in `log/runs.jsonl`; a pass-through's
   `ended` has a `record` and no line there.
-- `memory` and `containers` name no run, and a sample names only holds: join them by time, on
+- `memory` names no run, and a sample names only holds: join them by time, on
   `up_ns` and `t_ns`.
 
 ## What a reader may conclude
@@ -63,9 +58,7 @@ There is no daemon: only a live coreslot process records, so with none alive not
 ## Switching it during a run
 
 A run's events follow the switch as it read it at its start, even if the switch changes while it
-runs. Samples follow whichever process ticks, so they can start or stop in the middle of a run. A
-run of a release before 0.6.0 takes the tick too and writes its sample to `log/watch.jsonl`, or
-nowhere with `sample_log` off: while one lives `samples.jsonl` can stay empty, so upgrade with none running.
+runs. Samples follow whichever process ticks, so they can start or stop in the middle of a run.
 
 ## `samples.jsonl`
 
@@ -109,7 +102,7 @@ A sample whose reading failed reports `level` `unknown`, zero readings and `head
 ## `events.jsonl`
 
 One line per event of a run, written by that run. Every line has the keys below, but for the
-machine-wide `memory` and `containers`, which have no `run`, `attempt`, `n` or `label`:
+machine-wide `memory`, which has no `run`, `attempt`, `n` or `label`:
 
 | key | meaning |
 |---|---|
@@ -142,9 +135,7 @@ Written once the ticket is published; an enqueue that fails writes nothing.
 | `mem_mib` | the machine's memory |
 | `mode` | the watchdog's mode on this machine, `enforce` or `observe`: `[watch] mode`, or the override `coreslot watch` sets; absent when the configuration cannot be read |
 | `reserve_mib` | the reserve; absent likewise |
-| `watch_config` | the effective `[watch]` thresholds: `yellow_points`, `red_points`, `red_samples`, `gate_pages_s`, `floor_mib`, `calm_s`, `post_kill_s`, `spacing_s`; absent likewise |
 | `nested_miss` | why an inherited `CORESLOT_HOLD` did not count: `malformed`, `not_ancestor`, `dead`, `unresolved`; absent without one |
-| `parent_hold` | for `--independent` inside a live parent: the parent's hold |
 
 ### `waiting`
 
@@ -153,16 +144,14 @@ snapshot that line reads. A failed snapshot leaves out the keys from `headroom_m
 
 | key | meaning |
 |---|---|
-| `reason` | what the last step found: `behind_ticket`, `section_busy`, `room_short`, `behind_head`, `watch_level`, `watch_spacing`, `restart_stale`, `restart_level`, `restart_calm`, `restart_margin`, `yielding` (a long head that fits lets short jobs go first), `quiet` (a job marked quiet runs), `idle_growing` (no coreslot job runs, the head does not fit the room and memory outside coreslot grows: it waits at most 5 min), and for a run with a Docker need that fits on the Mac `vm_room_short` (it waits for room in Docker's VM) or `docker_no_reading` (for a reading of it) |
+| `reason` | what the last step found: `behind_ticket`, `section_busy`, `room_short`, `behind_head`, `watch_level`, `watch_spacing`, `restart_stale`, `restart_level`, `restart_calm`, `restart_margin`, `quiet` (a job marked quiet runs) |
 | `reason_s` | seconds waited on each reason since the last line; `enqueue` is the attempt's time from its start to the end of its first step: reading the configuration, publishing the ticket, which waits for the admission section while that is held, and that step |
 | `evals` | admission attempts so far |
 | `max_gap_ms` | the longest time between two steps since the last line |
 | `ahead` | the ticket examined ahead of it; absent for the head |
-| `no_pass` | why it may not pass the head: `no_typical`, `headroom_unknown`, `no_holds`, `wait_unknown`, `watch_unreadable`, `too_long`, and for going out of turn `head_fits`, `pressure_not_normal` (the kernel's memory pressure level is not normal, or unknown), `hold_unreadable`, `out_of_turn_live`, and for a short job past a yielding head `not_short`, `not_displaced`, `ends_late` (expected to end after the head's deadline), `overrun_live` (a short job already past its typical run time); absent otherwise. `wait_unknown` and `too_long` also mean it has not yet watched the head for its typical run time |
+| `no_pass` | why it may not pass the head: `no_typical`, `headroom_unknown`, `no_holds`, `wait_unknown`, `watch_unreadable`, `too_long`, and for going out of turn `head_fits`, `pressure_not_normal` (the kernel's memory pressure level is not normal, or unknown), `hold_unreadable`, `out_of_turn_live`; absent otherwise. `wait_unknown` and `too_long` also mean it has not yet watched the head for its typical run time |
 | `w_s` | the expected wait a pass was judged on, when computed |
 | `calm_left_s` | with `restart_calm`: seconds of calm still needed |
-| `until_ns` | with `yielding`: the deadline the head published |
-| `yield_ended` | why the run's yield, as a head, ended: `deadline`, `clock` (its own monotonic clock), `overrun`, `no_taker` (nobody started in 3 s), `record` (its record was gone), `headship`; absent if it never yielded |
 | `headroom_mib`, `headroom_ok`, `reserve_mib` | as on a sample |
 | `room_mib` | the room the person's line shows: at least 0; for a container waiter the real free memory. It is built from the holds' last reports, so for a few seconds after a hold frees memory it can fit while the confirmation refuses with `room_short` |
 | `level` | the detector's level; absent with no sample |
@@ -180,9 +169,7 @@ snapshot that line reads. A failed snapshot leaves out the keys from `headroom_m
 | `headroom_mib`, `headroom_ok`, `reserve_mib`, `room_mib` | what the decision read; beside a live hold, except for a container request, the confirmation's headroom (the lower of its two readings) and room ([`PROTOCOL.md` section 12.1](../PROTOCOL.md#121-steps)) |
 | `watch_gate` | what the watch state could tell: `checked`, `stale`, `unknown`, `no_holds` |
 | `w_s` | the expected wait, when computed |
-| `pass` | how a run started ahead of the head: `duration` (it ends within the head's expected wait), `turn` (out of turn), `short` (a short job past a yielding head) or `forced` (on a `coreslot start` request, whatever the room); absent for the head |
-| `yield_ended` | as on `waiting`, for a head that yielded before it started |
-| `idle_waited_s` | for a head that waited with reason `idle_growing`: how long, in seconds, from its first attempt with no hold live; absent otherwise, and always since the wait is off (0.14) |
+| `pass` | how a run started ahead of the head: `duration` (it ends within the head's expected wait), `turn` (out of turn) or `forced` (on a `coreslot start` request, whatever the room); absent for the head |
 
 ### A wait that ends without a start
 
@@ -223,7 +210,7 @@ pass-through killed with its parent's group by a stop round.
 | key | meaning |
 |---|---|
 | `kind` | `pass_through`, `fail_open`, `timeout_run` |
-| `reason` | `parent_hold`, `parent_unbudgeted`, `quiet` (an `--independent` run under a quiet job, run inside its parent's grant), `state_error`, `timeout`; a closed code, never the reason's text |
+| `reason` | `parent_hold`, `parent_unbudgeted`, `state_error`, `timeout`; a closed code, never the reason's text |
 | `need_mib` | the run's need |
 | `parent` | a pass-through's parent hold; absent otherwise |
 | `waited_s`, `reason_s`, `last_reason` | on `fail_open`, when a state error ended a wait: as on the lines of a wait that ends without a start |
@@ -239,37 +226,8 @@ Nothing is written where processes cannot be swept.
 
 | key | meaning |
 |---|---|
-| `vm` | Docker Desktop's VM process: the one running `com.apple.Virtualization.VirtualMachine` (Apple's hypervisor) or `com.docker.sailor` (Docker VMM) in the same resource coalition as a process running `com.docker.backend` (compared by executable path, not by the truncated process name): `name` (that program's name in full, which the kernel's process name cuts to `com.apple.Virtualization.Virtua`), `footprint_mib` (on Apple's hypervisor the most the guest has touched, which does not fall while the VM runs; on Docker VMM what the guest holds now, file cache included), `resident_mib`, `cpu_s`, `start_ns`, whose change is a VM restart or Resource Saver having stopped an idle VM; absent when Docker's VM is not running, when more than one process matches, or when an engine other than Docker Desktop's runs |
+| `vm` | Docker Desktop's VM process: the one running `com.docker.sailor` (Docker VMM) in the same resource coalition as a process running `com.docker.backend` (compared by executable path, not by the truncated process name): `name` (that program's name in full), `footprint_mib` (what the guest holds now, file cache included), `resident_mib`, `cpu_s`, `start_ns`, whose change is a VM restart or Resource Saver having stopped an idle VM; absent when Docker's VM is not running, when more than one process matches, or when an engine other than Docker Desktop's runs |
 | `top` | the five largest processes of the person by footprint: `name` (the process's registered name, not its truncated command name) and `footprint_mib` |
-
-### `containers`
-
-A machine-wide line that names no run, written at most about every 30 s (`containers.stamp`, as for
-`memory`, so two processes may each write one close together) from the supervision of a run whose own
-command is container work and which is not inside another coreslot run's command, and from nothing
-else: no waiter, no pass-through and no process inside another run's command (a non-empty
-`CORESLOT_UNBUDGETED`, or a `CORESLOT_HOLD` naming a hold of an ancestor, live or dead) ever opens
-the socket, so a nested `--independent` container run writes no `containers` line. Its connection
-would otherwise read as its parent command's container work. A stale `CORESLOT_HOLD` that names no
-ancestor, which `nested_miss` reports, does not stop it.
-
-The line comes from the Docker socket: the unix socket `DOCKER_HOST` names, or else
-`~/.docker/run/docker.sock`, `~/.docker/desktop/docker.sock` and `/var/run/docker.sock`, in that
-order (none when no home is located, which is the case under `CORESLOT_STATE_DIR`: the system's
-socket alone would reach an engine no location of ours belongs to). `[docker] enabled = false` in
-the configuration, or a configuration that cannot be read, opens no socket at all and writes no
-`containers` line; `status --docker` then prints `off` and opens none either. The Docker
-context is not read, so another engine has to be named by `DOCKER_HOST`. One request for
-the list and one per container, up to 17, read-only, under one 2 s deadline, which cannot interrupt
-a connect while it resolves the socket's path; the line is written at the deadline with what was
-read.
-
-| key | meaning |
-|---|---|
-| `containers` | up to 16 running containers: `id` (12 characters), `image` (up to 64 bytes), `usage_mib` as `docker stats` computes it, `limit_mib` |
-| `containers_total` | how many are running, read or not; one that stopped between the list and its read is counted here and not listed |
-| `read_ms` | how long the read took: against the 2 s deadline, the margin the machine had |
-| `containers_err` | absent when all was read, else a closed code: `no_socket`, `connect`, `deadline` (also when Resource Saver is bringing an idle VM back), `http` (a status other than 200, or a response over 1 MiB, the list's over 4 MiB), `parse`, `tcp_host` (`DOCKER_HOST` is not a unix socket; nothing is read) |
 
 ### `not_started`
 
@@ -293,7 +251,7 @@ a command that ended by itself first has a `stopped` and then an `ended` with no
 
 A sample that wrote a stop round also has `short_mib` (what the round had to free) and `kept` (the
 holds that round spared); the candidates are the `jobs` with `victim`. A red or floor
-sample that wrote none has `no_round`: `post_kill` (the last round is inside `post_kill_s`),
+sample that wrote none has `no_round`: `post_kill` (the last round is inside the post-kill wait of 15 s),
 `listed_alive` (a hold it listed still runs as a victim) or `nobody_stoppable` (a round that had
 no one to list).
 
