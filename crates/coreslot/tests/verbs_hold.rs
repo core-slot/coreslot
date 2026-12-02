@@ -193,9 +193,9 @@ fn a_mark_is_set_on_a_live_job_and_removed() {
     assert!(bad.starts_with("64 |  | "), "{bad}");
 }
 
-/// `watch` sets this machine's override of the mode, which every reader then gets, and says it
-/// beside the configuration's; `watch config` removes it. Mutation: `watch config` writes an
-/// override (`Some(Mode::Enforce)`), and the file stays.
+/// `watch` sets this machine's override of the mode over the configuration's, which every
+/// reader then gets, and says so as the reference client did; `watch config` removes it.
+/// Mutation: `watch config` writes an override (`Some(Mode::Enforce)`), and the file stays.
 #[test]
 fn watch_sets_and_removes_the_override() {
     let s = Scratch::new("watch");
@@ -207,9 +207,8 @@ fn watch_sets_and_removes_the_override() {
     .unwrap();
     let switched = |m: &str| {
         format!(
-            "0 | coreslot: on this machine the watchdog is in {m} mode switched by hand until \
-             switched back, the configuration says observe (`coreslot watch config` returns to \
-             it) | "
+            "0 | coreslot: the watchdog is in {m} mode on this machine, switched by hand until \
+             switched back (`coreslot watch config` returns to the configuration) | "
         )
     };
     let follows = "0 | coreslot: the watchdog follows the configuration's mode on this machine | ";

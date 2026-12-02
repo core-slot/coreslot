@@ -1,11 +1,11 @@
 //! `coreslot watch`.
 
-use coreslot_core::config::{self, Mode};
+use coreslot_core::config::Mode;
 
 use crate::cli::WatchTo;
 use crate::cmd::cancel::{opened, said};
 use crate::exit::{ExitStatus, Io};
-use crate::support::{CANCEL_WAIT, mode_text, refusal};
+use crate::support::{CANCEL_WAIT, mode_name, refusal};
 
 /// Sets this machine's override of the watchdog's mode (PROTOCOL.md section 7.15), which holds
 /// until `watch config` removes it or a reset; never the configuration file. A section held past
@@ -29,10 +29,10 @@ pub fn run(to: WatchTo, io: &mut Io) -> ExitStatus {
             "coreslot: the watchdog follows the configuration's mode on this machine",
         );
     };
-    let configured = config::read(engine.paths()).map_or(Mode::default(), |c| c.mode);
-    let line = mode_text(m, Some(configured));
-    said(
-        io,
-        &format!("coreslot: on this machine the watchdog is in {line}"),
-    )
+    let line = format!(
+        "coreslot: the watchdog is in {} mode on this machine, switched by hand until switched \
+         back (`coreslot watch config` returns to the configuration)",
+        mode_name(m)
+    );
+    said(io, &line)
 }
