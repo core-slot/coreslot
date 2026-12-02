@@ -842,7 +842,7 @@ MOVE_USAGE
     #[test]
     fn the_observer_over_a_state_directory() {
         let s = Scratch::new("observer");
-        let want = ["observer false false NotChecked Admit(Idle)"];
+        let want = ["observer false false NotChecked Admit(Idle, None)"];
         assert_eq!(run_helper("observer", s.0.join("state").as_os_str()), want);
     }
 }

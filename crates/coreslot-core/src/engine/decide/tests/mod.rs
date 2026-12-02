@@ -195,7 +195,7 @@ pub(crate) fn first_admit(
     for t in from_s..=to_s {
         let (d, next) = step(&at(t), me, h);
         h = next;
-        if let Decision::Admit(how) = d {
+        if let Decision::Admit(how, _) = d {
             return (Some((t, how)), h);
         }
     }

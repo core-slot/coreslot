@@ -267,7 +267,9 @@ impl<'e> Ticket<'e> {
                 self.last = (reason, w);
                 Ok(None)
             }
-            Decision::Admit(how) => self.admit(sec, how, obs.gate, watch, clock.wall).map(Some),
+            Decision::Admit(how, w) => self
+                .admit(sec, (how, w), obs.gate, watch, clock.wall)
+                .map(Some),
         }
     }
 
@@ -285,11 +287,11 @@ impl<'e> Ticket<'e> {
 
     /// Step 7 (PROTOCOL.md section 12.1): the start recorded for spacing when the gate asks it,
     /// the hold published, the ticket's marks moved to it, and the ticket and its side files
-    /// removed, with a `gen` bump.
+    /// removed, with a `gen` bump. The grant carries how and with which `W` it was admitted.
     fn admit(
         &mut self,
         sec: &Section<'_>,
-        how: How,
+        (how, expected): (How, Option<Duration>),
         gate: Gate,
         mut watch: WatchState,
         now: WallNs,
@@ -345,6 +347,7 @@ impl<'e> Ticket<'e> {
             how,
             need: req.need,
             arrival_ns: self.arrival,
+            expected,
             engine: self.engine,
         })
     }
@@ -516,7 +519,7 @@ pub fn decide_confirmed(
     let (d, h) = decide(snap, obs, history.clone());
     let confirms = matches!(
         d,
-        Decision::Admit(How::Turn | How::Duration | How::OutOfTurn)
+        Decision::Admit(How::Turn | How::Duration | How::OutOfTurn, _)
     );
     match (confirms, &snap.mem) {
         (true, Some(m)) => {

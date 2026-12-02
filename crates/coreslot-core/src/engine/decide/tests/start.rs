@@ -23,7 +23,7 @@ fn pinned_a_forced_start_admits_like_any_other_and_reads_nothing() {
         me.in_section = in_section;
         let (d, h) = decide(&s, &me, History::default());
         let why = format!("read {read}, in the section {in_section}");
-        assert_eq!(d, Decision::Admit(How::Forced), "{why}");
+        assert_eq!(d, Decision::Admit(How::Forced, None), "{why}");
         assert!(!h.seen(key(id(1))) && h.position() == 1, "{why}");
     }
     let tickets = vec![ticket(1, 2048, 1), ticket(3, 64, 1)];
@@ -43,6 +43,6 @@ fn pinned_a_forced_start_admits_like_any_other_and_reads_nothing() {
     u.request.real_memory = true;
     assert_eq!(
         step(&s, &mut u, History::default()).0,
-        Decision::Admit(How::Container)
+        Decision::Admit(How::Container, None)
     );
 }
