@@ -18,7 +18,7 @@ use crate::engine::reserve::expected_wait;
 use crate::spec::{HostNs, MonoNs, Request, TicketId, WallNs};
 
 use history::key;
-pub use history::{History, MAX_PASS_GAP_NS, STALL_AFTER_NS};
+pub use history::{History, STALL_AFTER_NS};
 
 /// How many tickets at the front of the queue every election watches besides those it examines,
 /// so that every waiter's timer on a stopped head runs while a live ticket nearer to it ends its
@@ -71,11 +71,11 @@ pub enum How {
     Container,
 }
 
-/// What one decision found. A wait carries the head's expected wait when the passing rule knew
-/// it.
+/// What one decision found. An admission and a wait carry the head's expected wait `W` when the
+/// passing rule computed it, for the run's record.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Decision {
-    Admit(How),
+    Admit(How, Option<Duration>),
     Wait(WaitReason, Option<Duration>),
     Cancelled,
 }
@@ -108,7 +108,7 @@ pub fn decide(snap: &Snapshot, me: &Observer, mut history: History) -> (Decision
         return (Decision::Cancelled, history);
     }
     if me.forced {
-        return (Decision::Admit(How::Forced), history);
+        return (Decision::Admit(How::Forced, None), history);
     }
     let ahead = ahead(snap, me.me);
     if me.in_section {
@@ -179,21 +179,24 @@ fn attempt(snap: &Snapshot, me: &Observer, ahead: &[TicketView], h: &mut History
         (false, true) => How::Container,
         (false, false) => How::Turn,
     };
+    let mut w = None;
     if (idle || !req.real_memory)
         && let Some(head) = reelect(ahead, h, snap.now.mono)
     {
-        match passes(snap, me, head, room, h) {
-            Ok(pass) => how = pass,
-            Err(w) => return Decision::Wait(WaitReason::BehindHead, w),
+        let pass;
+        (pass, w) = passes(snap, me, head, room, h);
+        match pass {
+            Some(pass) => how = pass,
+            None => return Decision::Wait(WaitReason::BehindHead, w),
         }
     }
     if let (false, Gate::Hold(why)) = (idle, me.gate) {
-        return Decision::Wait(why.into(), None);
+        return Decision::Wait(why.into(), w);
     }
     if let (false, false, Confirm::Short { .. }) = (idle, req.real_memory, me.confirm) {
-        return Decision::Wait(WaitReason::RoomShort, None);
+        return Decision::Wait(WaitReason::RoomShort, w);
     }
-    Decision::Admit(how)
+    Decision::Admit(how, w)
 }
 
 /// Whether `need` MiB is over `room`.
@@ -206,47 +209,40 @@ fn over(need: u64, room: i64) -> bool {
 /// observed, such as one published after its election, counts as live.
 fn reelect<'a>(ahead: &'a [TicketView], h: &mut History, now: MonoNs) -> Option<&'a TicketView> {
     ahead.iter().find(|t| {
-        let k = key(t.name.id);
-        if t.position == 0 {
-            return false;
+        let (k, dead) = (key(t.name.id), t.position == 0);
+        if !dead && h.seen(k) {
+            h.observe(k, t.refreshed_ns, now);
         }
-        if !h.seen(k) {
-            return true;
-        }
-        h.observe(k, t.refreshed_ns, now);
-        !h.stalled(k, now)
+        !h.passed_over(k, dead, now)
     })
 }
 
 /// Whether the waiter may start ahead of `head` (section 10.3), and how: by duration, when its
 /// typical run time ends within the head's expected wait `W`, a restart head's at least the calm
-/// it still needs; or out of turn, whatever `W` is. Otherwise the error carries `W` when it is
-/// known. With the headroom unknown nobody passes.
+/// it still needs; or out of turn, whatever `W` is. `W` comes with the answer when it is known.
+/// With the headroom unknown nobody passes.
 fn passes(
     snap: &Snapshot,
     me: &Observer,
     head: &TicketView,
     room: Option<i64>,
     h: &History,
-) -> Result<How, Option<Duration>> {
+) -> (Option<How>, Option<Duration>) {
     let typical = me.request.typical_s;
     let Some(room) = room.filter(|_| typical > 0 && !snap.live.is_empty()) else {
-        return Err(None);
+        return (None, None);
     };
-    let calm = if head.restart {
-        me.calm_left.as_secs()
-    } else {
-        0
+    let calm = me.calm_left * u32::from(head.restart);
+    let w = expected_wait(&snap.live, head.need, room, snap.now.wall, calm);
+    let (w, calm) = (w.map(|w| w.as_secs()), calm.as_secs());
+    let pass = match w {
+        Some(w) if typical <= w => Some(How::Duration),
+        _ if out_of_turn(snap, me, head, room, if w.is_none() { calm } else { 0 }, h) => {
+            Some(How::OutOfTurn)
+        }
+        _ => None,
     };
-    let w = expected_wait(&snap.live, head.need, room, snap.now.wall);
-    let w = w.map(|w| w.as_secs().max(calm));
-    if w.is_some_and(|w| typical <= w) {
-        return Ok(How::Duration);
-    }
-    if out_of_turn(snap, me, head, room, if w.is_none() { calm } else { 0 }, h) {
-        return Ok(How::OutOfTurn);
-    }
-    Err(w.map(Duration::from_secs))
+    (pass, w.map(Duration::from_secs))
 }
 
 /// Whether the waiter may go out of turn ahead of `head`: the head does not fit `room`; the

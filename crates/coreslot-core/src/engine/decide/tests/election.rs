@@ -55,7 +55,7 @@ fn admitted_at(stopped: u32, waiters: u32) -> Vec<u64> {
             let s = snap(capped(4096), tickets.collect(), live, t.unsigned_abs());
             let (d, next) = step(&s, &mut observer(n, 128, 0), std::mem::take(h));
             *h = next;
-            if let Decision::Admit(_) = d {
+            if let Decision::Admit(..) = d {
                 at.push((n, t.unsigned_abs()));
             }
         }
@@ -122,7 +122,10 @@ fn the_election_passes_dead_and_stalled_tickets_up_to_the_first_live() {
         let want = if t < 10 { 4 } else { 2 };
         assert_eq!((d, h.position()), (OUTSIDE, want), "{t} s");
     }
-    assert_eq!(step(&at(11, false), me, h).0, Decision::Admit(How::Idle));
+    assert_eq!(
+        step(&at(11, false), me, h).0,
+        Decision::Admit(How::Idle, None)
+    );
 }
 
 // Pinned on purpose, a known defect: a waiter stopped for 30 s between its election and its
@@ -146,7 +149,7 @@ fn known_defect_a_stop_between_election_and_section_counts_as_watched() {
         assert_eq!(d, behind, "the election");
         me.in_section = true;
         let (d, _) = decide(&at(30, mtime), me, h.clone());
-        assert_eq!(d, Decision::Admit(how), "the section 30 s later");
+        assert_eq!(d, Decision::Admit(how, None), "the section 30 s later");
         assert_eq!(step(&at(30, mtime), me, h).0, behind, "a step at 30 s");
     }
 }

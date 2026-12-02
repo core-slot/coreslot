@@ -12,7 +12,7 @@ fn running(ran_s: i64, typical_s: u64) -> LiveHold {
 }
 
 fn admit(how: How) -> Decision {
-    Decision::Admit(how)
+    Decision::Admit(how, None)
 }
 
 // With no hold live the head starts whatever its need. Mutation: test the room without a hold
@@ -54,7 +54,10 @@ fn a_waiter_that_ends_in_time_passes_by_duration() {
     let tickets = vec![ticket(1, 3000, 1), ticket(2, 512, 1)];
     let s = snap(Some(4096), tickets, vec![running(30, 60)], 0);
     let (d, _) = decide(&s, &observer(2, 512, 20), History::default());
-    assert_eq!(d, admit(How::Duration));
+    assert_eq!(
+        d,
+        Decision::Admit(How::Duration, Some(Duration::from_secs(30)))
+    );
     let (d, _) = decide(&s, &observer(2, 512, 40), History::default());
     let w = Some(Duration::from_secs(30));
     assert_eq!(d, Decision::Wait(WaitReason::BehindHead, w), "too long");

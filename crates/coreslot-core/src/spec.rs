@@ -165,6 +165,8 @@ pub struct Request {
     pub real_memory: bool,
     /// The label's typical run time in whole seconds; 0 is unknown, which never passes.
     pub typical_s: u64,
+    /// A stopped command's first arrival, which keeps its place; `None` arrives at its enqueue.
+    pub arrival: Option<WallNs>,
 }
 
 impl Request {
@@ -336,6 +338,7 @@ mod tests {
             restart: false,
             real_memory: false,
             typical_s: 0,
+            arrival: None,
         };
         assert_eq!(base().validate(), Ok(()));
         for (need, valid) in [

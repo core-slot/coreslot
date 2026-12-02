@@ -10,8 +10,6 @@ use crate::state::room_of;
 use crate::store::holds::LiveHold;
 use crate::wire::bodies::Hold;
 
-pub use crate::state::tail::margin;
-
 /// What `hold` reserves at `now` on a machine of `total`: its `need` while its run measures it
 /// (its command alive and its sample at most 6 s old), the larger of its `need` and `asked` once
 /// it does not, and the cold start need of the machine when its body does not parse: unknown is
@@ -57,9 +55,15 @@ pub(crate) fn left_s(b: &Hold, now: WallNs) -> u64 {
 /// otherwise the live holds with a typical run time, soonest to end first, each freeing the
 /// larger of what it reserves and its footprint, until the room covers `need`, and the time left
 /// to the last one counted. `None` when they never cover it: a hold without a typical run time,
-/// a torn one among them, is never expected to end. The caller has the headroom known, and
-/// raises a restart head's wait to the calm it still needs.
-pub fn expected_wait(holds: &[LiveHold], need: Mib, room: i64, now: WallNs) -> Option<Duration> {
+/// a torn one among them, is never expected to end; at least `calm`, the calm a restart head still
+/// needs (0 for any other head). The caller has the headroom known.
+pub fn expected_wait(
+    holds: &[LiveHold],
+    need: Mib,
+    room: i64,
+    now: WallNs,
+    calm: Duration,
+) -> Option<Duration> {
     if holds.is_empty() {
         return Some(Duration::ZERO);
     }
@@ -76,7 +80,7 @@ pub fn expected_wait(holds: &[LiveHold], need: Mib, room: i64, now: WallNs) -> O
         }
         (room, w) = (room + i128::from(frees.0), left);
     }
-    (room >= need).then(|| Duration::from_secs(w))
+    (room >= need).then(|| Duration::from_secs(w).max(calm))
 }
 
 #[cfg(test)]
@@ -279,7 +283,7 @@ pub(crate) mod tests {
             (b.sampled_ns, b.start_ns, b.typical_s) =
                 (WallNs(now - 7 * S), WallNs(now - 10 * S), 60);
         });
-        let w = expected_wait(&[h], Mib(3500), 0, WallNs(now));
+        let w = expected_wait(&[h], Mib(3500), 0, WallNs(now), Duration::ZERO);
         assert_eq!(w, Some(Duration::from_secs(50)));
     }
 
@@ -339,7 +343,7 @@ pub(crate) mod tests {
             ("torn hold never ends", 500, vec![torn()], 0, None),
         ];
         for (row, n, holds, room, want) in rows {
-            let got = expected_wait(&holds, Mib(n), room, WallNs(now));
+            let got = expected_wait(&holds, Mib(n), room, WallNs(now), Duration::ZERO);
             assert_eq!(got, want.map(Duration::from_secs), "{row}");
         }
     }

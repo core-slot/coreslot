@@ -2,7 +2,7 @@
 
 use crate::engine::Engine;
 use crate::engine::classify::understood;
-use crate::engine::errors::Refusal;
+use crate::engine::errors::{Refusal, Verb};
 use crate::engine::report::{owner_exited, stoppable};
 use crate::memsample::{ListingFailed, Sampler};
 use crate::spec::{HoldName, Pid, ProcRoot};
@@ -38,9 +38,13 @@ impl Engine {
     ) -> Result<Stopped, Refusal> {
         understood(self.store().read_format())?;
         let live = self.store().live_holds_unlocked()?;
-        let id = hold_id(hold).ok_or_else(|| Refusal::NoSuchHold(hold.clone()))?;
+        let none = || Refusal::NoSuchHold {
+            verb: Verb::Stop,
+            hold: hold.clone(),
+        };
+        let id = hold_id(hold).ok_or_else(none)?;
         let h = live.iter().find(|h| hold_id(&h.name) == Some(id));
-        let h = h.ok_or_else(|| Refusal::NoSuchHold(hold.clone()))?;
+        let h = h.ok_or_else(none)?;
         let name = || h.name.clone();
         let b = h.body.as_ref().filter(|b| stoppable(b, Some(false)));
         let b = b.ok_or_else(|| Refusal::NotStoppable(name()))?;
@@ -146,12 +150,12 @@ mod tests {
         };
         let stop = |h: &HoldName| {
             let r = e.stop(h, &mut Sampler::new());
-            r.map_err(|r| (r.exit().code(), r.text()))
+            r.map_err(|r| (r.exit(), r.text()))
         };
-        let said = |r: Refusal| Err((r.exit().code(), r.text()));
-        let one = Pid::new(1).unwrap();
+        let said = |r: Refusal| Err((r.exit(), r.text()));
+        let (one, verb, hold) = (Pid::new(1).unwrap(), Verb::Stop, gone.clone());
         let rows = [
-            (&gone, said(Refusal::NoSuchHold(gone.clone()))),
+            (&gone, said(Refusal::NoSuchHold { verb, hold })),
             (&no_stop, said(Refusal::NotStoppable(no_stop.clone()))),
             (&exited, said(Refusal::NotStoppable(exited.clone()))),
             (&reused, said(Refusal::PidReused(reused.clone(), pid))),
@@ -161,7 +165,7 @@ mod tests {
             assert_eq!(stop(h), want, "row {n}");
         }
         let unlisted = e.stop_listed(&ok_, |_| Err(ListingFailed));
-        let unlisted = unlisted.map_err(|r| (r.exit().code(), r.text()));
+        let unlisted = unlisted.map_err(|r| (r.exit(), r.text()));
         assert_eq!(unlisted, said(Refusal::ListingFailed(ok_.clone())));
         assert!(
             sleep.0.try_reap().unwrap().is_none(),

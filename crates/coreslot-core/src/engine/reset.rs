@@ -13,14 +13,14 @@ use crate::wire::names::TicketName;
 impl Engine {
     /// Recreates the state directory as this format, whatever format it named, when nothing in
     /// it is live (`Store::reset`). Live tickets and holds refuse, named by their pids and
-    /// labels; so do another client inside the section and a state error. A refusal removes
-    /// nothing.
+    /// labels; so does another client inside the section, and a state error is a problem doctor
+    /// found. A refusal removes nothing.
     pub fn reset(&self) -> Result<ResetOutcome, Refusal> {
         match self.store().reset() {
             Ok(done) => Ok(done),
             Err(ResetRefused::Live(names)) => Err(self.live(&names)),
             Err(ResetRefused::SectionHeld) => Err(Refusal::SectionHeld),
-            Err(ResetRefused::State(e)) => Err(Refusal::Strict(e)),
+            Err(ResetRefused::State(e)) => Err(Refusal::DoctorState(e)),
         }
     }
 
@@ -70,8 +70,11 @@ impl Engine {
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
+    use std::os::unix::fs::PermissionsExt;
+
     use super::*;
     use crate::engine::cancel::tests::labelled;
+    use crate::engine::errors::ExitClass;
     use crate::engine::ticket::tests::engine;
     use crate::engine::trim::tests::{held, with};
     use crate::spec::Label;
@@ -79,9 +82,10 @@ mod tests {
     use crate::store::section::tests::{WAIT, alone, entered};
 
     /// A reset with a live hold and a live ticket refuses, naming each by its pid and its body's
-    /// label, escaped, and removes nothing; another client inside the section refuses; with
-    /// nothing live it empties the directory, which a ticket can use again. Mutation: name a job
-    /// by its name's display, and the hold reads `hold_three`.
+    /// label, escaped, and removes nothing; another client inside the section refuses; a state
+    /// error is a problem doctor found; with nothing live it empties the directory, which a
+    /// ticket can use again. Mutations: name a job by its name's display, and the hold reads
+    /// `hold_three`; refuse a state error as a verb does, and its class is a refusal.
     #[test]
     fn a_reset_refuses_what_is_live_and_empties_the_rest() {
         if !alone("engine::reset::tests::a_reset_refuses_what_is_live_and_empties_the_rest") {
@@ -102,6 +106,14 @@ mod tests {
         let sec = entered(e.store().enter(WAIT));
         assert!(matches!(e.reset(), Err(Refusal::SectionHeld)));
         drop(sec);
+        let queue = s.state().join("queue");
+        let mode = |m| std::fs::set_permissions(&queue, PermissionsExt::from_mode(m)).unwrap();
+        mode(0o000);
+        let unreadable = e.reset().map(drop).map_err(|r| r.exit());
+        mode(0o700);
+        if coreslot_sys::fs::real_uid() != 0 {
+            assert_eq!(unreadable, Err(ExitClass::Problem));
+        }
         let done = e.reset().map_err(|r| r.text()).unwrap();
         assert!(
             done.removed >= 2 && done.left.is_empty(),

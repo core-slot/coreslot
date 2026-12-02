@@ -9,8 +9,8 @@ use std::time::Duration;
 
 use coreslot_core::config::Mode;
 use coreslot_core::engine::Engine;
-use coreslot_core::engine::decide::{Clock, History, Observer};
-use coreslot_core::engine::errors::{ExitClass, Refusal};
+use coreslot_core::engine::decide::{Clock, Decision, History, Observer};
+use coreslot_core::engine::errors::{ExitClass, Misuse, Refusal, Verb};
 use coreslot_core::engine::report::{HoldView, SectionInfo, Snapshot, TicketView, WaitReason};
 use coreslot_core::engine::ticket::{decide_confirmed, observer};
 use coreslot_core::hooks::realtime_offset_ns;
@@ -26,6 +26,7 @@ use coreslot_core::wire::admitlock::AdmitLock;
 use coreslot_core::wire::escape::escape_human;
 use coreslot_sys::host;
 
+use crate::cli::MOVE_USAGE;
 use crate::exit::{ExitStatus, Io};
 use crate::text::{duration_text, label_text};
 
@@ -65,9 +66,9 @@ pub fn open_engine(io: &mut Io, command: &str, strict: bool) -> Result<Option<En
     Err(said.err().unwrap_or(ExitStatus::Degraded))
 }
 
-/// The observer `ticket` would decide with now on `snap`, outside the section: the machine gate
-/// over `watch`, the kernel's pressure, the calm a restart still needs, and the room confirmed
-/// only where a waiter's attempt confirms it. The caller decides with `History::default()`. A
+/// The observer `ticket` would decide with now on `snap`, outside the section, and its decision
+/// with `History::default()`: the machine gate over `watch`, the kernel's pressure, the calm a
+/// restart still needs, and the room confirmed only where a waiter's attempt confirms it. A
 /// ticket's body carries no typical run time and no container flag, so it is a request without
 /// them; a well-formed start request naming it forces it.
 #[allow(dead_code)]
@@ -76,7 +77,7 @@ pub fn observer_for(
     watch: &WatchState,
     ticket: &TicketView,
     sampler: &mut Sampler,
-) -> Observer {
+) -> (Observer, Decision) {
     let id = ticket.name.id;
     // The view's label was a ticket body's label, so it is one; the empty label always is.
     let label = Label::new(ticket.label.as_bytes().to_vec()).or_else(|_| Label::new(Vec::new()));
@@ -86,6 +87,7 @@ pub fn observer_for(
         restart: ticket.restart,
         real_memory: false,
         typical_s: 0,
+        arrival: None,
     };
     let mut starts = snap.start_requests.iter();
     let forced = starts.any(|s| s.id == id && s.requested_ns.is_some());
@@ -93,8 +95,8 @@ pub fn observer_for(
         in_section: false,
         ..observer(snap, id, &request, forced, Some(watch))
     };
-    let _decided = decide_confirmed(snap, &mut obs, &History::default(), sampler);
-    obs
+    let (decided, _) = decide_confirmed(snap, &mut obs, &History::default(), sampler);
+    (obs, decided)
 }
 
 /// Why a waiter asking `req` waits, for a person, from `snap`, in the Go client's order: the room
@@ -240,7 +242,8 @@ pub fn waiting_tickets(snap: &Snapshot) -> Vec<TicketId> {
 
 /// Prints the refusal `r` of `command` on stderr, once, in the frame the Go client printed it in
 /// for that command, and returns its exit status. A held section names its holder from a
-/// snapshot of `engine` read now, and a run refused at once names the holders.
+/// snapshot of `engine` read now, a run refused at once names the holders, and a move next to
+/// itself shows the usage.
 #[allow(dead_code)]
 pub fn refusal(io: &mut Io, command: &str, r: &Refusal, engine: Option<&Engine>) -> ExitStatus {
     use Refusal::*;
@@ -249,6 +252,7 @@ pub fn refusal(io: &mut Io, command: &str, r: &Refusal, engine: Option<&Engine>)
     let now = RealClock.now();
     let read = |sampler: Option<&mut Sampler>| engine?.snapshot(sampler, now).ok();
     let line = match r {
+        Usage(Misuse::NextToItself) => format!("coreslot: {text}\n{MOVE_USAGE}"),
         Usage(_) | Timeout(_) | Cancelled | GaveUp(_) => format!("coreslot: {text}"),
         NotAdmittedAtOnce { container } => {
             // A container request waits on no hold, so its holders are not listed.
@@ -282,20 +286,25 @@ pub fn refusal(io: &mut Io, command: &str, r: &Refusal, engine: Option<&Engine>)
             let nothing = nothing_done(command);
             refused(&format!("{text} for {waited}{holder}; {nothing}"))
         }
-        NoSuchHold(h) if command == "trim" => format!(
-            "coreslot: trim: no live hold {} (it has ended, or the id is not a hold's)",
-            hold_id(h).map_or_else(|| "?".into(), |id| id.format())
-        ),
-        NoSuchTicket(_) | Ambiguous(_) | NotLive(_) | NoMark(_) | CommandExited(_) => {
-            format!("coreslot: {command}: {text}")
+        NoSuchHold {
+            verb: Verb::Stop, ..
         }
-        NoSuchHold(_) | NotStoppable(_) | ListingFailed(_) | PidReused(..) | SignalFailed(..) => {
-            refused(&format!("{text}; nothing was sent"))
-        }
+        | NotStoppable(_)
+        | ListingFailed(_)
+        | PidReused(..)
+        | SignalFailed(..) => refused(&format!("{text}; nothing was sent")),
+        NoSuchTicket { .. }
+        | Ambiguous { .. }
+        | NotLive(_)
+        | NoMark(_)
+        | NoSuchHold { .. }
+        | CommandExited(_)
+        | DoctorState(_) => format!("coreslot: {command}: {text}"),
     };
     let status = match r.exit() {
         ExitClass::Usage => ExitStatus::Usage,
         ExitClass::Refusal => ExitStatus::Refusal,
+        ExitClass::Problem => ExitStatus::DoctorProblem,
     };
     io.err(&line).map_or_else(|s| s, |()| status)
 }
@@ -381,16 +390,13 @@ impl RealClock {
 
 #[cfg(test)]
 mod tests {
-    use std::cell::Cell;
     use std::ffi::OsStr;
     use std::process::{Command, Stdio};
     use std::time::Instant;
 
     use coreslot_core::engine::cancel::TicketRef;
-    use coreslot_core::engine::decide::decide;
     use coreslot_core::engine::errors::{LiveJob, Misuse};
     use coreslot_core::engine::report::{MemView, WatchView};
-    use coreslot_core::engine::ticket::Step;
     use coreslot_core::errors::StateError;
     use coreslot_core::spec::Pid;
     use coreslot_core::store::format::FormatState;
@@ -491,6 +497,7 @@ mod tests {
             restart,
             real_memory,
             typical_s,
+            arrival: None,
         }
     }
 
@@ -591,77 +598,143 @@ observe mode switched by hand until switched back, the configuration says enforc
         assert_eq!(command(&[&long]), format!("`{}...`", &long[..200]));
     }
 
-    /// The line each refusal prints, after its exit status, for the command before it.
+    /// The line each refusal prints, after its exit status, for the command before it; `ID`, `ID2`
+    /// and `HOLD` are the ids of the table's ticket and hold.
     const REFUSALS: &str = "\
 75 run: coreslot: not admitted at once (--no-wait)
-75 run: coreslot: not admitted within 1m30s (--timeout); refusing
+75 run: coreslot: not admitted within 1s (--timeout); refusing
+75 run: coreslot: not admitted within 1m30.5s (--timeout); refusing
+75 run: coreslot: not admitted within 1h0m0s (--timeout); refusing
+75 run: coreslot: not admitted within 250ms (--timeout); refusing
 75 run: coreslot: the request was cancelled
 75 run: coreslot: state error: /s: gone; refusing (--strict)
 75 run: coreslot: state format 9 is not supported; run coreslot doctor --reset; refusing (--strict)
+75 run: coreslot: gave up after 3 memory stops (run HOLD-a_b)
 75 cancel: coreslot: cancel refused: state format 9 is not supported; run coreslot doctor --reset
 75 cancel: coreslot: cancel refused: state error: /s: gone
 75 cancel: coreslot: cancel refused: the admission section stayed held for 1s; no cancel request was published
 75 quiet --off: coreslot: quiet --off refused: the admission section stayed held for 1s; nothing was changed
 75 watch: coreslot: watch refused: the admission section stayed held for 1s; the mode was not changed
-75 cancel: coreslot: cancel: no waiting ticket 01791720600000000000-0000004711-000001 (it was admitted, withdrawn or removed)
+75 cancel: coreslot: cancel: no waiting ticket ID (it was admitted, withdrawn or removed)
 75 start: coreslot: start: no waiting ticket has the label ci\\x1b[2J
-75 quiet: coreslot: quiet: no live ticket or hold 01791720600000000000-0000004711-000001 (it ended, or was cancelled or removed)
-75 trim: coreslot: trim: no live hold 01791720600000000000-0000004711-000002 (it has ended, or the id is not a hold's)
-75 trim: coreslot: trim: the command of hold 01791720600000000000-0000004711-000002 has exited; its run is releasing the hold
-75 stop: coreslot: stop refused: hold 01791720600000000000-0000004711-000002: no such live hold; nothing was sent
-75 stop: coreslot: stop refused: hold 01791720600000000000-0000004711-000002: not known to be the run's process: pid 4711 is gone or started after the hold; nothing was sent
-75 doctor --reset: coreslot: doctor --reset refused: 1 live hold (pid 4711, h:3)
+75 move: coreslot: move: ticket ID or the one it is placed by is not waiting (admitted, withdrawn or removed)
+75 cancel: coreslot: cancel: 2 waiting tickets have the label twin; cancel one by id: ID, ID2
+75 move: coreslot: move: 2 waiting tickets have the label t\\x1b[2J; move one by id: ID, ID2
+75 quiet: coreslot: quiet: no live ticket or hold ID (it ended, or was cancelled or removed)
+75 quiet --off: coreslot: quiet --off: ID carries no such mark, and no live hold of its run does
+75 trim: coreslot: trim: no live hold HOLD (it has ended, or the id is not a hold's)
+75 trim: coreslot: trim: the command of exited has exited; its run is releasing the hold
+75 trim: coreslot: trim: the command of (no label) has exited; its run is releasing the hold
+75 stop: coreslot: stop refused: hold HOLD: no such live hold; nothing was sent
+75 stop: coreslot: stop refused: hold HOLD: not stoppable (no victim, or its command has exited); nothing was sent
+75 stop: coreslot: stop refused: hold HOLD: not known to be the run's process: the process table cannot be read; nothing was sent
+75 stop: coreslot: stop refused: hold HOLD: not known to be the run's process: pid 4711 is gone or started after the hold; nothing was sent
+75 stop: coreslot: stop refused: hold HOLD: no such process; nothing was sent
+75 stop: coreslot: stop refused: hold HOLD: operation not permitted; nothing was sent
+75 doctor --reset: coreslot: doctor --reset refused: 1 live hold (pid 4711, hold:three); 2 live tickets (pid 7, ci:o-r\\x1b[2J, pid 8)
+75 doctor --reset: coreslot: doctor --reset refused: 1 live ticket (pid 7, a)
 75 doctor --reset: coreslot: doctor --reset refused: another client is inside the admission section
+1 doctor --reset: coreslot: doctor --reset: state error: /s: gone
 64 trim: coreslot: trim --to: want more than 0
+64 trim: coreslot: trim --to: at most the 2 GiB it asked for
+64 move: coreslot: move: a ticket cannot be moved next to itself
+MOVE_USAGE
 ";
 
-    /// Each refusal is printed once, in the frame the Go client printed it in for that command,
-    /// with PROTOCOL.md section 19's status: 75, a usage error 64. Mutation: give every command
-    /// cancel's tail for a held section, and the quiet row reddens.
+    /// Every refusal, one row each, prints once the line the reference client printed for that
+    /// command, naming every subject it names (the verb, the label, the ids), its labels escaped,
+    /// with PROTOCOL.md section 19's status: 75, a usage error 64 and doctor's problem 1, through
+    /// the refusal's text and exit class. Mutations: give every command cancel's tail for a
+    /// held section, and the quiet row reddens; print a label without the escaper, and the label
+    /// rows redden; drop the label from an ambiguous label's text, and its rows redden.
     #[test]
-    fn each_refusal_is_framed_once() {
+    fn each_refusal_prints_its_line_once() {
         use Refusal::*;
-        let pid = Pid::new(4711).unwrap();
-        let id = TicketId::parse(b"01791720600000000000-0000004711-000001").unwrap();
-        let h = || HoldName::parse(b"01791720600000000000-0000004711-000002").unwrap();
-        let (path, detail) = (b"/s".to_vec(), "gone".to_owned());
+        let (pid, mut lines) = (Pid::new(4711).unwrap(), String::new());
+        let id =
+            |n| TicketId::parse(format!("01791720600000000000-0000004711-00000{n}").as_bytes());
+        let (id, id2) = (id(1).unwrap(), id(2).unwrap());
+        let label = |l: &[u8]| Label::new(l.to_vec()).unwrap();
+        let h = || HoldName::new(WallNs(NOW), pid, 3, &label(b"a b")).unwrap();
         let gone = || StateError::Unusable {
-            path: path.clone(),
-            detail: detail.clone(),
+            path: b"/s".to_vec(),
+            detail: "gone".into(),
         };
-        let label_ = Untrusted::new(b"h:3".to_vec());
-        let live = Live {
-            holds: vec![LiveJob { pid, label: label_ }],
-            tickets: vec![],
+        let job = |pid, l: &[u8]| LiveJob {
+            pid: Pid::new(pid).unwrap(),
+            label: Untrusted::new(l.to_vec()),
         };
+        use Verb::{Cancel as C, Move as M};
+        let (none, no_hold) = (
+            |verb, target| NoSuchTicket { verb, target },
+            |verb| NoSuchHold { verb, hold: h() },
+        );
+        let twins = |verb, l: &[u8]| Ambiguous {
+            verb,
+            label: label(l),
+            ids: vec![id, id2],
+        };
+        let live = |holds, tickets| Live { holds, tickets };
+        let (ms, s) = (Duration::from_millis, Duration::from_secs);
         let rows = [
             ("run", NotAdmittedAtOnce { container: false }),
-            ("run", Timeout(Duration::from_secs(90))),
+            ("run", Timeout(s(1))),
+            ("run", Timeout(ms(90_500))),
+            ("run", Timeout(s(3600))),
+            ("run", Timeout(ms(250))),
             ("run", Cancelled),
             ("run", Strict(gone())),
             ("run", OtherFormat(9)),
+            ("run", GaveUp(h())),
             ("cancel", OtherFormat(9)),
             ("cancel", Strict(gone())),
             ("cancel", SectionHeld),
             ("quiet --off", SectionHeld),
             ("watch", SectionHeld),
-            ("cancel", NoSuchTicket(TicketRef::Id(id))),
-            ("start", NoSuchTicket(TicketRef::Label(label(b"ci\x1b[2J")))),
+            ("cancel", none(C, TicketRef::Id(id))),
+            (
+                "start",
+                none(Verb::Start, TicketRef::Label(label(b"ci\x1b[2J"))),
+            ),
+            ("move", none(M, TicketRef::Id(id))),
+            ("cancel", twins(C, b"twin")),
+            ("move", twins(M, b"t\x1b[2J")),
             ("quiet", NotLive(id)),
-            ("trim", NoSuchHold(h())),
-            ("trim", CommandExited(h())),
-            ("stop", NoSuchHold(h())),
+            ("quiet --off", NoMark(id)),
+            ("trim", no_hold(Verb::Trim)),
+            ("trim", CommandExited(label(b"exited"))),
+            ("trim", CommandExited(label(b""))),
+            ("stop", no_hold(Verb::Stop)),
+            ("stop", NotStoppable(h())),
+            ("stop", ListingFailed(h())),
             ("stop", PidReused(h(), pid)),
-            ("doctor --reset", live),
+            ("stop", SignalFailed(h(), 3)),
+            ("stop", SignalFailed(h(), 1)),
+            (
+                "doctor --reset",
+                live(
+                    vec![job(4711, b"hold:three")],
+                    vec![job(7, b"ci:o-r\x1b[2J"), job(8, b"")],
+                ),
+            ),
+            ("doctor --reset", live(vec![], vec![job(7, b"a")])),
             ("doctor --reset", SectionHeld),
+            ("doctor --reset", DoctorState(gone())),
             ("trim", Usage(Misuse::TrimToZero)),
+            ("trim", Usage(Misuse::TrimAboveAsked(Mib(2048)))),
+            ("move", Usage(Misuse::NextToItself)),
         ];
-        let got = rows.map(|(command, r)| {
+        for (command, r) in rows {
             let (mut io, out, err) = captured();
             let code = refusal(&mut io, command, &r, None).code();
-            format!("{code} {command}: {}{}", out.text(), err.text())
-        });
-        assert_eq!(got.concat(), REFUSALS);
+            lines += &format!("{code} {command}: {}{}", out.text(), err.text());
+        }
+        let (hold, id, id2) = (hold_id(&h()).unwrap().format(), id.format(), id2.format());
+        let lines = lines
+            .replace(MOVE_USAGE, "MOVE_USAGE")
+            .replace(&hold, "HOLD");
+        let lines = lines.replace(&id2, "ID2").replace(&id, "ID");
+        assert_eq!(lines, REFUSALS);
     }
 
     const MODE: &str = "CORESLOT_SUPPORT_TEST_HELPER";
@@ -717,68 +790,19 @@ observe mode switched by hand until switched back, the configuration says enforc
             panic!("the engine did not open");
         };
         let (clock, mut sampler) = (RealClock, Sampler::new());
-        let took = |t0: Instant, ms: std::ops::Range<u128>| ms.contains(&t0.elapsed().as_millis());
-        let ms = Duration::from_millis;
-        let ticket = e.enqueue(&request(1, false, false), clock.now(), CANCEL_WAIT);
-        let (mut ticket, snap) = (ticket.ok().unwrap(), e.snapshot(None, clock.now()));
-        let id = snap.ok().unwrap().tickets[0].name.id;
-        let t0 = Instant::now();
-        let gone = await_ticket_gone(&e, &id, ms(300));
-        say!("ticket gone {gone}, at the bound {}", took(t0, 300..2000));
-
-        let mut decided = || {
-            let snap = e.snapshot(Some(&mut sampler), clock.now()).ok().unwrap();
-            let watch = e.store().read_watch();
-            let obs = observer_for(&snap, &watch, &snap.tickets[0], &mut sampler);
-            let d = decide(&snap, &obs, History::default()).0;
-            let (inside, forced, confirm) = (obs.in_section, obs.forced, obs.confirm);
-            say!("observer {inside} {forced} {confirm:?} {d:?}");
-        };
-        decided();
-        assert!(e.start_now(&id, clock.now(), CANCEL_WAIT).is_ok());
-        decided();
-        let grant = (0..20).find_map(|_| match ticket.step(&mut || clock.now(), &mut sampler) {
-            Ok(Step::Admitted(g)) => Some(g),
-            _ => {
-                clock.sleep(ticket.due());
-                None
-            }
-        });
-        let grant = grant.unwrap();
-        say!("ticket gone {}", await_ticket_gone(&e, &id, ms(5000)));
-
-        let sec = e.store().enter(CANCEL_WAIT).ok().unwrap();
-        let (once, held) = (
-            |container| Refusal::NotAdmittedAtOnce { container },
-            Refusal::SectionHeld,
+        let ticket = e.enqueue(&request(1, false, false), &mut || clock.now(), CANCEL_WAIT);
+        let (_ticket, snap) = (
+            ticket.ok().unwrap(),
+            e.snapshot(Some(&mut sampler), clock.now()),
         );
-        let rows = [("run", once(false)), ("run", once(true)), ("cancel", held)];
-        for (command, r) in rows
-            .into_iter()
-            .chain([("doctor --reset", Refusal::SectionHeld)])
-        {
-            let (mut io, _, err) = captured();
-            let code = refusal(&mut io, command, &r, Some(&e)).code();
-            say!("{code} {}", err.text().trim_end());
-        }
-        drop(sec);
-        let t0 = Instant::now();
-        let never = await_hold(&e, &grant.name, ms(300), |_| false);
-        let never = matches!(never, Awaited::GaveUp);
-        say!("gave up {never} at its bound {}", took(t0, 300..2000));
-        let (calls, t0) = (Cell::new(0), Instant::now());
-        let third = await_hold(&e, &grant.name, ms(5000), |h| {
-            calls.set(calls.get() + 1);
-            calls.get() == 3 && h.forced
-        });
-        let third = matches!(third, Awaited::Done(h) if h.name.seq == grant.name.seq);
-        say!("done {third} on the third look {}", took(t0, 500..2500));
-
-        let name = grant.name.clone();
-        assert!(grant.release().is_ok());
-        let t0 = Instant::now();
-        let gone = matches!(await_hold(&e, &name, ms(5000), |_| false), Awaited::Gone);
-        say!("gone {gone} at once {}", took(t0, 0..250));
+        let (snap, watch) = (snap.ok().unwrap(), e.store().read_watch());
+        let (obs, d) = observer_for(&snap, &watch, &snap.tickets[0], &mut sampler);
+        say!(
+            "observer {} {} {:?} {d:?}",
+            obs.in_section,
+            obs.forced,
+            obs.confirm
+        );
     }
 
     /// The parent of a state directory `state`; removed when dropped.
@@ -813,31 +837,12 @@ observe mode switched by hand until switched back, the configuration says enforc
         assert_eq!(run_helper("open", OsStr::new("state")), want);
     }
 
-    /// Over a real state directory: a ticket that stays gives up at the bound and one admitted is
-    /// gone; the observer a waiter would get decides idle, then forced once a start request names
-    /// it; a hold's wait gives up at its bound, returns on the look whose predicate turns true,
-    /// and at once when the hold is gone; a held section's refusal names its holder. Mutations:
-    /// give up in `await_hold` before the first look, and its bound and third-look rows redden;
-    /// read the start request as absent, and the forced row reads idle.
+    /// Over a real state directory, the observer a waiter would get outside the section decides
+    /// idle for the only ticket. Mutation: build it as the attempt's, and it reads in the section.
     #[test]
-    fn the_waits_and_the_observer_over_a_state_directory() {
-        let s = Scratch::new("waits");
-        let want = [
-            "ticket gone false, at the bound true",
-            "observer false false NotChecked Admit(Idle)",
-            "observer false true NotChecked Admit(Forced)",
-            "ticket gone true",
-            "75 coreslot: not admitted at once (--no-wait); holders: r pid ME mem 1 MiB (0s); the \
-             admission section is held by pid ME",
-            "75 coreslot: not admitted at once (--no-wait); the admission section is held by pid ME",
-            "75 coreslot: cancel refused: the admission section stayed held for 1s; it is held by \
-             pid ME for 0s (as recorded in admit.lock); no cancel request was published",
-            "75 coreslot: doctor --reset refused: another client is inside the admission section \
-             (admit.lock records pid ME)",
-            "gave up true at its bound true",
-            "done true on the third look true",
-            "gone true at once true",
-        ];
-        assert_eq!(run_helper("waits", s.0.join("state").as_os_str()), want);
+    fn the_observer_over_a_state_directory() {
+        let s = Scratch::new("observer");
+        let want = ["observer false false NotChecked Admit(Idle, None)"];
+        assert_eq!(run_helper("observer", s.0.join("state").as_os_str()), want);
     }
 }

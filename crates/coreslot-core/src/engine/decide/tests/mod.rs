@@ -131,6 +131,7 @@ pub(crate) fn observer(n: u32, need: u64, typical_s: u64) -> Observer {
             restart: false,
             real_memory: false,
             typical_s,
+            arrival: None,
         },
         forced: false,
         confirm: Confirm::NotChecked,
@@ -194,7 +195,7 @@ pub(crate) fn first_admit(
     for t in from_s..=to_s {
         let (d, next) = step(&at(t), me, h);
         h = next;
-        if let Decision::Admit(how) = d {
+        if let Decision::Admit(how, _) = d {
             return (Some((t, how)), h);
         }
     }
