@@ -6,8 +6,8 @@ use std::path::Path;
 
 use coreslot_sys::fs::Dir;
 
-use crate::errors::StateError;
-use crate::store::policy::{bytes_of, unusable};
+use crate::errors::{Op, StateError};
+use crate::store::policy::bytes_of;
 
 /// The most entries one directory of the layout may hold.
 pub const MAX_ENTRIES: usize = 65_536;
@@ -129,7 +129,7 @@ pub const LAYOUT: &[Row] = &[
 /// The names of the directory `d` (at `path`), reading at most one more than `MAX_ENTRIES`; a
 /// directory holding more than that is a state error.
 pub(crate) fn read_names(d: &Dir, path: &Path) -> Result<Vec<OsString>, StateError> {
-    let names = d.names(MAX_ENTRIES).map_err(|e| unusable(path, e))?;
+    let names = d.names(MAX_ENTRIES).map_err(|e| Op::Readdir.at(path, e))?;
     if names.len() > MAX_ENTRIES {
         let (path, entries) = (bytes_of(path), names.len());
         return Err(StateError::Full { path, entries });

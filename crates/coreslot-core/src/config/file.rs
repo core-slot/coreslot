@@ -10,7 +10,7 @@ use std::path::Path;
 use coreslot_sys::fs::{Dir, Kind, OpenHow};
 
 use crate::config::Paths;
-use crate::errors::StateError;
+use crate::errors::{Op, StateError};
 use crate::hooks;
 use crate::memsample;
 use crate::spec::{Mib, parse_size};
@@ -137,10 +137,7 @@ fn read_followed(path: &Path) -> Result<Option<Vec<u8>>, String> {
 /// file, which reads as the defaults, or link in one of this user's own files.
 fn read_entry(dir: &Path, path: &Path) -> Result<Option<Vec<u8>>, StateError> {
     let shown = || path.as_os_str().as_bytes().to_vec();
-    let unusable = |e: io::Error| StateError::Unusable {
-        path: shown(),
-        detail: e.to_string(),
-    };
+    let unusable = |e: io::Error| Op::Open.at(path, e);
     let d = match Dir::open(dir) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
         d => d.map_err(unusable)?,
@@ -155,7 +152,11 @@ fn read_entry(dir: &Path, path: &Path) -> Result<Option<Vec<u8>>, StateError> {
         let (path, want, uid, mode) = (shown(), coreslot_sys::fs::real_uid(), m.uid(), m.mode());
         if !m.is_file() {
             let want_dir = false;
-            return Err(StateError::WrongType { path, want_dir });
+            return Err(StateError::WrongType {
+                path,
+                want_dir,
+                mode,
+            });
         }
         if uid != want {
             return Err(StateError::WrongOwner { path, uid, want });
@@ -434,7 +435,7 @@ mod tests {
         fs::set_permissions(&cfg, fs::Permissions::from_mode(0o620)).unwrap();
         let err = read_within(paths.clone()).unwrap_err();
         assert!(
-            err.ends_with("open to group or others (mode 0620)"),
+            err.ends_with("is group- or world-writable (mode 0620)"),
             "{err}"
         );
 
@@ -445,9 +446,13 @@ mod tests {
         fs::remove_file(&cfg).unwrap();
         mkfifo(&cfg);
         let err = read_within(paths.clone()).unwrap_err();
-        assert_eq!(err, format!("{} is not a regular file", cfg.display()));
+        assert_eq!(
+            err,
+            format!("{} is not a regular file (p---------)", cfg.display())
+        );
         fs::remove_file(&cfg).unwrap();
         fs::create_dir(&cfg).unwrap();
+        let err = err.replace("(p", "(d");
         assert_eq!(read_within(paths).unwrap_err(), err);
     }
 

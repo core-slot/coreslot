@@ -5,11 +5,10 @@
 use std::ffi::OsString;
 use std::os::unix::ffi::OsStrExt;
 
-use crate::errors::StateError;
+use crate::errors::{Op, StateError};
 use crate::spec::{HoldName, TicketId};
 use crate::store::Store;
 use crate::store::layout::{Entry, LAYOUT, PerJob};
-use crate::store::policy::unusable;
 use crate::store::section::Section;
 use crate::store::side::{hold_id, sound};
 
@@ -24,10 +23,7 @@ fn mark_dirs() -> impl Iterator<Item = Entry> {
 fn a_mark_dir(store: &Store, e: Entry) -> Result<(), StateError> {
     match mark_dirs().any(|m| m == e) {
         true => Ok(()),
-        false => Err(unusable(
-            &store.path.join(e.row().name),
-            "not a directory of marks",
-        )),
+        false => Err(Op::Write.at(&store.path.join(e.row().name), "not a directory of marks")),
     }
 }
 
@@ -67,7 +63,7 @@ impl Section<'_> {
     /// publishes the hold. A mark already on the hold stays as it was.
     pub fn move_marks(&self, from: &TicketId, to: &HoldName) -> Result<(), StateError> {
         let holds = self.store.path.join(Entry::Holds.row().name);
-        let to = hold_id(to).ok_or_else(|| unusable(&holds, "a hold with a negative start"))?;
+        let to = hold_id(to).ok_or_else(|| Op::Write.at(&holds, "a hold with a negative start"))?;
         for e in mark_dirs() {
             if self.unmark(e, from)? {
                 self.mark(e, &to)?;

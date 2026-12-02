@@ -39,10 +39,7 @@ mod tests {
     /// its row reddens.
     #[test]
     fn another_format_writes_nothing() {
-        let unusable = StateError::Unusable {
-            path: b"/s".to_vec(),
-            detail: "gone".into(),
-        };
+        let unusable = crate::errors::Op::Mkdir.at("/s".as_ref(), "gone");
         let malformed = StateError::MalformedFormat {
             body: b"x".to_vec(),
         };
@@ -60,7 +57,7 @@ mod tests {
         let want = [
             (other.to_owned(), false, false),
             (r#"malformed FORMAT "x""#.to_owned(), false, false),
-            ("/s: gone".to_owned(), true, true),
+            ("mkdir /s: gone".to_owned(), true, true),
         ];
         assert_eq!(got, want);
     }

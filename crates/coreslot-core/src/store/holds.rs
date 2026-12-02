@@ -13,12 +13,12 @@ use std::time::Duration;
 
 use coreslot_sys::fs::{OpenHow, try_lock_exclusive};
 
-use crate::errors::StateError;
+use crate::errors::{Op, StateError};
 use crate::hooks::point;
 use crate::spec::HoldName;
 use crate::store::Store;
 use crate::store::layout::Entry;
-use crate::store::policy::{FILE_MODE, Opened, Stray, bytes_of, unusable};
+use crate::store::policy::{FILE_MODE, Opened, Stray, bytes_of};
 use crate::store::publish::HoldLock;
 use crate::store::section::Section;
 use crate::wire::bodies::Hold;
@@ -49,7 +49,7 @@ fn how(write: bool) -> OpenHow {
 /// Probes the ticket or hold `f`, opened afresh: `true`, dead, when this description takes its
 /// lock, so that no other holds it. The lock is released when the caller drops `f`.
 pub(crate) fn probe(f: &File, path: &Path) -> Result<bool, StateError> {
-    let dead = try_lock_exclusive(f.as_fd()).map_err(|e| unusable(path, e))?;
+    let dead = try_lock_exclusive(f.as_fd()).map_err(|e| Op::Flock.at(path, e))?;
     if dead {
         // A test pauses here, holding the lock, to stop the process in the middle of a probe.
         point("probe.locked");
@@ -93,7 +93,7 @@ impl Store {
             let read = (&mut f)
                 .take(limit.saturating_add(1))
                 .read_to_end(&mut body);
-            read.map_err(|e| unusable(&path, e))?;
+            read.map_err(|e| Op::Read.at(&path, e))?;
             if probe(&f, &path)? {
                 dead.push(name);
                 continue;
@@ -114,12 +114,12 @@ impl Store {
             let d = d.ok_or(Stray::Absent)?;
             let o = self.open_entry(e, name, how(false))?;
             let dead = try_lock_exclusive(o.file.as_fd());
-            if dead.map_err(|err| Stray::State(unusable(&path, err)))? {
+            if dead.map_err(|err| Stray::State(Op::Flock.at(&path, err)))? {
                 point("remove.before-unlink");
                 let unlinked = d.unlink(name);
                 drop(o); // the probe lock is held across the unlink
                 return match unlinked {
-                    Err(err) if err.kind() != NotFound => Err(Stray::State(unusable(&path, err))),
+                    Err(e) if e.kind() != NotFound => Err(Stray::State(Op::Remove.at(&path, e))),
                     _ => Ok(true),
                 };
             }
@@ -146,15 +146,15 @@ impl HoldLock {
         let len = usize::try_from(w.stat.size).unwrap_or(usize::MAX);
         let body = h.encode_padded(len.min(MAX_BODY_BYTES.saturating_add(1)));
         let refused = |m: crate::wire::strict::Malformed| {
-            unusable(&path, format!("the hold's body is refused: {}", m.0))
+            Op::Write.at(&path, format!("the hold's body is refused: {}", m.0))
         };
         let body = body.map_err(refused)?;
         loop {
             match w.file.write_at(&body, 0) {
                 Ok(n) if n == body.len() => break,
-                Ok(_) => return Err(unusable(&path, "the body was written in part")),
+                Ok(_) => return Err(Op::Write.at(&path, "the body was written in part")),
                 Err(e) if e.kind() == Interrupted => continue,
-                Err(e) => return Err(unusable(&path, e)),
+                Err(e) => return Err(Op::Write.at(&path, e)),
             }
         }
         self.named(store, &path, false).map(drop)
@@ -168,7 +168,7 @@ impl HoldLock {
             .try_clone()
             .map(File::from)
             .and_then(|f| f.metadata());
-        let held = held.map_err(|e| unusable(path, e))?;
+        let held = held.map_err(|e| Op::Fstat.at(path, e))?;
         if held.nlink() == 0 {
             return Err(StateError::NotLinked {
                 path: bytes_of(path),
@@ -179,11 +179,15 @@ impl HoldLock {
         };
         let o = match store.open_entry(Entry::Holds, &self.name, how(write)) {
             Ok(o) => o,
-            Err(Stray::State(e)) => return Err(e),
-            Err(Stray::Absent) => return Err(unusable(path, "the held file's name is gone")),
+            // The reference client said a hold it could not reopen as its own state error.
+            Err(Stray::State(e)) => return Err(StateError::Rewrite(Box::new(e))),
+            Err(Stray::Absent) => {
+                let gone = Op::Open.at(path, "the held file's name is gone");
+                return Err(StateError::Rewrite(Box::new(gone)));
+            }
             Err(_) => return Err(other()),
         };
-        let dev = o.file.metadata().map_err(|e| unusable(path, e))?.dev();
+        let dev = o.file.metadata().map_err(|e| Op::Fstat.at(path, e))?.dev();
         if (dev, o.stat.ino) != (held.dev(), held.ino()) {
             return Err(other());
         }
@@ -343,6 +347,29 @@ mod tests {
         );
         std::fs::remove_file(&p).unwrap();
         state_error(lock.rewrite(&store, &hold(0, 1)));
+    }
+
+    /// A hold that cannot be opened for its rewrite is the reference client's own state error
+    /// around the system's error. Skipped as root, who opens a mode-000 file. Mutation: return
+    /// the open's error alone, and the prefix goes.
+    #[test]
+    fn a_hold_that_cannot_be_reopened_is_a_state_error() {
+        if coreslot_sys::fs::real_uid() == 0 {
+            return;
+        }
+        let s = Scratch::new();
+        let store = open(&s);
+        let sec = entered(store.enter(Duration::ZERO));
+        let (name, lock) = ok(sec.publish_hold(&hold(0, 512)));
+        drop(sec);
+        let p = path_of(&s, &name);
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o0)).unwrap();
+        let err = state_error(lock.rewrite(&store, &hold(0, 1))).error();
+        let want = format!(
+            "coreslot state error: open {}: permission denied",
+            p.display()
+        );
+        assert_eq!(err, want);
     }
 
     /// A release closes the hold's lock and removes the hold under its probe lock; a hold

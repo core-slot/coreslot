@@ -7,10 +7,9 @@ use std::io::ErrorKind::NotFound;
 use serde_json::{Map, Value};
 
 use crate::config::Mode;
-use crate::errors::StateError;
+use crate::errors::{Op, StateError};
 use crate::store::Store;
 use crate::store::layout::Entry;
-use crate::store::policy::unusable;
 use crate::store::section::Section;
 
 const MAX_WATCH_MODE_BYTES: usize = 4 << 10;
@@ -34,7 +33,9 @@ impl Section<'_> {
         let name = OsStr::new(Entry::WatchMode.row().name);
         let Some(mode) = mode else {
             return match self.store.root.unlink(name) {
-                Err(e) if e.kind() != NotFound => Err(unusable(&self.store.path.join(name), e)),
+                Err(e) if e.kind() != NotFound => {
+                    Err(Op::Remove.at(&self.store.path.join(name), e))
+                }
                 _ => Ok(()),
             };
         };

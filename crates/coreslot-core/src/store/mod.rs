@@ -30,11 +30,11 @@ use std::path::{Path, PathBuf};
 
 use coreslot_sys::fs::{Dir, FsKind, OpenHow};
 
-use crate::errors::StateError;
+use crate::errors::{Op, StateError};
 use crate::store::layout::{Entry, LAYOUT, read_names};
 use crate::store::policy::{
     DIR_MODE, ENTRY_CLOSED, FILE_MODE, Opened, STATE_DIR_CLOSED, Stray, bytes_of, check, fault,
-    io_error, is_entry_name, is_ignored, stat_of, stat_of_file, unusable,
+    is_entry_name, is_ignored, stat_of, stat_of_file,
 };
 
 /// An opened state directory: the descriptor it was checked on, which every entry below is
@@ -69,7 +69,7 @@ impl Store {
     /// checked. Nothing else is created before `FORMAT` has been read.
     pub fn open(state_dir: &Path) -> Result<Store, StateError> {
         let opened = open_with(state_dir, true, &mut local_filesystem)?;
-        opened.ok_or_else(|| unusable(state_dir, "removed as it was created"))
+        opened.ok_or_else(|| Op::Open.at(state_dir, "removed as it was created"))
     }
 
     /// `open` for a reader that must leave the machine as it found it (`status`, `doctor`, the
@@ -92,8 +92,12 @@ impl Store {
         }
         let name = e.row().name;
         match self.root.mkdir(OsStr::new(name), DIR_MODE) {
-            Err(err) if err.kind() != AlreadyExists => Err(unusable(&self.path.join(name), err)),
-            _ => (self.existing_dir(e)?).ok_or_else(|| unusable(&self.path.join(name), "removed")),
+            Err(err) if err.kind() != AlreadyExists => {
+                Err(Op::Mkdir.at(&self.path.join(name), err))
+            }
+            _ => {
+                (self.existing_dir(e)?).ok_or_else(|| Op::Open.at(&self.path.join(name), "removed"))
+            }
         }
     }
 
@@ -101,17 +105,17 @@ impl Store {
     pub(crate) fn existing_dir(&self, e: Entry) -> Result<Option<Dir>, StateError> {
         let (name, path) = (OsStr::new(e.row().name), self.path.join(e.row().name));
         if !e.row().dir {
-            return Err(unusable(&path, "not a directory of the layout"));
+            return Err(Op::Open.at(&path, "not a directory of the layout"));
         }
         let d = match self.root.subdir(name) {
             Err(err) if err.kind() == NotFound => return Ok(None),
             Err(err) => {
                 let fault = fault(&path, self.root.stat_at(name), true, ENTRY_CLOSED);
-                return Err(fault.unwrap_or_else(|| io_error("open", &path, &err)));
+                return Err(fault.unwrap_or_else(|| Op::Open.at(&path, &err)));
             }
             Ok(d) => d,
         };
-        let st = d.stat().map_err(|err| unusable(&path, err))?;
+        let st = d.stat().map_err(|err| Op::Fstat.at(&path, err))?;
         check(&path, &st, true, ENTRY_CLOSED)?;
         Ok(Some(d))
     }
@@ -144,7 +148,7 @@ impl Store {
             (&self.root, OsStr::new(row.name), self.path.join(row.name))
         } else {
             let path = self.path.join(row.name).join(name);
-            return Err(Stray::State(unusable(&path, "not an entry name")));
+            return Err(Stray::State(Op::Open.at(&path, "not an entry name")));
         };
         let failed = |err| match e.holds_strays() {
             true => Stray::Stray,
@@ -157,7 +161,7 @@ impl Store {
                     return Err(Stray::Exists);
                 }
             }
-            Err(err) if err.kind() != NotFound => return Err(Stray::State(unusable(&path, err))),
+            Err(e) if e.kind() != NotFound => return Err(Stray::State(Op::Lstat.at(&path, e))),
             Err(_) if !how.create_excl => return Err(Stray::Absent),
             Err(_) => {}
         }
@@ -166,10 +170,10 @@ impl Store {
             AlreadyExists => Stray::Exists,
             _ => match fault(&path, dir.stat_at(name), false, ENTRY_CLOSED) {
                 Some(f) => failed(f),
-                None => Stray::State(io_error("open", &path, &err)),
+                None => Stray::State(Op::Open.at(&path, &err)),
             },
         })?;
-        let stat = stat_of_file(&file).map_err(|err| Stray::State(unusable(&path, err)))?;
+        let stat = stat_of_file(&file).map_err(|err| Stray::State(Op::Fstat.at(&path, err)))?;
         check(&path, &stat, false, ENTRY_CLOSED).map_err(failed)?;
         Ok(Opened { file, stat })
     }
@@ -202,7 +206,7 @@ fn local_filesystem(d: &Dir, path: &Path) -> Result<(), StateError> {
             let path = bytes_of(path);
             Err(StateError::RefusedFilesystem { path, kind })
         }
-        Err(e) => Err(unusable(path, e)),
+        Err(e) => Err(Op::Statfs.at(path, e)),
     }
 }
 
@@ -219,7 +223,7 @@ pub(crate) fn open_with(
     }
     let refused = |err| {
         let st = std::fs::symlink_metadata(state_dir).and_then(|m| stat_of(&m));
-        fault(state_dir, st, true, STATE_DIR_CLOSED).unwrap_or_else(|| unusable(state_dir, err))
+        fault(state_dir, st, true, STATE_DIR_CLOSED).unwrap_or_else(|| Op::Open.at(state_dir, err))
     };
     let root = match Dir::open(state_dir) {
         Err(err) if err.kind() == NotFound => {
@@ -228,7 +232,7 @@ pub(crate) fn open_with(
             let base = state_dir.ancestors().find(|a| a.exists());
             let base = base.unwrap_or(Path::new("/"));
             filesystem(
-                &Dir::open(&base.join(".")).map_err(|e| unusable(base, e))?,
+                &Dir::open(&base.join(".")).map_err(|e| Op::Open.at(base, e))?,
                 base,
             )?;
             if !create {
@@ -236,12 +240,12 @@ pub(crate) fn open_with(
             }
             let mut mkdir = std::fs::DirBuilder::new();
             let made = mkdir.recursive(true).mode(DIR_MODE).create(state_dir);
-            made.map_err(|e| unusable(state_dir, e))?;
+            made.map_err(|e| Op::Mkdir.at(state_dir, e))?;
             Dir::open(state_dir).map_err(refused)?
         }
         opened => opened.map_err(refused)?,
     };
-    let st = root.stat().map_err(|e| unusable(state_dir, e))?;
+    let st = root.stat().map_err(|e| Op::Fstat.at(state_dir, e))?;
     check(state_dir, &st, true, STATE_DIR_CLOSED)?;
     filesystem(&root, state_dir)?;
     for row in LAYOUT {
@@ -249,7 +253,7 @@ pub(crate) fn open_with(
         match root.stat_at(name) {
             _ if matches!(row.entry, Entry::Telemetry | Entry::Needs) => {}
             Ok(st) => check(&path, &st, row.dir, ENTRY_CLOSED)?,
-            Err(err) if err.kind() != NotFound => return Err(unusable(&path, err)),
+            Err(err) if err.kind() != NotFound => return Err(Op::Lstat.at(&path, err)),
             Err(_) if create && row.entry == Entry::AdmitLock => {
                 let how = OpenHow {
                     write: false,
@@ -258,7 +262,9 @@ pub(crate) fn open_with(
                     mode: FILE_MODE,
                 };
                 match root.open_at(name, how) {
-                    Err(err) if err.kind() != AlreadyExists => return Err(unusable(&path, err)),
+                    Err(err) if err.kind() != AlreadyExists => {
+                        return Err(Op::Open.at(&path, err));
+                    }
                     _ => {}
                 }
             }

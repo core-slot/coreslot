@@ -13,12 +13,12 @@ use std::sync::atomic::{AtomicU32, Ordering};
 
 use coreslot_sys::fs::{Dir, OpenHow, try_lock_exclusive};
 
-use crate::errors::StateError;
+use crate::errors::{Op, StateError};
 use crate::hooks::point;
 use crate::spec::{Pid, TicketId};
 use crate::store::Store;
 use crate::store::layout::{Entry, MAX_ENTRIES};
-use crate::store::policy::{FILE_MODE, Stray, name_matches, unusable};
+use crate::store::policy::{FILE_MODE, Stray, name_matches};
 use crate::wire::bodies::Ticket;
 use crate::wire::names::{TicketName, next_seq};
 
@@ -116,7 +116,7 @@ fn publish_in(
         match d.open_at(&tmp, create(true)) {
             // A young leftover of an earlier process with this pid: take the next seq.
             Err(e) if e.kind() == AlreadyExists => continue,
-            Err(e) => return Err(unusable(&path.join(&tmp), e)),
+            Err(e) => return Err(Op::Open.at(&path.join(&tmp), e)),
             Ok(w) => {
                 created = Some((tmp, w));
                 break;
@@ -125,25 +125,25 @@ fn publish_in(
     }
     let Some((tmp, w)) = created else {
         let detail = format!("no free temporary name after {MAX_ATTEMPTS} attempts");
-        return Err(unusable(path, detail));
+        return Err(Op::Open.at(path, detail));
     };
-    let failed = |e: std::io::Error| {
+    let failed = |op: Op, e: std::io::Error| {
         let _ = d.unlink(&tmp);
-        unusable(&path.join(&tmp), e)
+        op.at(&path.join(&tmp), e)
     };
     point("publish.after-create");
     let mut kept = None;
     if how == Move::Locked {
-        let ro = d.open_at(&tmp, create(false)).map_err(failed)?;
-        if !try_lock_exclusive(ro.as_fd()).map_err(failed)? {
-            return Err(failed(std::io::Error::other(
-                "locked by another description",
-            )));
+        let ro = d.open_at(&tmp, create(false));
+        let ro = ro.map_err(|e| failed(Op::Open, e))?;
+        if !try_lock_exclusive(ro.as_fd()).map_err(|e| failed(Op::Flock, e))? {
+            let other = std::io::Error::other("locked by another description");
+            return Err(failed(Op::Flock, other));
         }
         kept = Some(ro);
     }
     point("publish.after-lock");
-    (&w).write_all(body).map_err(failed)?;
+    (&w).write_all(body).map_err(|e| failed(Op::Write, e))?;
     drop(w);
     point("publish.after-write");
     point("publish.before-rename");
@@ -157,7 +157,7 @@ fn publish_in(
             let _ = d.unlink(&tmp);
             Ok(Published::Exists)
         }
-        Err(e) => Err(failed(e)),
+        Err(e) => Err(failed(Op::Rename, e)),
     }
 }
 
@@ -183,7 +183,7 @@ impl Store {
     ) -> Result<(TicketName, TicketLock), StateError> {
         let body = t.encode().map_err(|m| {
             let queue = self.path.join(Entry::Queue.row().name);
-            unusable(&queue, format!("the ticket's body is refused: {}", m.0))
+            Op::Write.at(&queue, format!("the ticket's body is refused: {}", m.0))
         })?;
         let pid = own_pid()?;
         let name_of = |seq| {
@@ -200,7 +200,7 @@ impl Store {
         let (name, fd) = self.publish_locked(Entry::Queue, name_of, &body)?;
         let parsed = TicketName::parse(name.as_bytes());
         let name =
-            parsed.ok_or_else(|| unusable(&self.path, "a ticket name that does not parse"))?;
+            parsed.ok_or_else(|| Op::Write.at(&self.path, "a ticket name that does not parse"))?;
         Ok((name, TicketLock { fd }))
     }
 
@@ -217,7 +217,7 @@ impl Store {
             Entry::Cancel | Entry::Start | Entry::Quiet | Entry::NoStop
         ) {
             let detail = "not a directory of requests or marks";
-            return Err(unusable(&self.path.join(e.row().name), detail));
+            return Err(Op::Write.at(&self.path.join(e.row().name), detail));
         }
         let (d, path) = self.dir_with_room(e)?;
         let name = OsString::from(id.format());
@@ -238,17 +238,14 @@ impl Store {
         for _ in 0..MAX_ATTEMPTS {
             let name = OsString::from(name_of(draw(&SEQ)));
             if !dir.row().lock_carrying || !name_matches(dir, name.as_bytes()) {
-                return Err(unusable(
-                    &path.join(&name),
-                    "not a name of a lock-carrying entry",
-                ));
+                return Err(Op::Write.at(&path.join(&name), "not a name of a lock-carrying entry"));
             }
             if let Published::Done(Some(f)) = publish_in(&d, &path, &name, body, Move::Locked)? {
                 return Ok((name, f.into()));
             }
         }
         let detail = format!("no free name after {MAX_ATTEMPTS} attempts");
-        Err(unusable(&path, detail))
+        Err(Op::Write.at(&path, detail))
     }
 
     /// Publishes `body` as the file `e` of the state directory (`gen`, `FORMAT`, `degraded` and
@@ -259,7 +256,9 @@ impl Store {
         let (in_dir, path, name) = match (row.dir, name.is_empty()) {
             (false, true) => (None, self.path.clone(), OsStr::new(row.name)),
             (true, false) => (Some(self.dir(e)?), self.path.join(row.name), name),
-            _ => return Err(unusable(&self.path.join(row.name), "not an entry name")),
+            _ => {
+                return Err(Op::Write.at(&self.path.join(row.name), "not an entry name"));
+            }
         };
         let d = in_dir.as_ref().unwrap_or(&self.root);
         publish_in(d, &path, name, body, Move::Replace).map(|_| ())
@@ -273,12 +272,12 @@ impl Store {
             Ok(o) => o.file,
             Err(Stray::Absent) => return Ok(None),
             Err(Stray::State(err)) => return Err(err),
-            Err(_) => return Err(unusable(&path, "not a file of the layout")),
+            Err(_) => return Err(Op::Open.at(&path, "not a file of the layout")),
         };
         let mut body = Vec::new();
         let limit = u64::try_from(limit).unwrap_or(u64::MAX).saturating_add(1);
         let read = (&mut f).take(limit).read_to_end(&mut body);
-        read.map_err(|err| unusable(&path, err))?;
+        read.map_err(|err| Op::Read.at(&path, err))?;
         Ok(Some(body))
     }
 }

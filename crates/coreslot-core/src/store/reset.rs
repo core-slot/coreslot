@@ -9,11 +9,11 @@ use std::time::Duration;
 
 use coreslot_sys::fs::{Dir, Kind, OpenHow};
 
-use crate::errors::StateError;
+use crate::errors::{Op, StateError};
 use crate::store::Store;
 use crate::store::holds::probe;
 use crate::store::layout::{Entry, LAYOUT, MAX_ENTRIES, read_names};
-use crate::store::policy::{FILE_MODE, Stray, name_matches, unusable};
+use crate::store::policy::{FILE_MODE, Stray, name_matches};
 use crate::store::section::Busy;
 
 /// How long a reset waits for the section.
@@ -55,7 +55,7 @@ impl Store {
             Err(Busy::Held) => return Err(ResetRefused::SectionHeld),
             Err(Busy::State(e)) => return Err(State(e)),
             Err(Busy::OtherFormat(_)) => {
-                return Err(State(unusable(&self.path, "FORMAT read on entry")));
+                return Err(State(Op::Read.at(&self.path, "FORMAT read on entry")));
             }
         };
         let mut listed = Vec::new();
@@ -117,7 +117,7 @@ impl ResetOutcome {
         match remove_tree(d, name, depth) {
             Ok(true) => self.removed += 1,
             Ok(false) => {}
-            Err(e) => self.left.push(unusable(&path.join(name), e)),
+            Err(e) => self.left.push(Op::Remove.at(&path.join(name), e)),
         }
     }
 }

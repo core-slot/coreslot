@@ -10,12 +10,12 @@ use std::path::Path;
 
 use coreslot_sys::fs::{Dir, OpenHow};
 
-use crate::errors::StateError;
+use crate::errors::{Op, StateError};
 use crate::spec::{HoldName, TicketId};
 use crate::store::Store;
 use crate::store::layout::{Entry, LAYOUT, MAX_ENTRIES, PerJob, read_names};
 use crate::store::policy::{
-    ENTRY_CLOSED, FILE_MODE, Stray, bytes_of, check, is_tmp_name, name_matches, unusable,
+    ENTRY_CLOSED, FILE_MODE, Stray, bytes_of, check, is_tmp_name, name_matches,
 };
 use crate::store::section::Section;
 use crate::wire::files::Order;
@@ -144,7 +144,7 @@ impl Store {
             let limit = u64::try_from(MAX_BODY_BYTES).unwrap_or(u64::MAX);
             let path = self.path.join(Entry::Order.row().name).join(&name);
             let got = f.take(limit.saturating_add(1)).read_to_end(&mut body);
-            got.map_err(|e| unusable(&path, e))?;
+            got.map_err(|e| Op::Read.at(&path, e))?;
             match Order::decode(&body).ok().map(|o| u64::try_from(o.order_ns)) {
                 Some(Ok(key)) => orders.push((id, key)),
                 _ => ignored += 1,
@@ -183,10 +183,11 @@ impl Section<'_> {
             let (path, entries) = (bytes_of(&path), names.len());
             return Err(StateError::Full { path, entries });
         }
-        let order_ns = i64::try_from(order_ns).map_err(|_| unusable(&path, "above 2^63 - 1"))?;
+        let order_ns =
+            i64::try_from(order_ns).map_err(|_| Op::Write.at(&path, "above 2^63 - 1"))?;
         let body = Order { order_ns }
             .encode()
-            .map_err(|m| unusable(&path, m.0))?;
+            .map_err(|m| Op::Write.at(&path, m.0))?;
         self.store.replace(Entry::Order, &name, &body)
     }
 }
