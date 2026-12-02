@@ -3,14 +3,15 @@
 package conformance
 
 import (
+	"cmp"
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
-	"github.com/core-slot/coreslot/internal/runstats"
 	"github.com/core-slot/coreslot/internal/store"
 )
 
@@ -102,9 +103,23 @@ func TestStoppedAttemptLogged(t *testing.T) {
 	if got := strings.Join(lines, " "); got != "0/0 137/1 0/0" {
 		t.Errorf("B's run-log lines (exit/stops) %q, want \"0/0 137/1 0/0\"", got)
 	}
-	if w := runstats.Window(runs, "B", runstats.WindowRuns); len(w) != 2 || w[1].Exit != 0 {
+	if w := window(runs, "B", 20); len(w) != 2 || w[1].Exit != 0 {
 		t.Errorf("B's window %+v, want the seeded run and the completed attempt", w)
 	}
+}
+
+// window is the last n runs of label by time, oldest first, that say what the label needs:
+// labelled, not run without the budget, not stopped. It is the window coreslot learns a label's
+// need from, 20 runs long.
+func window(runs []store.RunRecord, label string, n int) []store.RunRecord {
+	var rs []store.RunRecord
+	for _, r := range runs {
+		if r.Label == label && r.Label != "" && r.FailOpen == "" && r.Stops == 0 {
+			rs = append(rs, r)
+		}
+	}
+	slices.SortStableFunc(rs, func(a, b store.RunRecord) int { return cmp.Compare(a.TimeNS, b.TimeNS) })
+	return rs[max(len(rs)-n, 0):]
 }
 
 // After the third stop the run gives up with the refusal code, the marker line first, and
