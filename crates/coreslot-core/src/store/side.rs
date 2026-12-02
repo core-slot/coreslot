@@ -4,7 +4,6 @@
 
 use std::collections::HashSet;
 use std::ffi::OsString;
-use std::io::Read;
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 
@@ -118,7 +117,11 @@ impl Store {
     /// strays and malformed bodies. An override whose ticket is gone is listed; it orders nothing.
     pub fn orders(&self) -> Result<(Vec<(TicketId, u64)>, usize), StateError> {
         let (mut orders, mut ignored) = (Vec::new(), 0);
-        let mut names = self.names(Entry::Order)?;
+        let Some(d) = self.existing_dir(Entry::Order)? else {
+            return Ok((orders, ignored));
+        };
+        let dir = self.path.join(Entry::Order.row().name);
+        let mut names = read_names(&d, &dir)?;
         names.sort();
         let read = || OpenHow {
             write: false,
@@ -131,8 +134,8 @@ impl Store {
                 ignored += usize::from(!is_tmp_name(name.as_bytes()));
                 continue;
             };
-            let f = match self.open_entry(Entry::Order, &name, read()) {
-                Ok(o) => o.file,
+            let mut o = match self.open_in(&d, Entry::Order, &name, read()) {
+                Ok(o) => o,
                 Err(Stray::State(e)) => return Err(e),
                 Err(Stray::Stray) => {
                     ignored += 1;
@@ -140,11 +143,8 @@ impl Store {
                 }
                 Err(_) => continue,
             };
-            let mut body = Vec::new();
-            let limit = u64::try_from(MAX_BODY_BYTES).unwrap_or(u64::MAX);
-            let path = self.path.join(Entry::Order.row().name).join(&name);
-            let got = f.take(limit.saturating_add(1)).read_to_end(&mut body);
-            got.map_err(|e| Op::Read.at(&path, e))?;
+            let body = o.read_body(MAX_BODY_BYTES);
+            let body = body.map_err(|e| Op::Read.at(&dir.join(&name), e))?;
             match Order::decode(&body).ok().map(|o| u64::try_from(o.order_ns)) {
                 Some(Ok(key)) => orders.push((id, key)),
                 _ => ignored += 1,
