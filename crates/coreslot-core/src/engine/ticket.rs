@@ -155,7 +155,7 @@ impl<'e> Ticket<'e> {
         if !forced && !cancelled && now.mono < self.next_election {
             return Ok(Step::Waiting(self.waiting()));
         }
-        let obs = self.observer(&snap, forced, None, now.wall);
+        let obs = observer(&snap, self.name.id, &self.request, forced, None);
         let (d, history) = decide(&snap, &obs, std::mem::take(&mut self.history));
         self.history = history;
         let head = !forced && self.history.position() == 1;
@@ -256,17 +256,8 @@ impl<'e> Ticket<'e> {
             snap.live = live;
         }
         let watch = self.engine.store().read_watch();
-        let mut obs = self.observer(&snap, forced, Some(&watch), clock.wall);
-        let (mut d, mut h) = decide(&snap, &obs, self.history.clone());
-        let confirms = matches!(
-            d,
-            Decision::Admit(How::Turn | How::Duration | How::OutOfTurn)
-        );
-        if let (true, Some(m)) = (confirms, &snap.mem) {
-            let need = obs.request.need;
-            obs.confirm = confirm_room(sampler, &snap.live, need, m.reserve, clock.wall, m.total);
-            (d, h) = decide(&snap, &obs, self.history.clone());
-        }
+        let mut obs = observer(&snap, self.name.id, &self.request, forced, Some(&watch));
+        let (d, h) = decide_confirmed(&snap, &mut obs, &self.history, sampler);
         self.history = h;
         match d {
             Decision::Cancelled => Err(self.cancelled(Some(sec))),
@@ -288,49 +279,6 @@ impl<'e> Ticket<'e> {
         snap.cancel_requests.retain(|c| *c != id || cancelled);
         let forced = requested(st, Entry::Start, &id).map_err(Refusal::Strict)?;
         Ok((snap, forced))
-    }
-
-    /// What `decide` reads besides the snapshot. Outside the section (`watch` is `None`) only
-    /// the election is acted on, so the gate, the calm and the pressure are read inside alone.
-    fn observer(
-        &self,
-        snap: &Snapshot,
-        forced: bool,
-        watch: Option<&WatchState>,
-        now: WallNs,
-    ) -> Observer {
-        let req = &self.request;
-        let (gate, calm, pressure) = match watch {
-            None => (Gate::Go { record_admit: None }, Duration::ZERO, None),
-            Some(w) => {
-                let mem = snap.mem.as_ref();
-                let room = mem.and_then(|m| if req.real_memory { m.real_room } else { m.room });
-                let path = match () {
-                    () if forced => AdmissionPath::Forced,
-                    () if snap.live.is_empty() => AdmissionPath::Idle,
-                    () if req.restart => AdmissionPath::Restart {
-                        need: req.need,
-                        room,
-                    },
-                    () => AdmissionPath::Head,
-                };
-                (
-                    machine_gate(path, w, now),
-                    calm_left(w, now),
-                    pressure_normal(),
-                )
-            }
-        };
-        Observer {
-            me: self.name.id,
-            request: req.clone(),
-            forced,
-            confirm: Confirm::NotChecked,
-            gate,
-            pressure_normal: pressure,
-            calm_left: calm,
-            in_section: watch.is_some(),
-        }
     }
 
     /// Step 7 (PROTOCOL.md section 12.1): the start recorded for spacing when the gate asks it,
@@ -508,6 +456,74 @@ fn after(t: MonoNs, d: Duration) -> MonoNs {
 
 fn since(now: MonoNs, then: MonoNs) -> Duration {
     Duration::from_nanos(now.0.saturating_sub(then.0))
+}
+
+/// What `decide` reads besides the snapshot for the waiter `me` asking `req`, at the snapshot's
+/// clock. Without `watch` (outside the section) only the election is acted on, so the gate, the
+/// calm and the pressure are read with it alone.
+pub fn observer(
+    snap: &Snapshot,
+    me: TicketId,
+    req: &Request,
+    forced: bool,
+    watch: Option<&WatchState>,
+) -> Observer {
+    let now = snap.now.wall;
+    let (gate, calm, pressure) = match watch {
+        None => (Gate::Go { record_admit: None }, Duration::ZERO, None),
+        Some(w) => {
+            let mem = snap.mem.as_ref();
+            let room = mem.and_then(|m| if req.real_memory { m.real_room } else { m.room });
+            let path = match () {
+                () if forced => AdmissionPath::Forced,
+                () if snap.live.is_empty() => AdmissionPath::Idle,
+                () if req.restart => AdmissionPath::Restart {
+                    need: req.need,
+                    room,
+                },
+                () => AdmissionPath::Head,
+            };
+            (
+                machine_gate(path, w, now),
+                calm_left(w, now),
+                pressure_normal(),
+            )
+        }
+    };
+    Observer {
+        me,
+        request: req.clone(),
+        forced,
+        confirm: Confirm::NotChecked,
+        gate,
+        pressure_normal: pressure,
+        calm_left: calm,
+        in_section: watch.is_some(),
+    }
+}
+
+/// The decision for `obs` on `snap` after `history`, with the room confirmed only where the
+/// reference client measures it: once it would admit by turn, by duration or out of turn, with
+/// the memory read. The confirmation is left in `obs`.
+pub fn decide_confirmed(
+    snap: &Snapshot,
+    obs: &mut Observer,
+    history: &History,
+    sampler: &mut Sampler,
+) -> (Decision, History) {
+    let (d, h) = decide(snap, obs, history.clone());
+    let confirms = matches!(
+        d,
+        Decision::Admit(How::Turn | How::Duration | How::OutOfTurn)
+    );
+    match (confirms, &snap.mem) {
+        (true, Some(m)) => {
+            let (need, now) = (obs.request.need, snap.now.wall);
+            obs.confirm = confirm_room(sampler, &snap.live, need, m.reserve, now, m.total);
+            decide(snap, obs, history.clone())
+        }
+        _ => (d, h),
+    }
 }
 
 /// Whether the kernel's memory pressure level is normal: the test hook's reading `PressureLevel`
