@@ -5,7 +5,6 @@
     clippy::cast_possible_truncation,
     clippy::cast_sign_loss
 )]
-#![allow(unused_variables)]
 
 pub mod degraded;
 pub mod format;
@@ -24,30 +23,248 @@ pub mod trim;
 pub mod watch;
 pub mod watchmode;
 
-use std::ffi::OsStr;
-use std::path::Path;
+use std::ffi::{OsStr, OsString};
+use std::io::ErrorKind::{AlreadyExists, NotFound};
+use std::os::unix::fs::DirBuilderExt;
+use std::path::{Path, PathBuf};
 
-use coreslot_sys::fs::{Dir, OpenHow};
+use coreslot_sys::fs::{Dir, FsKind, OpenHow};
 
 use crate::errors::StateError;
-use crate::store::layout::Entry;
-use crate::store::policy::{Opened, Stray};
+use crate::store::layout::{Entry, LAYOUT, read_names};
+use crate::store::policy::{
+    DIR_MODE, ENTRY_CLOSED, FILE_MODE, Opened, STATE_DIR_CLOSED, Stray, bytes_of, check, fault,
+    is_entry_name, is_ignored, stat_of, stat_of_file, unusable,
+};
 
-pub struct Store {}
+/// An opened state directory: the descriptor it was checked on, which every entry below is
+/// reached through.
+pub struct Store {
+    root: Dir,
+    path: PathBuf,
+}
 
-pub struct Ignored {}
+/// The entries ignored in each directory `status` reports: names outside the directory's
+/// grammar and strays. A stray mark is not counted.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Ignored {
+    pub queue: usize,
+    pub holds: usize,
+    pub cancel: usize,
+    pub start: usize,
+    pub order: usize,
+}
 
 impl Store {
+    /// The state directory must be the user's own with no permission bit for group or others.
+    /// It stops another local user from reading the run log and telemetry and from holding the
+    /// admission lock or a hold through a read-only descriptor; its anchor is the directory's
+    /// owner and mode on the descriptor held open here, which that user cannot move because only
+    /// the owner or the superuser can change them.
+    ///
+    /// The path must be absolute. Before anything is created, the nearest existing ancestor must
+    /// be on a host-local filesystem; missing directories are created with mode 0700, and
+    /// `admit.lock`, the same in every format, with mode 0600. Every existing entry of the
+    /// layout is checked but `telemetry/`, which a recorder checks, and `needs.toml`, never
+    /// checked. Nothing else is created before `FORMAT` has been read.
     pub fn open(state_dir: &Path) -> Result<Store, StateError> {
-        todo!()
+        let opened = open_with(state_dir, true, &mut local_filesystem)?;
+        opened.ok_or_else(|| unusable(state_dir, "removed as it was created"))
     }
+
+    /// `open` for a reader that must leave the machine as it found it (`status`, `doctor`, the
+    /// verbs that only read, the nested-run check): the same checks on whatever exists, and
+    /// nothing created, not even the state directory or `admit.lock`. `None` is a machine where
+    /// nothing has run: no state directory, which is no error.
+    pub fn open_read_only(state_dir: &Path) -> Result<Option<Store>, StateError> {
+        open_with(state_dir, false, &mut local_filesystem)
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// The directory `e`, created with mode 0700 when absent: only by a client that has read a
+    /// `FORMAT` it understands.
     pub fn dir(&self, e: Entry) -> Result<Dir, StateError> {
-        todo!()
+        if let Some(d) = self.existing_dir(e)? {
+            return Ok(d);
+        }
+        let name = e.row().name;
+        match self.root.mkdir(OsStr::new(name), DIR_MODE) {
+            Err(err) if err.kind() != AlreadyExists => Err(unusable(&self.path.join(name), err)),
+            _ => (self.existing_dir(e)?).ok_or_else(|| unusable(&self.path.join(name), "removed")),
+        }
     }
-    pub fn open_entry(&self, e: Entry, name: &OsStr, how: OpenHow) -> Result<Opened, Stray> {
-        todo!()
+
+    /// The directory `e`, checked on the descriptor opened; `None` when it does not exist.
+    pub(crate) fn existing_dir(&self, e: Entry) -> Result<Option<Dir>, StateError> {
+        let (name, path) = (OsStr::new(e.row().name), self.path.join(e.row().name));
+        if !e.row().dir {
+            return Err(unusable(&path, "not a directory of the layout"));
+        }
+        let d = match self.root.subdir(name) {
+            Err(err) if err.kind() == NotFound => return Ok(None),
+            Err(err) => {
+                let fault = fault(&path, self.root.stat_at(name), true, ENTRY_CLOSED);
+                return Err(fault.unwrap_or_else(|| unusable(&path, err)));
+            }
+            Ok(d) => d,
+        };
+        let st = d.stat().map_err(|err| unusable(&path, err))?;
+        check(&path, &st, true, ENTRY_CLOSED)?;
+        Ok(Some(d))
     }
+
+    /// The names in the directory `e`, none when it is absent; more than `MAX_ENTRIES` is a
+    /// state error.
+    pub fn names(&self, e: Entry) -> Result<Vec<OsString>, StateError> {
+        match self.existing_dir(e)? {
+            Some(d) => read_names(&d, &self.path.join(e.row().name)),
+            None => Ok(Vec::new()),
+        }
+    }
+
+    /// Opens the entry `name` of the directory `e`, or with an empty `name` the file `e`,
+    /// checked before it is opened and again on what was opened. A file is created with mode
+    /// 0600 whatever `how` says. In a directory named for jobs an entry that fails the checks
+    /// is a stray, never opened; anywhere else it is a state error.
+    pub fn open_entry(&self, e: Entry, name: &OsStr, mut how: OpenHow) -> Result<Opened, Stray> {
+        let row = e.row();
+        how.mode = FILE_MODE;
+        let in_dir;
+        let (dir, name, path) = if row.dir && is_entry_name(name) {
+            let found = match how.create_excl {
+                true => self.dir(e).map(Some),
+                false => self.existing_dir(e),
+            };
+            in_dir = found.map_err(Stray::State)?.ok_or(Stray::Absent)?;
+            (&in_dir, name, self.path.join(row.name).join(name))
+        } else if !row.dir && name.is_empty() {
+            (&self.root, OsStr::new(row.name), self.path.join(row.name))
+        } else {
+            let path = self.path.join(row.name).join(name);
+            return Err(Stray::State(unusable(&path, "not an entry name")));
+        };
+        let failed = |err| match e.holds_strays() {
+            true => Stray::Stray,
+            false => Stray::State(err),
+        };
+        match dir.stat_at(name) {
+            Ok(st) => {
+                check(&path, &st, false, ENTRY_CLOSED).map_err(failed)?;
+                if how.create_excl {
+                    return Err(Stray::Exists);
+                }
+            }
+            Err(err) if err.kind() != NotFound => return Err(Stray::State(unusable(&path, err))),
+            Err(_) if !how.create_excl => return Err(Stray::Absent),
+            Err(_) => {}
+        }
+        let file = dir.open_at(name, how).map_err(|err| match err.kind() {
+            NotFound => Stray::Absent,
+            AlreadyExists => Stray::Exists,
+            _ => match fault(&path, dir.stat_at(name), false, ENTRY_CLOSED) {
+                Some(f) => failed(f),
+                None => Stray::State(unusable(&path, err)),
+            },
+        })?;
+        let stat = stat_of_file(&file).map_err(|err| Stray::State(unusable(&path, err)))?;
+        check(&path, &stat, false, ENTRY_CLOSED).map_err(failed)?;
+        Ok(Opened { file, stat })
+    }
+
+    /// The entries ignored per directory. One that cannot be listed counts none: the listing
+    /// that reads it reports the state error.
     pub fn count_ignored(&self) -> Ignored {
-        todo!()
+        let mut ignored = Ignored::default();
+        for (e, n) in [
+            (Entry::Queue, &mut ignored.queue),
+            (Entry::Holds, &mut ignored.holds),
+            (Entry::Cancel, &mut ignored.cancel),
+            (Entry::Start, &mut ignored.start),
+            (Entry::Order, &mut ignored.order),
+        ] {
+            let Ok(Some(d)) = self.existing_dir(e) else {
+                continue;
+            };
+            let names = read_names(&d, &self.path.join(e.row().name)).unwrap_or_default();
+            *n = names.iter().filter(|n| is_ignored(&d, e, n)).count();
+        }
+        ignored
     }
+}
+
+fn local_filesystem(d: &Dir, path: &Path) -> Result<(), StateError> {
+    match d.fs_kind() {
+        Ok(FsKind::Local) => Ok(()),
+        Ok(FsKind::Refused(kind)) => {
+            let path = bytes_of(path);
+            Err(StateError::RefusedFilesystem { path, kind })
+        }
+        Err(e) => Err(unusable(path, e)),
+    }
+}
+
+/// `Store::open` when `create`, else `Store::open_read_only`, with the filesystem check passed
+/// in so that a test can see what it is asked.
+pub(crate) fn open_with(
+    state_dir: &Path,
+    create: bool,
+    filesystem: &mut dyn FnMut(&Dir, &Path) -> Result<(), StateError>,
+) -> Result<Option<Store>, StateError> {
+    if !state_dir.is_absolute() {
+        let (what, path) = ("state directory ", bytes_of(state_dir));
+        return Err(StateError::NotAbsolute { what, path });
+    }
+    let refused = |err| {
+        let st = std::fs::symlink_metadata(state_dir).and_then(|m| stat_of(&m));
+        fault(state_dir, st, true, STATE_DIR_CLOSED).unwrap_or_else(|| unusable(state_dir, err))
+    };
+    let root = match Dir::open(state_dir) {
+        Err(err) if err.kind() == NotFound => {
+            // The ancestors are not checked: the policy starts at the state directory. `.`
+            // resolves one that is a symlink, as macOS's /tmp is.
+            let base = state_dir.ancestors().find(|a| a.exists());
+            let base = base.unwrap_or(Path::new("/"));
+            filesystem(
+                &Dir::open(&base.join(".")).map_err(|e| unusable(base, e))?,
+                base,
+            )?;
+            if !create {
+                return Ok(None);
+            }
+            let mut mkdir = std::fs::DirBuilder::new();
+            let made = mkdir.recursive(true).mode(DIR_MODE).create(state_dir);
+            made.map_err(|e| unusable(state_dir, e))?;
+            Dir::open(state_dir).map_err(refused)?
+        }
+        opened => opened.map_err(refused)?,
+    };
+    let st = root.stat().map_err(|e| unusable(state_dir, e))?;
+    check(state_dir, &st, true, STATE_DIR_CLOSED)?;
+    filesystem(&root, state_dir)?;
+    for row in LAYOUT {
+        let (name, path) = (OsStr::new(row.name), state_dir.join(row.name));
+        match root.stat_at(name) {
+            _ if matches!(row.entry, Entry::Telemetry | Entry::Needs) => {}
+            Ok(st) => check(&path, &st, row.dir, ENTRY_CLOSED)?,
+            Err(err) if err.kind() != NotFound => return Err(unusable(&path, err)),
+            Err(_) if create && row.entry == Entry::AdmitLock => {
+                let how = OpenHow {
+                    write: false,
+                    create_excl: true,
+                    append: false,
+                    mode: FILE_MODE,
+                };
+                match root.open_at(name, how) {
+                    Err(err) if err.kind() != AlreadyExists => return Err(unusable(&path, err)),
+                    _ => {}
+                }
+            }
+            Err(_) => {}
+        }
+    }
+    let path = state_dir.to_path_buf();
+    Ok(Some(Store { root, path }))
 }

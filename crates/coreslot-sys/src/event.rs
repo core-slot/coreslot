@@ -312,20 +312,29 @@ mod tests {
     use std::process::Command;
     use std::time::Instant;
 
+    /// The k-th event comes no earlier than k periods after arming, and events keep coming for
+    /// the whole second. A wake late by more than a period folds the expirations it missed into
+    /// one event, as Go's ticker drops ticks for a slow reader, so a count has no lower bound.
     #[test]
-    fn a_100_ms_timer_fires_9_to_11_times_in_a_second() {
+    fn a_100_ms_timer_keeps_its_schedule_for_a_second() {
+        let (period, slack) = (Duration::from_millis(100), Duration::from_millis(5));
         let mut events = EventLoop::new(&[]).unwrap();
-        events.arm_timer(Duration::from_millis(100)).unwrap();
         let start = Instant::now();
-        let mut n = 0;
+        events.arm_timer(period).unwrap();
+        let mut at = Vec::new();
         while let Some(left) = Duration::from_secs(1).checked_sub(start.elapsed()) {
             match events.wait(Some(left)).unwrap() {
-                Some(Event::Timer) => n += 1,
+                Some(Event::Timer) => at.push(start.elapsed()),
                 None => {}
                 Some(_) => panic!("an event that is not the timer"),
             }
         }
-        assert!((9..=11).contains(&n), "{n} timer events in a second");
+        for (k, t) in (1..).zip(&at) {
+            assert!(*t + slack >= period * k, "event {k} early: {at:?}");
+        }
+        let last = at.last().copied().unwrap_or_default();
+        assert!(last > period * 8, "the timer stopped: {at:?}");
+        assert!(at.len() <= 11, "too many events: {at:?}");
     }
 
     /// A child that exits while watched, and one already exited (a zombie) when the watch starts.
