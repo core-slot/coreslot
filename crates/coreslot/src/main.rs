@@ -48,8 +48,8 @@ fn dispatch(command: Command, io: &mut Io) -> ExitStatus {
         Command::Stop(_) => "stop",
         Command::Watch(_) => "watch",
         Command::Doctor(_) => "doctor",
-        Command::Stats(_) => "stats",
-        Command::Report(_) => "report",
+        Command::Stats(opts) => return cmd::stats::run(&opts, io),
+        Command::Report(opts) => return cmd::report::run(&opts, io),
     };
     let said = io.err(&format!("coreslot: {name}: this command is not built yet"));
     said.map_or_else(|s| s, |()| ExitStatus::Internal)
