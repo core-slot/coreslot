@@ -1,10 +1,10 @@
 //! The process table and per-process usage on Linux, from `/proc` read as bytes: a process whose
 //! name is not UTF-8 still counts.
 
+use std::ffi::OsStr;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::MetadataExt;
 
 use crate::proc::{ProcEntry, ProcUsage};
 
@@ -23,13 +23,14 @@ impl ProcTable {
         Self::default()
     }
 
-    /// Lists every process of `/proc`: its parent, its owner, its start time in ns since the epoch
-    /// (its ticks after boot plus `btime` of `/proc/stat`) and its name. A process that ends
-    /// between the listing and the read of its `stat` is left out, never listed with zeros.
+    /// Lists every process of `/proc`: its parent, its start time in ns since the epoch (its ticks
+    /// after boot plus `btime` of `/proc/stat`) and its name. A process that ends between the
+    /// listing and the read of its `stat` is left out, never listed with zeros.
     pub fn refresh(&mut self) -> io::Result<&[ProcEntry]> {
         self.entries.clear();
-        read_into(File::open("/proc/stat")?, &mut self.buf)?;
-        let btime = boot_time(&self.buf).ok_or_else(|| invalid("/proc/stat: no btime"))?;
+        let len = read_into(File::open("/proc/stat")?, &mut self.buf)?;
+        let btime = boot_time(self.buf.get(..len).unwrap_or_default())
+            .ok_or_else(|| invalid("/proc/stat: no btime"))?;
         for ent in fs::read_dir("/proc")? {
             let Some(pid) = parse_num::<i32>(ent?.file_name().as_bytes()) else {
                 continue;
@@ -41,13 +42,15 @@ impl ProcTable {
         Ok(&self.entries)
     }
 
-    /// One process's entry, or None when its `stat` cannot be read or parsed. Its owner is the
-    /// owner of its `/proc` files: the effective uid, or root for a process that is not dumpable.
+    /// One process's entry, or None when its `stat` cannot be read or parsed. Its path is written
+    /// on the stack: "/proc/", at most 11 bytes of pid and "/stat" fit in 24.
     fn entry(&mut self, pid: i32, btime: i64) -> Option<ProcEntry> {
-        let file = File::open(format!("/proc/{pid}/stat")).ok()?;
-        let uid = file.metadata().ok()?.uid();
-        read_into(file, &mut self.buf).ok()?;
-        let stat = parse_stat(&self.buf)?;
+        let mut path = io::Cursor::new([0u8; 24]);
+        write!(path, "/proc/{pid}/stat").ok()?;
+        let end = usize::try_from(path.position()).ok()?;
+        let path = OsStr::from_bytes(path.get_ref().get(..end)?);
+        let len = read_into(File::open(path).ok()?, &mut self.buf).ok()?;
+        let stat = parse_stat(self.buf.get(..len)?)?;
         let after_boot = i64::try_from(stat.start_ticks.checked_mul(NS_PER_TICK)?).ok()?;
         let start_ns = btime.checked_mul(1_000_000_000)?.checked_add(after_boot)?;
         let mut name = [0u8; 32];
@@ -58,7 +61,6 @@ impl ProcTable {
         Some(ProcEntry {
             pid,
             ppid: stat.ppid,
-            uid,
             start_ns,
             name,
             name_len,
@@ -191,10 +193,22 @@ pub(crate) fn invalid(what: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, what)
 }
 
-/// Reads all of `file` into `buf`, which keeps its capacity from one read to the next.
-fn read_into(mut file: File, buf: &mut Vec<u8>) -> io::Result<()> {
-    buf.clear();
-    file.read_to_end(buf).map(drop)
+/// Reads all of `file` into the front of `buf` and returns its length. `buf` is kept whole from
+/// one file to the next and doubles when a file fills it, so a file that fits takes one read and
+/// the read that finds its end. There is no size hint, which would cost a `statx` and an `lseek`.
+fn read_into(mut file: File, buf: &mut Vec<u8>) -> io::Result<usize> {
+    let mut len = 0;
+    loop {
+        if len == buf.len() {
+            buf.resize(len.saturating_mul(2).max(1024), 0);
+        }
+        match file.read(buf.get_mut(len..).unwrap_or_default()) {
+            Ok(0) => return Ok(len),
+            Ok(n) => len += n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -300,6 +314,46 @@ mod tests {
         let parent = i32::try_from(std::os::unix::process::parent_id()).expect("a pid");
         assert_eq!(my_parent, Some(parent));
         assert!(init, "pid 1, root's process, is not listed");
+    }
+
+    // A file longer than the buffer is read whole, then a short one into the same buffer reads its
+    // own length; two listings read this process and its parent as a whole read of each `stat`
+    // does, field by field. Mutations: stop at the first read, and the long file is cut at 1024
+    // bytes; return the buffer's length, not the bytes read, and the short one reads 4096.
+    #[test]
+    fn the_listing_reads_each_stat_whole() {
+        let path = std::env::temp_dir().join(format!("coreslot-sys-read-{}", std::process::id()));
+        let long: Vec<u8> = (0..3000u32).map(|i| b'a' + (i % 26) as u8).collect();
+        let mut buf = Vec::new();
+        let mut read = |text: &[u8]| {
+            fs::write(&path, text).expect("writes");
+            let len = read_into(File::open(&path).expect("opens"), &mut buf).expect("reads");
+            buf.get(..len).map(<[u8]>::to_vec)
+        };
+        let got = (read(&long), read(b"short\n"));
+        let _ = fs::remove_file(&path);
+        assert_eq!(got, (Some(long), Some(b"short\n".to_vec())));
+        let btime = boot_time(&fs::read("/proc/stat").expect("reads")).expect("a btime");
+        let want = |pid: i32| {
+            let text = fs::read(format!("/proc/{pid}/stat")).expect("reads");
+            let s = parse_stat(&text).expect("parses");
+            let after = i64::try_from(s.start_ticks * NS_PER_TICK).expect("fits");
+            let name: Vec<u8> = s.name.iter().take(32).copied().collect();
+            Some((s.ppid, btime * 1_000_000_000 + after, name))
+        };
+        let me = i32::try_from(std::process::id()).expect("a pid");
+        let parent = i32::try_from(std::os::unix::process::parent_id()).expect("a pid");
+        let mut table = ProcTable::new();
+        for _ in 0..2 {
+            let listed = table.refresh().expect("lists");
+            for pid in [me, parent] {
+                let got = listed.iter().find(|e| e.pid == pid).map(|e| {
+                    let name = e.name.get(..usize::from(e.name_len)).expect("in bounds");
+                    (e.ppid, e.start_ns, name.to_vec())
+                });
+                assert_eq!(got, want(pid), "pid {pid}");
+            }
+        }
     }
 
     const TOUCH: &str = "CORESLOT_SYS_TEST_TOUCH";

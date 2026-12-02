@@ -217,8 +217,7 @@ impl<'a> Tick<'a> {
             self.tail.push(m);
             self.m.peak.readings.push(m);
         }
-        self.body.container |=
-            !self.body.container && self.sampler.container_client(again(&self.root));
+        self.body.container |= !self.body.container && self.sampler.container_client();
         if !self.listings.is_multiple_of(2) {
             return;
         }
@@ -229,10 +228,10 @@ impl<'a> Tick<'a> {
         // A child born and reaped between two ticks leaves no time a tick sees: a tree that keeps
         // making processes never counts as quiet.
         let active = read.is_none() || fresh;
-        let (sampler, root, client) = (&mut self.sampler, &self.root, self.body.container);
-        let no_cpu_s = self.no_cpu.add(d, active, || {
-            client && sampler.container_client(again(root))
-        });
+        let (sampler, client) = (&self.sampler, self.body.container);
+        let no_cpu_s = self
+            .no_cpu
+            .add(d, active, || client && sampler.container_client());
         let store = self.a.engine.store();
         let trim = match self.a.need > Mib(0) {
             true => store.read_trim().ok().and_then(|t| t.get(self.a.name)),
