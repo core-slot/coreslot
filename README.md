@@ -233,15 +233,18 @@ which needs swap. Linux is experimental and its defaults are not calibrated.
 ## Install
 
 Download the archive for your system from the
-[releases page](https://github.com/core-slot/coreslot/releases): macOS on Apple silicon, or Linux on
-x86_64 or arm64 (static binaries). Each release carries `checksums.txt` and a build-provenance
+[releases page](https://github.com/core-slot/coreslot/releases): `coreslot_<version>_darwin_arm64.tar.gz`
+for macOS on Apple silicon, `coreslot_<version>_linux_amd64.tar.gz` or
+`coreslot_<version>_linux_arm64.tar.gz` for Linux on x86_64 or arm64 (static musl binaries). Each
+holds the `coreslot` binary, `LICENSE`, `README.md`, `PROTOCOL.md`, `CHANGELOG.md` and
+`THIRD_PARTY_LICENSES.md`. Each release carries `checksums.txt` and a build-provenance
 attestation for every archive; check both before you extract it:
 
 ```sh
 shasum -a 256 -c checksums.txt --ignore-missing
-gh attestation verify <archive> --repo core-slot/coreslot \
+gh attestation verify coreslot_<version>_darwin_arm64.tar.gz --repo core-slot/coreslot \
   --signer-workflow core-slot/coreslot/.github/workflows/release.yml --source-ref refs/tags/v<version>
-tar -xzf <archive>
+tar -xzf coreslot_<version>_darwin_arm64.tar.gz
 ```
 
 Or build it from a checkout with the Rust toolchain that `rust-toolchain.toml` names:
