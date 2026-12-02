@@ -150,9 +150,9 @@ mod tests {
         };
         let stop = |h: &HoldName| {
             let r = e.stop(h, &mut Sampler::new());
-            r.map_err(|r| (r.exit().code(), r.text()))
+            r.map_err(|r| (r.exit(), r.text()))
         };
-        let said = |r: Refusal| Err((r.exit().code(), r.text()));
+        let said = |r: Refusal| Err((r.exit(), r.text()));
         let (one, verb, hold) = (Pid::new(1).unwrap(), Verb::Stop, gone.clone());
         let rows = [
             (&gone, said(Refusal::NoSuchHold { verb, hold })),
@@ -165,7 +165,7 @@ mod tests {
             assert_eq!(stop(h), want, "row {n}");
         }
         let unlisted = e.stop_listed(&ok_, |_| Err(ListingFailed));
-        let unlisted = unlisted.map_err(|r| (r.exit().code(), r.text()));
+        let unlisted = unlisted.map_err(|r| (r.exit(), r.text()));
         assert_eq!(unlisted, said(Refusal::ListingFailed(ok_.clone())));
         assert!(
             sleep.0.try_reap().unwrap().is_none(),

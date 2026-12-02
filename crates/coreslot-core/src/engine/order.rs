@@ -20,10 +20,9 @@ pub enum Place {
     After(TicketId),
 }
 
-/// The ticket moved, and the effective order key its override now carries.
+/// The ticket moved.
 pub struct Moved {
     pub id: TicketId,
-    pub order_key: u64,
 }
 
 /// The largest key a body carries.
@@ -74,7 +73,7 @@ impl Engine {
         let order_key = to.min(MAX_KEY);
         sec.write_order(&id, order_key).map_err(Refusal::Strict)?;
         sec.bump_gen().map_err(Refusal::Strict)?;
-        Ok(Moved { id, order_key })
+        Ok(Moved { id })
     }
 }
 

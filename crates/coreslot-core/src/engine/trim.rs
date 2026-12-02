@@ -116,14 +116,14 @@ pub(crate) mod tests {
             seq: 9,
             ..live.clone()
         };
-        let said = |r: Refusal| Err((r.exit().code(), r.text()));
+        let said = |r: Refusal| Err((r.exit(), r.text()));
         let none = |h: &HoldName| {
             let (verb, hold) = (Verb::Trim, h.clone());
             said(Refusal::NoSuchHold { verb, hold })
         };
         let trim = |h: &HoldName, to: Option<u64>, bound| {
             let r = e.trim(h, to.map(Mib), bound);
-            r.map_err(|r| (r.exit().code(), r.text()))
+            r.map_err(|r| (r.exit(), r.text()))
         };
         let rows = [
             (&gone, None, none(&gone)),

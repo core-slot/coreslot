@@ -208,7 +208,7 @@ impl WaitReason {
 impl From<GateReason> for WaitReason {
     fn from(g: GateReason) -> WaitReason {
         match g {
-            GateReason::WatchLevel(_) => WaitReason::WatchLevel,
+            GateReason::WatchLevel => WaitReason::WatchLevel,
             GateReason::WatchSpacing => WaitReason::WatchSpacing,
             GateReason::RestartStale => WaitReason::RestartStale,
             GateReason::RestartLevel => WaitReason::RestartLevel,
@@ -398,9 +398,8 @@ impl Engine {
             if live.is_empty() {
                 return Some(Duration::ZERO);
             }
-            let w = expected_wait(&live, t.need, room?, now.wall)?;
-            let calm = calm_left(&watch, now.wall).as_secs();
-            Some(w.max(Duration::from_secs(if t.restart { calm } else { 0 })))
+            let calm = calm_left(&watch, now.wall) * u32::from(t.restart);
+            expected_wait(&live, t.need, room?, now.wall, calm)
         };
         let mut position = 0;
         let tickets = queue.into_iter().map(|q| {
@@ -679,7 +678,7 @@ mod tests {
         }
         let left = Duration::from_secs(6);
         for (g, want) in [
-            (GateReason::WatchLevel(Level::Red), WatchLevel),
+            (GateReason::WatchLevel, WatchLevel),
             (GateReason::WatchSpacing, WatchSpacing),
             (GateReason::RestartStale, RestartStale),
             (GateReason::RestartLevel, RestartLevel),

@@ -66,7 +66,7 @@ pub enum AdmissionPath {
 /// Why the gate holds a start back.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GateReason {
-    WatchLevel(Level),
+    WatchLevel,
     WatchSpacing,
     RestartStale,
     RestartLevel,
@@ -113,7 +113,7 @@ pub fn machine_gate(path: AdmissionPath, watch: &WatchState, now: WallNs) -> Gat
     match watch.detector.level {
         _ if !ok => GO,
         Level::Unknown => GO,
-        l @ (Level::Yellow | Level::Red | Level::Floor) => Gate::Hold(GateReason::WatchLevel(l)),
+        Level::Yellow | Level::Red | Level::Floor => Gate::Hold(GateReason::WatchLevel),
         Level::Green => spacing(watch, now),
     }
 }
@@ -313,7 +313,7 @@ mod tests {
     #[test]
     fn level_column() {
         for l in [Level::Yellow, Level::Red, Level::Floor] {
-            let held = Gate::Hold(R::WatchLevel(l));
+            let held = Gate::Hold(R::WatchLevel);
             let want = [held, held, held, Gate::Hold(R::RestartLevel), GO, GO];
             column(l.name(), &level(l), want);
         }
@@ -351,7 +351,7 @@ mod tests {
     #[test]
     fn stale_level_ignored() {
         let w = level(Level::Yellow);
-        assert_eq!(gate(Head, &w, 1), Gate::Hold(R::WatchLevel(Level::Yellow)));
+        assert_eq!(gate(Head, &w, 1), Gate::Hold(R::WatchLevel));
         assert_eq!(gate(Head, &w, 10), GO);
         assert_eq!(gate(ROOMY, &w, 10), Gate::Hold(R::RestartStale));
         assert_eq!(gate(Head, &level(Level::Unknown), 0), GO);

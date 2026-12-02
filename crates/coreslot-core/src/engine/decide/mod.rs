@@ -18,7 +18,7 @@ use crate::engine::reserve::expected_wait;
 use crate::spec::{HostNs, MonoNs, Request, TicketId, WallNs};
 
 use history::key;
-pub use history::{History, MAX_PASS_GAP_NS, STALL_AFTER_NS};
+pub use history::{History, STALL_AFTER_NS};
 
 /// How many tickets at the front of the queue every election watches besides those it examines,
 /// so that every waiter's timer on a stopped head runs while a live ticket nearer to it ends its
@@ -206,15 +206,11 @@ fn over(need: u64, room: i64) -> bool {
 /// observed, such as one published after its election, counts as live.
 fn reelect<'a>(ahead: &'a [TicketView], h: &mut History, now: MonoNs) -> Option<&'a TicketView> {
     ahead.iter().find(|t| {
-        let k = key(t.name.id);
-        if t.position == 0 {
-            return false;
+        let (k, dead) = (key(t.name.id), t.position == 0);
+        if !dead && h.seen(k) {
+            h.observe(k, t.refreshed_ns, now);
         }
-        if !h.seen(k) {
-            return true;
-        }
-        h.observe(k, t.refreshed_ns, now);
-        !h.stalled(k, now)
+        !h.passed_over(k, dead, now)
     })
 }
 
@@ -233,13 +229,9 @@ fn passes(
     let Some(room) = room.filter(|_| typical > 0 && !snap.live.is_empty()) else {
         return Err(None);
     };
-    let calm = if head.restart {
-        me.calm_left.as_secs()
-    } else {
-        0
-    };
-    let w = expected_wait(&snap.live, head.need, room, snap.now.wall);
-    let w = w.map(|w| w.as_secs().max(calm));
+    let calm = me.calm_left * u32::from(head.restart);
+    let w = expected_wait(&snap.live, head.need, room, snap.now.wall, calm);
+    let (w, calm) = (w.map(|w| w.as_secs()), calm.as_secs());
     if w.is_some_and(|w| typical <= w) {
         return Ok(How::Duration);
     }

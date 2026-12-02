@@ -119,17 +119,6 @@ pub enum ExitClass {
     Problem,
 }
 
-impl ExitClass {
-    /// The exit status section 19 gives the class.
-    pub fn code(self) -> u8 {
-        match self {
-            ExitClass::Usage => 64,
-            ExitClass::Refusal => 75,
-            ExitClass::Problem => 1,
-        }
-    }
-}
-
 impl Refusal {
     /// The class of exit status of PROTOCOL.md section 19, one row per refusal.
     pub fn exit(&self) -> ExitClass {

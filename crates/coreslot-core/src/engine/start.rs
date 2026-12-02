@@ -9,21 +9,13 @@ use crate::engine::errors::Refusal;
 use crate::spec::TicketId;
 use crate::store::layout::Entry;
 
-/// A start request published, or found already published.
-pub struct StartRequested {}
-
 impl Engine {
     /// Publishes a start request for the ticket `id`, as `cancel` publishes a cancel request and
     /// with its refusals: a body the ticket's own run reads as well-formed, which on its next
     /// step admits itself at once with a forced hold, unless a cancel request is found first.
-    pub fn start_now(
-        &self,
-        id: &TicketId,
-        now: Clock,
-        bound: Duration,
-    ) -> Result<StartRequested, Refusal> {
-        self.request(Entry::Start, &TicketRef::Id(*id), now, bound)?;
-        Ok(StartRequested {})
+    pub fn start_now(&self, id: &TicketId, now: Clock, bound: Duration) -> Result<(), Refusal> {
+        self.request(Entry::Start, &TicketRef::Id(*id), now, bound)
+            .map(drop)
     }
 }
 
