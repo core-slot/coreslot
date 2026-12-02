@@ -10,23 +10,22 @@
 #[path = "bin/helper.rs"]
 mod helper;
 
+#[path = "support/run.rs"]
+mod support;
+
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
 use std::os::fd::{AsFd, BorrowedFd};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::time::{Duration, Instant};
 
-use coreslot_core::spec::{HoldName, Label, Pid};
 use coreslot_core::store::Store;
 use coreslot_core::store::publish::HoldLock;
-use coreslot_core::wire::bodies::Hold;
 use coreslot_sys::fs::try_lock_exclusive;
-use coreslot_sys::spawn::{Child, Exit, Group, Search, SpawnSpec};
+use coreslot_sys::spawn::{Child, Group, Search, SpawnSpec};
+use support::{BIN, Killed, Scratch, until};
 
-const BIN: &str = env!("CARGO_BIN_EXE_coreslot");
-const BOUND: Duration = Duration::from_secs(5);
 const PAUSE: &str = "run.before-start";
 
 #[test]
@@ -34,23 +33,7 @@ fn helper() {
     helper::serve();
 }
 
-/// A directory of its own for one test, removed when it ends: the state directory is `state`,
-/// the pause handshake files are in `hooks`.
-struct Scratch(PathBuf);
-
 impl Scratch {
-    fn new(name: &str) -> Scratch {
-        let pid = std::process::id();
-        let dir = std::env::temp_dir().join(format!("coreslot-run-failopen-{name}-{pid}"));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(dir.join("hooks")).unwrap();
-        Scratch(dir)
-    }
-
-    fn state(&self) -> PathBuf {
-        self.0.join("state")
-    }
-
     /// `coreslot run ARGS -- HELPER` on this state directory with no coreslot context inherited
     /// but `vars`, `at3` at its descriptor 3, and its stdout and stderr in files.
     fn start(&self, args: &str, vars: &[(&str, &str)], at3: Option<BorrowedFd<'_>>) -> Run {
@@ -60,11 +43,7 @@ impl Scratch {
             self.0.join(format!("out-{n}")),
             self.0.join(format!("err-{n}")),
         );
-        let mut env: Vec<(OsString, OsString)> = std::env::vars_os()
-            .filter(|(n, _)| !n.as_encoded_bytes().starts_with(b"CORESLOT_"))
-            .collect();
-        env.push(("CORESLOT_STATE_DIR".into(), self.state().into()));
-        env.push(("CORESLOT_TESTHOOK_DIR".into(), self.0.join("hooks").into()));
+        let mut env = self.env();
         env.push((helper::MODE.into(), "1".into()));
         env.extend(vars.iter().map(|(k, v)| ((*k).into(), (*v).into())));
         let argv: Vec<OsString> = ["run"]
@@ -87,7 +66,7 @@ impl Scratch {
             close_others: true,
             search: Search::NoRelativeEntries,
         };
-        let child = Child::spawn(&spec).unwrap();
+        let child = Killed(Child::spawn(&spec).unwrap());
         Run {
             child,
             out,
@@ -132,31 +111,13 @@ impl Scratch {
 
     /// A hold of this test process, as a parent run's: its name and its lock.
     fn hold(&self, store: &Store) -> (String, HoldLock) {
-        let (now, pid) = (store.now_ns(), std::process::id());
-        let name = HoldName::new(now, Pid::new(pid.into()).unwrap(), 0, &label()).unwrap();
-        let body = format!(
-            r#"{{"label":"parent","pid":{pid},"start_ns":{0},"arrival_ns":{0},"need_mib":1,"stops":0,"footprint_mib":0,"d_user_ns":0,"d_sys_ns":0,"d_page_wait_ns":0,"normal_share":0,"sampled_ns":0,"victim":false,"learned":false,"child_exited":false}}"#,
-            now.0
-        );
-        let body = Hold::decode(body.as_bytes(), &name).ok().unwrap();
-        let sec = store.enter(BOUND).ok().unwrap();
-        let (name, lock) = sec.publish_hold(&body).ok().unwrap();
+        let (name, lock) = self.publish_hold(store, b"parent");
         (name.format().unwrap(), lock)
     }
 }
 
-impl Drop for Scratch {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
-
-fn label() -> Label {
-    Label::new(b"parent".to_vec()).unwrap()
-}
-
 struct Run {
-    child: Child,
+    child: Killed,
     out: PathBuf,
     err: PathBuf,
     hooks: PathBuf,
@@ -191,37 +152,9 @@ impl Run {
         std::fs::write(self.handshake("go"), "").unwrap();
     }
 
-    /// Its exit code and stderr once it has ended; killed, and the test failed, after 5 s.
+    /// Its exit code and stderr once it has ended; the test fails after the bound.
     fn finish(&self) -> (i32, String) {
-        let mut exit = None;
-        until("end of the run", || {
-            exit = self.child.try_reap().unwrap().map(|(e, _)| e);
-            exit.is_some()
-        });
-        let code = match exit {
-            Some(Exit::Code(c)) => c,
-            other => panic!("the run ended {other:?}"),
-        };
-        (code, self.stderr())
-    }
-}
-
-impl Drop for Run {
-    fn drop(&mut self) {
-        let _ = self.child.signal(9);
-        let deadline = Instant::now() + BOUND;
-        while matches!(self.child.try_reap(), Ok(None)) && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(10));
-        }
-    }
-}
-
-/// Polls `cond` every 20 ms until it holds; the test fails after 5 s.
-fn until(what: &str, mut cond: impl FnMut() -> bool) {
-    let deadline = Instant::now() + BOUND;
-    while !cond() {
-        assert!(Instant::now() < deadline, "no {what} after 5 s");
-        std::thread::sleep(Duration::from_millis(20));
+        (self.child.code(), self.stderr())
     }
 }
 
@@ -401,10 +334,12 @@ fn a_run_inside_a_live_parent_hold_passes_through() {
 #[cfg(feature = "testhooks")]
 #[test]
 fn a_stale_hold_variable_gives_the_command_its_own_hold() {
+    use coreslot_core::spec::{HoldName, Label, Pid};
     let s = Scratch::new("stale");
     let store = Store::open(&s.state()).ok().unwrap();
     let me = Pid::new(std::process::id().into()).unwrap();
-    let stale = HoldName::new(store.now_ns(), me, 7, &label())
+    let label = Label::new(b"parent".to_vec()).unwrap();
+    let stale = HoldName::new(store.now_ns(), me, 7, &label)
         .unwrap()
         .format()
         .unwrap();

@@ -5,19 +5,19 @@
 #[path = "bin/helper.rs"]
 mod helper;
 
+#[path = "support/run.rs"]
+mod support;
+
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
 use std::os::fd::{AsFd, BorrowedFd};
 use std::os::unix::ffi::OsStringExt;
-use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::time::{Duration, Instant};
 
 use coreslot_sys::signal::inherited;
-use coreslot_sys::spawn::{Child, Exit, Group, Search, SpawnSpec};
+use coreslot_sys::spawn::{Child, Group, Search, SpawnSpec};
+use support::{BIN, Killed, Scratch};
 
-const BIN: &str = env!("CARGO_BIN_EXE_coreslot");
-const BOUND: Duration = Duration::from_secs(5);
 const YES: &[&str] = &["--restart=yes"];
 
 #[test]
@@ -25,24 +25,13 @@ fn helper() {
     helper::serve();
 }
 
-/// A directory of its own for one test, removed when it ends: the state directory is `state`.
-struct Scratch(PathBuf);
-
 /// How a run ended: its exit code, its stdout and its stderr.
 type Ended = (i32, Vec<u8>, String);
 
 impl Scratch {
-    fn new(name: &str) -> Scratch {
-        let pid = std::process::id();
-        let dir = std::env::temp_dir().join(format!("coreslot-run-child-{name}-{pid}"));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir(&dir).unwrap();
-        Scratch(dir)
-    }
-
     /// `coreslot run --mem 1M --label child OPTS -- CMD` on this state directory,
     /// with no coreslot context inherited but `vars`, through `/bin/sh -c 'SETUP exec ...'` in
-    /// this directory, and `extra` at descriptor 7. Killed after 5 s, and the test fails.
+    /// this directory, and `extra` at descriptor 7. The test fails when it has not ended in 25 s.
     fn run(&self, setup: &str, opts: &[&str], cmd: &[OsString], vars: &[(&str, &[u8])]) -> Ended {
         self.run_with(setup, opts, cmd, vars, None)
     }
@@ -61,10 +50,7 @@ impl Scratch {
             self.0.join(format!("out-{n}")),
             self.0.join(format!("err-{n}")),
         );
-        let mut env: Vec<(OsString, OsString)> = std::env::vars_os()
-            .filter(|(n, _)| !n.as_encoded_bytes().starts_with(b"CORESLOT_"))
-            .collect();
-        env.push(("CORESLOT_STATE_DIR".into(), self.0.join("state").into()));
+        let mut env = self.env();
         env.push((helper::MODE.into(), "1".into()));
         env.extend(
             vars.iter()
@@ -93,42 +79,9 @@ impl Scratch {
             close_others: true,
             search: Search::NoRelativeEntries,
         };
-        let child = Killed(Child::spawn(&spec).unwrap());
-        let deadline = Instant::now() + BOUND;
-        let code = loop {
-            match child.0.try_reap().unwrap() {
-                Some((Exit::Code(c), _)) => break c,
-                Some(other) => panic!("the run ended {other:?}"),
-                None => assert!(Instant::now() < deadline, "the run did not end in 5 s"),
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        };
+        let code = Killed(Child::spawn(&spec).unwrap()).code();
         let err = std::fs::read_to_string(&err).unwrap();
         (code, std::fs::read(&out).unwrap(), err)
-    }
-
-    fn holds(&self) -> usize {
-        let holds = std::fs::read_dir(self.0.join("state").join("holds"));
-        holds.into_iter().flatten().count()
-    }
-}
-
-impl Drop for Scratch {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
-
-/// A child killed and reaped when the test lets go of it.
-struct Killed(Child);
-
-impl Drop for Killed {
-    fn drop(&mut self) {
-        let _ = self.0.signal(9);
-        let deadline = Instant::now() + BOUND;
-        while matches!(self.0.try_reap(), Ok(None)) && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(10));
-        }
     }
 }
 

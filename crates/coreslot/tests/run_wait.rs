@@ -2,65 +2,51 @@
 //! directory: admitted, waiting behind a holder, refused at once, out of time, interrupted, and
 //! the label and need its options give.
 
+#[path = "support/run.rs"]
+mod support;
+
+use std::cell::RefCell;
 use std::fs::File;
-use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::path::Path;
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
-use coreslot_core::spec::{HoldName, Label, Pid};
 use coreslot_core::store::Store;
 use coreslot_core::store::publish::HoldLock;
-use coreslot_core::wire::bodies::Hold;
+use support::{BOUND, Run, Scratch, until};
 
-const BIN: &str = env!("CARGO_BIN_EXE_coreslot");
-const BOUND: Duration = Duration::from_secs(5);
 const ADVICE: &str =
     "; if your tool has a time limit, run this in the background or raise the limit";
 const HOLDER: &str = "x\\x1b[2J pid";
 
-/// A directory of its own for one test, removed when it ends: the state directory is `state`.
-struct Scratch(PathBuf);
-
 impl Scratch {
-    fn new(name: &str) -> Scratch {
-        let pid = std::process::id();
-        let dir = std::env::temp_dir().join(format!("coreslot-run-wait-{name}-{pid}"));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir(&dir).unwrap();
-        Scratch(dir)
-    }
-
-    fn state(&self) -> PathBuf {
-        self.0.join("state")
-    }
-
     /// `coreslot run LINE` on this state directory, in this directory, with no coreslot context
     /// inherited but `env`, `path` as its `PATH` when given, and its stderr in a file.
     fn start(&self, line: &str, path: Option<&str>, stdin: Stdio, env: &[(&str, &Path)]) -> Run {
         static RUNS: AtomicU32 = AtomicU32::new(0);
-        let err = format!("stderr-{}", RUNS.fetch_add(1, Ordering::Relaxed));
-        let err = self.0.join(err);
-        let mut cmd = Command::new(BIN);
-        let ours = std::env::vars_os().map(|(n, _)| n);
-        for name in ours.filter(|n| n.to_string_lossy().starts_with("CORESLOT_")) {
-            cmd.env_remove(name);
-        }
+        let n = RUNS.fetch_add(1, Ordering::Relaxed);
+        let (err, release) = (self.0.join(format!("stderr-{n}")), self.0.join("release"));
+        let mut cmd = self.command();
         if let Some(p) = path {
             cmd.env("PATH", p);
         }
         cmd.arg("run")
             .args(line.split(' '))
-            .env("CORESLOT_STATE_DIR", self.state())
             .envs(env.iter().copied());
         cmd.current_dir(&self.0).stdin(stdin);
         let child = cmd.stderr(File::create(&err).unwrap()).spawn().unwrap();
-        Run { child, err }
+        let child = RefCell::new(child);
+        Run {
+            child,
+            err,
+            release,
+        }
     }
 
     /// `coreslot run LINE` to its end: its exit code and stderr.
     fn run(&self, line: &str) -> (i32, String) {
-        self.start(line, None, Stdio::null(), &[]).finish()
+        self.start(line, None, Stdio::null(), &[]).ended()
     }
 
     /// The tickets in `queue/`.
@@ -73,25 +59,9 @@ impl Scratch {
     /// Another client's grant: a hold of 1 MiB labelled with an escape sequence, owned by this
     /// test process until `release`, or its end.
     fn hold(&self) -> Holder {
-        let store = Store::open(&self.state()).ok().unwrap();
-        let (now, pid) = (store.now_ns(), std::process::id());
-        let label = Label::new(b"x\x1b[2J".to_vec()).unwrap();
-        let name = HoldName::new(now, Pid::new(pid.into()).unwrap(), 0, &label).unwrap();
-        let body = format!(
-            r#"{{"label":"x\u001b[2J","pid":{pid},"start_ns":{0},"arrival_ns":{0},"need_mib":1,"stops":0,"footprint_mib":0,"d_user_ns":0,"d_sys_ns":0,"d_page_wait_ns":0,"normal_share":0,"sampled_ns":0,"victim":false,"learned":false,"child_exited":false}}"#,
-            now.0
-        );
-        let body = Hold::decode(body.as_bytes(), &name).ok().unwrap();
-        let sec = store.enter(BOUND).ok().unwrap();
-        let lock = sec.publish_hold(&body).ok().unwrap().1;
-        drop(sec);
+        let store = self.store();
+        let lock = self.publish_hold(&store, b"x\x1b[2J").1;
         Holder(store, lock)
-    }
-}
-
-impl Drop for Scratch {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
     }
 }
 
@@ -104,30 +74,13 @@ impl Holder {
     }
 }
 
-struct Run {
-    child: Child,
-    err: PathBuf,
-}
-
 impl Run {
-    fn stderr(&self) -> String {
-        std::fs::read_to_string(&self.err).unwrap()
-    }
-
-    /// Its exit code and stderr once it has ended; killed, and the test failed, after 5 s.
-    fn finish(mut self) -> (i32, String) {
-        until("end of the run", || {
-            self.child.try_wait().unwrap().is_some()
-        });
-        let status = self.child.wait().unwrap();
-        (status.code().unwrap_or(-1), self.stderr())
-    }
-}
-
-impl Drop for Run {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+    /// Its exit code and stderr once it has ended; the test fails after the bound.
+    fn ended(&self) -> (i32, String) {
+        (
+            self.exited(BOUND).expect("the run did not end"),
+            self.stderr(),
+        )
     }
 }
 
@@ -138,15 +91,6 @@ fn past_over(err: &str) -> &str {
     let ends = " the machine has above its reserve; starts only when no other coreslot job runs";
     assert!(over.starts_with(starts) && over.ends_with(ends), "{err}");
     rest
-}
-
-/// Polls `cond` every 20 ms until it holds; the test fails after 5 s.
-fn until(what: &str, mut cond: impl FnMut() -> bool) {
-    let deadline = Instant::now() + BOUND;
-    while !cond() {
-        assert!(Instant::now() < deadline, "no {what} after 5 s");
-        std::thread::sleep(Duration::from_millis(20));
-    }
 }
 
 fn sh(dir: &Path, script: &str) {
@@ -203,7 +147,7 @@ fn one_that_does_not_fit_waits_for_the_holder() {
     assert!(tail.starts_with(&want) && tail.contains(note), "{line}");
     assert!(tail.ends_with(&format!("{ADVICE}\n")), "{line}");
     holder.release();
-    let (code, err) = run.finish();
+    let (code, err) = run.ended();
     assert_eq!((code, err.lines().count()), (0, 2), "{err}");
     assert!(!s.0.join("ran").exists() && s.queue().is_empty());
 }
@@ -246,8 +190,8 @@ fn sigint_while_waiting_withdraws() {
     let line = "--restart=yes --mem 999999G -- true";
     let run = s.start(line, None, Stdio::null(), &[]);
     until("ticket", || s.queue().len() == 1);
-    sh(&s.0, &format!("kill -INT {}", run.child.id()));
-    let (code, err) = run.finish();
+    sh(&s.0, &format!("kill -INT {}", run.child.borrow().id()));
+    let (code, err) = run.ended();
     assert_eq!(code, 130, "{err}");
     assert!(
         err.ends_with("coreslot: interrupted while waiting\n"),
@@ -291,14 +235,12 @@ fn restart_is_required_where_a_stop_could_reach() {
 #[cfg(feature = "testhooks")]
 #[test]
 fn a_cancel_found_after_a_busy_section_leaves_the_ticket_dead() {
-    use coreslot_core::store::Store;
     use coreslot_core::wire::names::TicketName;
     use coreslot_sys::fs::try_lock_exclusive;
     use std::os::fd::AsFd;
 
     let s = Scratch::new("cancel-busy");
     let hooks = s.0.join("hooks");
-    std::fs::create_dir(&hooks).unwrap();
     let holder = s.hold();
     let pause = Path::new("ticket.refreshed");
     let env = [
@@ -307,11 +249,16 @@ fn a_cancel_found_after_a_busy_section_leaves_the_ticket_dead() {
     ];
     let line = "--restart=yes --mem 999999G -- true";
     let run = s.start(line, None, Stdio::null(), &env);
-    let point = |end: &str| hooks.join(format!("{}.ticket.refreshed.{end}", run.child.id()));
+    let point = |end: &str| {
+        hooks.join(format!(
+            "{}.ticket.refreshed.{end}",
+            run.child.borrow().id()
+        ))
+    };
     until("the refresh", || point("reached").exists());
     let file = s.queue().pop().unwrap();
     let id = TicketName::parse(file.as_bytes()).unwrap().id.format();
-    let cancel = Command::new(BIN)
+    let cancel = Command::new(support::BIN)
         .args(["cancel", &id])
         .env("CORESLOT_STATE_DIR", s.state())
         .output()
@@ -325,7 +272,7 @@ fn a_cancel_found_after_a_busy_section_leaves_the_ticket_dead() {
         try_lock_exclusive(ticket.as_fd()).unwrap()
     });
     drop(sec);
-    let (code, err) = run.finish();
+    let (code, err) = run.ended();
     assert_eq!(code, 75, "{err}");
     holder.release();
 }

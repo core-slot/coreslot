@@ -7,23 +7,22 @@
 //! the runs they started.
 #![cfg(feature = "testhooks")]
 
+#[path = "support/run.rs"]
+mod support;
+
 use std::cell::RefCell;
 use std::fs::File;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
-use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::atomic::{AtomicBool, AtomicU32};
 use std::time::{Duration, Instant};
 
-use coreslot_core::spec::HoldName;
-use coreslot_core::store::Store;
 use coreslot_core::wire::bodies::Hold;
 use serde_json::Value;
+use support::{BOUND, Run, Scratch, until};
 
-const BIN: &str = env!("CARGO_BIN_EXE_coreslot");
-const BOUND: Duration = Duration::from_secs(25);
 /// A command that waits for the file named by its first argument, at most 60 s.
 const WAIT: &str = "i=0; while [ ! -e \"$0\" ] && [ $i -lt 600 ]; do sleep 0.1; i=$((i+1)); done";
 /// A room of 1000 MiB beside the reserve of a headroom of 4096 MiB, and telemetry on.
@@ -42,28 +41,18 @@ fn floor(used: u64) -> String {
     format!("{NO_PAUSE}SwapUsedMiB {used}\nSwapFreeMiB 0\nVMVolumeFreeMiB 0\nMemAvailableMiB 0\n")
 }
 
-/// A directory of its own for one test, removed when it ends: the state directory is `state`,
-/// the hook files are in `hooks`.
-struct Scratch(PathBuf);
+/// A directory of its own for one test, its configuration `CONFIG`.
+fn scratch(name: &str) -> Scratch {
+    let s = Scratch::new(name);
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(s.state())
+        .unwrap();
+    std::fs::write(s.state().join("config.toml"), CONFIG).unwrap();
+    s
+}
 
 impl Scratch {
-    fn new(name: &str) -> Scratch {
-        let dir =
-            std::env::temp_dir().join(format!("coreslot-restart-{name}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(dir.join("hooks")).unwrap();
-        std::fs::DirBuilder::new()
-            .mode(0o700)
-            .create(dir.join("state"))
-            .unwrap();
-        std::fs::write(dir.join("state/config.toml"), CONFIG).unwrap();
-        Scratch(dir)
-    }
-
-    fn readings(&self, text: &str) {
-        std::fs::write(self.0.join("hooks/readings"), text).unwrap();
-    }
-
     /// `coreslot run --restart=yes --mem MEM --label LABEL FLAGS -- /bin/sh -c WAIT RELEASE`, with
     /// no coreslot context inherited, its stderr in a file; the file `RELEASE` ends the command.
     fn start(&self, label: &str, mem: &str, flags: &[&str]) -> Run {
@@ -72,14 +61,8 @@ impl Scratch {
 
     /// [`Scratch::start`], the run pausing at the test-hook point `pause`.
     fn start_pausing(&self, label: &str, mem: &str, flags: &[&str], pause: &str) -> Run {
-        let mut cmd = Command::new(BIN);
-        for (name, _) in std::env::vars_os().filter(|(n, _)| n.as_bytes().starts_with(b"CORESLOT_"))
-        {
-            cmd.env_remove(name);
-        }
-        cmd.env("CORESLOT_STATE_DIR", self.0.join("state"))
-            .env("CORESLOT_TESTHOOK_DIR", self.0.join("hooks"))
-            .env("CORESLOT_TESTHOOK_HEADROOM_MIB", "4096")
+        let mut cmd = self.command();
+        cmd.env("CORESLOT_TESTHOOK_HEADROOM_MIB", "4096")
             .env("CORESLOT_TESTHOOK_PAUSE", pause);
         let (release, err) = (self.0.join(format!("{label}.release")), self.0.join(label));
         cmd.args(["run", "--restart=yes", "--mem", mem, "--label", label]);
@@ -96,27 +79,13 @@ impl Scratch {
         }
     }
 
-    fn store(&self) -> Store {
-        Store::open(&self.0.join("state")).ok().unwrap()
-    }
-
-    /// The live hold of `label`, its body as its run last wrote it; a torn read is none.
-    fn hold(&self, label: &str) -> Option<(HoldName, Hold)> {
-        let dir = std::fs::read_dir(self.0.join("state/holds")).ok()?;
-        dir.flatten().find_map(|e| {
-            let name = HoldName::parse(e.file_name().as_bytes())?;
-            let body = Hold::decode(&std::fs::read(e.path()).ok()?, &name).ok()?;
-            (body.label.as_bytes() == label.as_bytes()).then_some((name, body))
-        })
-    }
-
     /// Waits until the run of `label` has ticked and a stored sample lists its hold as running.
     fn ticked(&self, label: &str) -> Hold {
         let mut found = None;
         until(&format!("{label} in a sample"), || {
             let running = self.store().read_watch().holds;
             found = self
-                .hold(label)
+                .hold_of(label)
                 .filter(|h| running.iter().any(|r| r.name == h.0));
             found.is_some()
         });
@@ -194,42 +163,7 @@ fn keyed(events: &[Value]) {
     }
 }
 
-impl Drop for Scratch {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
-
-/// A run this test started; killed and reaped when the test lets go of it.
-struct Run {
-    child: RefCell<std::process::Child>,
-    err: PathBuf,
-    release: PathBuf,
-}
-
 impl Run {
-    /// Its exit code once it has ended within `within`; `None` while it still runs.
-    fn exited(&self, within: Duration) -> Option<i32> {
-        let deadline = Instant::now() + within;
-        loop {
-            match self.child.borrow_mut().try_wait().unwrap() {
-                Some(status) => return Some(status.code().expect("the run was killed")),
-                None if Instant::now() > deadline => return None,
-                None => std::thread::sleep(Duration::from_millis(20)),
-            }
-        }
-    }
-
-    /// Ends its command and returns the run's exit code; the test fails after the bound.
-    fn finish(&self) -> i32 {
-        std::fs::write(&self.release, "").unwrap();
-        self.exited(BOUND).expect("the run did not end")
-    }
-
-    fn stderr(&self) -> String {
-        std::fs::read_to_string(&self.err).unwrap_or_default()
-    }
-
     /// Sends `sig` (`STOP`, `CONT`) to the run itself.
     fn signal(&self, sig: &str) {
         let pid = self.child.borrow().id().to_string();
@@ -240,23 +174,6 @@ impl Run {
                 .unwrap()
                 .success()
         );
-    }
-}
-
-impl Drop for Run {
-    fn drop(&mut self) {
-        let _ = std::fs::write(&self.release, "");
-        let _ = self.child.get_mut().kill();
-        let _ = self.child.get_mut().wait();
-    }
-}
-
-/// Polls `cond` every 20 ms until it holds; the test fails after the bound.
-fn until(what: &str, mut cond: impl FnMut() -> bool) {
-    let deadline = Instant::now() + BOUND;
-    while !cond() {
-        assert!(Instant::now() < deadline, "no {what} after {BOUND:?}");
-        std::thread::sleep(Duration::from_millis(20));
     }
 }
 
@@ -271,7 +188,7 @@ fn until(what: &str, mut cond: impl FnMut() -> bool) {
 /// stop; write `admitted` before `enqueue`; no `reason_s`.
 #[test]
 fn a_run_stopped_once_returns_at_its_first_arrival_and_finishes() {
-    let s = Scratch::new("once");
+    let s = scratch("once");
     s.readings(&calm(0));
     let a = s.start("A", "300M", &[]);
     s.ticked("A");
@@ -337,7 +254,7 @@ fn a_run_stopped_once_returns_at_its_first_arrival_and_finishes() {
 /// Mutation: give up after the fourth stop (B waits on).
 #[test]
 fn a_run_stopped_three_times_gives_up() {
-    let s = Scratch::new("thrice");
+    let s = scratch("thrice");
     s.readings(&calm(0));
     let a = s.start("A", "100M", &[]);
     s.ticked("A");
@@ -377,7 +294,7 @@ fn a_run_stopped_three_times_gives_up() {
 /// stop's floor not passed to the refusal (no ask).
 #[test]
 fn a_run_stopped_under_no_wait_is_refused() {
-    let s = Scratch::new("nowait");
+    let s = scratch("nowait");
     s.readings(&calm(0));
     let a = s.start("A", "100M", &[]);
     s.ticked("A");
@@ -400,7 +317,7 @@ fn a_run_stopped_under_no_wait_is_refused() {
 /// run-log line for a run outside the budget; no `live` event.
 #[test]
 fn a_fail_open_run_leaves_its_line_and_events() {
-    let s = Scratch::new("failopen");
+    let s = scratch("failopen");
     let setup = s.start("setup", "100M", &[]);
     assert_eq!(setup.finish(), 0, "{}", setup.stderr());
     let queue = s.0.join("state/queue");
@@ -445,7 +362,7 @@ fn a_fail_open_run_leaves_its_line_and_events() {
 #[test]
 fn the_record_lists_processes_only_at_admission() {
     for on in [true, false] {
-        let s = Scratch::new(if on { "listed-on" } else { "listed-off" });
+        let s = scratch(if on { "listed-on" } else { "listed-off" });
         if !on {
             std::fs::write(
                 s.0.join("state/config.toml"),

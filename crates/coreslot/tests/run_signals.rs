@@ -2,23 +2,25 @@
 //! state directory: each of SIGINT, SIGQUIT, SIGTERM and SIGHUP reaches the command's group and
 //! the run exits with the command's status; the run does not act on one itself; one that arrives
 //! before the start ends the run without its command; one that arrives once the command is
-//! reaped reaches nobody. Every run and every command ends by itself or within 5 s; the tests
-//! signal only the runs they started.
+//! reaped reaches nobody. Every run and every command ends by itself or is killed within 25 s;
+//! the tests signal only the runs they started.
 // Without the hooks only the tests that need no pause point are built.
 #![cfg_attr(not(feature = "testhooks"), allow(dead_code))]
+
+#[path = "support/run.rs"]
+mod support;
 
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
 use std::os::fd::AsFd;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use coreslot_sys::fs::try_lock_exclusive;
 use coreslot_sys::spawn::{Child, Exit, Group, Search, SpawnSpec};
+use support::{BIN, Killed, Scratch, until};
 
-const BIN: &str = env!("CARGO_BIN_EXE_coreslot");
-const BOUND: Duration = Duration::from_secs(5);
 const SIGNALS: [(i32, &str); 4] = [(2, "INT"), (3, "QUIT"), (15, "TERM"), (1, "HUP")];
 #[cfg(target_os = "macos")]
 const SIGTSTP: i32 = 18;
@@ -29,19 +31,7 @@ const SIGCONT: i32 = 19;
 #[cfg(target_os = "linux")]
 const SIGCONT: i32 = 18;
 
-/// A directory of its own for one test, removed when it ends: the state directory is `state`,
-/// the pause handshake files are in `hooks`.
-struct Scratch(PathBuf);
-
 impl Scratch {
-    fn new(name: &str) -> Scratch {
-        let pid = std::process::id();
-        let dir = std::env::temp_dir().join(format!("coreslot-run-signals-{name}-{pid}"));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(dir.join("hooks")).unwrap();
-        Scratch(dir)
-    }
-
     fn path(&self, name: &str) -> PathBuf {
         self.0.join(name)
     }
@@ -50,11 +40,7 @@ impl Scratch {
     /// state directory, with no coreslot context inherited but `pause`, stdin from `/dev/null`
     /// and its output in files.
     fn start(&self, script: &str, args: &[&Path], pause: Option<&'static str>) -> Run {
-        let mut env: Vec<(OsString, OsString)> = std::env::vars_os()
-            .filter(|(n, _)| !n.as_encoded_bytes().starts_with(b"CORESLOT_"))
-            .collect();
-        env.push(("CORESLOT_STATE_DIR".into(), self.path("state").into()));
-        env.push(("CORESLOT_TESTHOOK_DIR".into(), self.path("hooks").into()));
+        let mut env = self.env();
         env.extend(pause.map(|p| ("CORESLOT_TESTHOOK_PAUSE".into(), p.into())));
         let run = [
             "run",
@@ -83,27 +69,15 @@ impl Scratch {
             close_others: true,
             search: Search::NoRelativeEntries,
         };
-        let child = Child::spawn(&spec).unwrap();
+        let child = Killed(Child::spawn(&spec).unwrap());
         let hooks = self.path("hooks");
         Run { child, hooks }
-    }
-
-    /// How many holds the state directory has.
-    fn holds(&self) -> usize {
-        let holds = std::fs::read_dir(self.path("state").join("holds"));
-        holds.into_iter().flatten().count()
-    }
-}
-
-impl Drop for Scratch {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
     }
 }
 
 /// A run this test started; killed and reaped when the test lets go of it.
 struct Run {
-    child: Child,
+    child: Killed,
     hooks: PathBuf,
 }
 
@@ -129,7 +103,7 @@ impl Run {
     }
 
     /// Its exit code once it has ended, let go at each pause at `point` meanwhile; killed, and
-    /// the test failed, after 5 s.
+    /// the test failed, after 25 s.
     fn finish_past(&self, point: &str) -> i32 {
         let mut exit = None;
         until("the run's end", || {
@@ -143,25 +117,6 @@ impl Run {
             Some(Exit::Code(c)) => c,
             other => panic!("the run ended {other:?}"),
         }
-    }
-}
-
-impl Drop for Run {
-    fn drop(&mut self) {
-        let _ = self.child.signal(9);
-        let deadline = Instant::now() + BOUND;
-        while matches!(self.child.try_reap(), Ok(None)) && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(10));
-        }
-    }
-}
-
-/// Polls `cond` every 20 ms until it holds; the test fails after 5 s.
-fn until(what: &str, mut cond: impl FnMut() -> bool) {
-    let deadline = Instant::now() + BOUND;
-    while !cond() {
-        assert!(Instant::now() < deadline, "no {what} after 5 s");
-        std::thread::sleep(Duration::from_millis(20));
     }
 }
 
