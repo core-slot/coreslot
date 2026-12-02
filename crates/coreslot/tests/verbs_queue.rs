@@ -3,7 +3,7 @@
 
 use std::ffi::OsStr;
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -645,4 +645,109 @@ fn a_stop_signals_only_the_run_of_a_live_hold() {
     assert_eq!(coreslot(&s.state(), &["stop", &ok], &[]), sent);
     let status = ended(&mut sleep.0, Duration::from_secs(10));
     assert_eq!(status.signal(), Some(15), "{status}");
+}
+
+/// The reference client resolved a label without entering the section: `cancel --label x` on an
+/// existing, empty state directory refused with 75 and created nothing in it.
+#[test]
+#[ignore = "differs from the reference client: cancel by label on an existing empty state \
+            directory should create nothing; it enters the admission section, which writes \
+            FORMAT, gen and admit.lock"]
+fn a_cancel_by_label_on_an_empty_directory_creates_nothing() {
+    let s = Scratch::new("empty");
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(s.state())
+        .unwrap();
+    let got = coreslot(&s.state(), &["cancel", "--label", "x"], &[]);
+    assert!(got.starts_with("75 |  | "), "{got}");
+    let left: Vec<_> = std::fs::read_dir(s.state()).unwrap().collect();
+    assert!(left.is_empty(), "{left:?}");
+}
+
+/// The reference client named a state directory that is a file, whose name holds a newline and
+/// an escape, escaped Go's way (`x\ny\x1b[31m`): a failure, on one line, with no raw control
+/// character.
+#[test]
+#[ignore = "differs from the reference client: a control character in the state directory's \
+            name should print as \\x1b; the state error prints it as \\u{1b}"]
+fn a_state_directory_named_with_controls_is_escaped_as_the_reference_client_did() {
+    let s = Scratch::new("controls");
+    let bad = s.0.join("x\ny\x1b[31m");
+    std::fs::write(&bad, b"").unwrap();
+    let id = "00000000000000000001-0000000002-000003";
+    let out = Command::new(env!("CARGO_BIN_EXE_coreslot"))
+        .args(["cancel", id])
+        .env("CORESLOT_STATE_DIR", &bad)
+        .output()
+        .unwrap();
+    let (stdout, stderr) = (
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    let said = format!("{stderr}{stdout}");
+    assert_ne!(out.status.code(), Some(0), "{said:?}");
+    assert!(said.contains(r"x\ny\x1b[31m"), "{said:?}");
+    assert!(!said.contains(['\x1b', '\r']), "{said:?}");
+    assert!(stderr.matches('\n').count() <= 1, "{said:?}");
+}
+
+/// `cancel args` over a state directory where a run has been, with `entry` made unreadable
+/// (mode 000) for the command's run; `None` when this process reads it anyway (root).
+fn with_unreadable(entry: &str, args: &[&str]) -> Option<String> {
+    let s = Scratch::new(&format!("unreadable-{entry}"));
+    let store = s.store();
+    let (_, _t) = ticket(&store, "t", 1);
+    let (_, _h) = hold(&store, std::process::id(), host::wall_ns(), true, false);
+    store.record_degraded(b"fail-open: test").ok().unwrap();
+    let _ = coreslot(&s.state(), &["cancel", "--label", "nobody"], &[]);
+    let p = s.state().join(entry);
+    let mode = std::fs::metadata(&p).unwrap().permissions().mode();
+    std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let readable = std::fs::File::open(&p).is_ok();
+    let got = (!readable).then(|| coreslot(&s.state(), args, &[]));
+    std::fs::set_permissions(&p, std::fs::Permissions::from_mode(mode)).unwrap();
+    got
+}
+
+/// The reference client refused a cancel over an unreadable `queue/`, `gen` or `degraded` with
+/// 75 and the I/O error's own text: `coreslot: cancel refused: open <path>: permission denied`.
+#[test]
+#[ignore = "differs from the reference client: an unreadable queue directory, gen or degraded \
+            file should print \"open <path>: permission denied\"; the state error text prints \
+            the I/O error instead"]
+fn an_unreadable_entry_is_refused_with_the_io_error() {
+    let id = "00000000000000000001-0000000002-000003";
+    for (entry, args) in [
+        ("queue", vec!["cancel", id]),
+        ("queue", vec!["cancel", "--label", "x"]),
+        ("gen", vec!["cancel", id]),
+        ("degraded", vec!["cancel", "--label", "x"]),
+    ] {
+        let Some(got) = with_unreadable(entry, &args) else {
+            return;
+        };
+        let head = "75 |  | coreslot: cancel refused: open ";
+        assert!(
+            got.starts_with(head) && got.contains("permission denied"),
+            "{entry}: {got}"
+        );
+    }
+}
+
+/// The reference client read `holds/` for a cancel by label too: an unreadable one refused it
+/// with 75 and `coreslot: cancel refused: open <path>: permission denied`.
+#[test]
+#[ignore = "differs from the reference client: cancel by label over an unreadable holds \
+            directory should refuse with \"open <path>: permission denied\"; it never reads \
+            holds and says no waiting ticket has the label"]
+fn a_cancel_by_label_reads_the_holds() {
+    let Some(got) = with_unreadable("holds", &["cancel", "--label", "x"]) else {
+        return;
+    };
+    let head = "75 |  | coreslot: cancel refused: open ";
+    assert!(
+        got.starts_with(head) && got.contains("permission denied"),
+        "{got}"
+    );
 }
