@@ -307,10 +307,9 @@ uses a state directory of another format.
 - **Platforms.** macOS on Apple silicon and Linux on x86_64 and arm64. No Intel Mac build, and it
   does not build on Windows. Linux is experimental and its defaults are not calibrated: there most
   labels never measure a normal, so red rounds stop almost nothing and only the floor acts, which
-  needs swap. On Linux a run that may be restarted raises its own `oom_score_adj` to 500, so the
-  kernel's out-of-memory killer takes a coreslot command before your desktop; a `--restart=no` run,
-  a label with `no_restart = true` and a command named `docker`, `docker-compose` or `podman` keep
-  their score.
+  needs swap. On Linux a run raises its own `oom_score_adj` to 500, so the kernel's out-of-memory
+  killer takes a coreslot command before your desktop; a `--restart=no` run, a label with
+  `no_restart = true` and a command named `docker`, `docker-compose` or `podman` keep their score.
 - **Not enforcement.** coreslot is cooperative admission control. It caps nothing: a command may use
   more than its need, and work you run outside it is neither queued nor stopped. A hostile process
   of the same user can corrupt the state ([SECURITY.md](SECURITY.md)).
