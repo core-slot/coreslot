@@ -1,0 +1,262 @@
+//! A run's tick and watchdog through the built binary on a temporary state directory, with the
+//! machine readings stepped through the readings hook: a floor round stops the newest victim and
+//! nothing else, observe mode and a do-not-stop mark stop nothing, a failed listing is written as
+//! the holder writes it, and a panic in the sample leaves the command its status. Every command
+//! ends by itself within 30 s, every run is killed when its test lets go of it, and the tests
+//! signal only the runs they started.
+#![cfg(feature = "testhooks")]
+
+use std::cell::RefCell;
+use std::fs::File;
+use std::os::unix::ffi::OsStrExt;
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+use coreslot_core::config::Mode;
+use coreslot_core::spec::HoldName;
+use coreslot_core::store::Store;
+use coreslot_core::store::layout::Entry;
+use coreslot_core::store::side::hold_id;
+use coreslot_core::wire::bodies::Hold;
+
+const BIN: &str = env!("CARGO_BIN_EXE_coreslot");
+const BOUND: Duration = Duration::from_secs(20);
+/// A command that waits for the file named by its first argument, at most 30 s.
+const WAIT: &str = "i=0; while [ ! -e \"$0\" ] && [ $i -lt 300 ]; do sleep 0.1; i=$((i+1)); done";
+/// The readings of a calm machine, and of one with no swap room left whose swap used grew.
+const CALM: &str = "SwapUsedMiB 1000\n";
+const FLOOR: &str = "SwapUsedMiB 2000\nSwapFreeMiB 0\nVMVolumeFreeMiB 0\nMemAvailableMiB 0\n";
+
+/// A directory of its own for one test, removed when it ends: the state directory is `state`,
+/// the hook files are in `hooks`.
+struct Scratch(PathBuf);
+
+impl Scratch {
+    fn new(name: &str) -> Scratch {
+        let dir = std::env::temp_dir().join(format!("coreslot-tick-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("hooks")).unwrap();
+        Scratch(dir)
+    }
+
+    fn readings(&self, text: &str) {
+        std::fs::write(self.0.join("hooks/readings"), text).unwrap();
+    }
+
+    /// `coreslot run --mem 1M --label LABEL FLAGS -- /bin/sh -c SCRIPT RELEASE` with no coreslot
+    /// context inherited but `env`, its stderr in a file; the file `RELEASE` ends the command.
+    fn start(&self, label: &str, flags: &[&str], script: &str, env: &[(&str, &str)]) -> Run {
+        let mut cmd = Command::new(BIN);
+        for (name, _) in std::env::vars_os().filter(|(n, _)| n.as_bytes().starts_with(b"CORESLOT_"))
+        {
+            cmd.env_remove(name);
+        }
+        cmd.env("CORESLOT_STATE_DIR", self.0.join("state"));
+        cmd.env("CORESLOT_TESTHOOK_DIR", self.0.join("hooks"))
+            .envs(env.iter().copied());
+        let (release, err) = (self.0.join(format!("{label}.release")), self.0.join(label));
+        cmd.args(["run", "--mem", "1M", "--label", label])
+            .args(flags);
+        cmd.args(["--", "/bin/sh", "-c", script]).arg(&release);
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(File::create(&err).unwrap());
+        let child = RefCell::new(cmd.spawn().unwrap());
+        Run {
+            child,
+            err,
+            release,
+        }
+    }
+
+    fn store(&self) -> Store {
+        Store::open(&self.0.join("state")).ok().unwrap()
+    }
+
+    /// The live hold of `label`, its body as its run last wrote it; a torn read is none.
+    fn hold(&self, label: &str) -> Option<(HoldName, Hold)> {
+        let dir = std::fs::read_dir(self.0.join("state/holds")).ok()?;
+        dir.flatten().find_map(|e| {
+            let name = HoldName::parse(e.file_name().as_bytes())?;
+            let body = Hold::decode(&std::fs::read(e.path()).ok()?, &name).ok()?;
+            (body.label.as_bytes() == label.as_bytes()).then_some((name, body))
+        })
+    }
+
+    /// Waits until the run of `label` has ticked and a stored sample lists its hold as running.
+    fn ticked(&self, label: &str) -> HoldName {
+        let mut found = None;
+        until(&format!("{label} in a sample"), || {
+            let running = self.store().read_watch().holds;
+            found = self.hold(label).map(|h| h.0);
+            found
+                .as_ref()
+                .is_some_and(|n| running.iter().any(|h| h.name == *n))
+        });
+        found.unwrap()
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// A run this test started; killed and reaped when the test lets go of it.
+struct Run {
+    child: RefCell<std::process::Child>,
+    err: PathBuf,
+    release: PathBuf,
+}
+
+impl Run {
+    /// Its exit code once it has ended within `within`; `None` while it still runs.
+    fn exited(&self, within: Duration) -> Option<i32> {
+        let deadline = Instant::now() + within;
+        loop {
+            match self.child.borrow_mut().try_wait().unwrap() {
+                Some(status) => return Some(status.code().expect("the run was killed")),
+                None if Instant::now() > deadline => return None,
+                None => std::thread::sleep(Duration::from_millis(20)),
+            }
+        }
+    }
+
+    /// Ends its command and returns the run's exit code; the test fails after 20 s.
+    fn finish(&self) -> i32 {
+        std::fs::write(&self.release, "").unwrap();
+        self.exited(BOUND).expect("the run did not end")
+    }
+
+    fn stderr(&self) -> String {
+        std::fs::read_to_string(&self.err).unwrap_or_default()
+    }
+}
+
+impl Drop for Run {
+    fn drop(&mut self) {
+        let _ = std::fs::write(&self.release, "");
+        let _ = self.child.get_mut().kill();
+        let _ = self.child.get_mut().wait();
+    }
+}
+
+/// Polls `cond` every 20 ms until it holds; the test fails after 20 s.
+fn until(what: &str, mut cond: impl FnMut() -> bool) {
+    let deadline = Instant::now() + BOUND;
+    while !cond() {
+        assert!(Instant::now() < deadline, "no {what} after 20 s");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// Runs A, then B with `flags`, both ticking, and with `before` done puts the machine at the
+/// floor: the round lists B alone when B is a victim, never A, the oldest. It returns B's exit
+/// code within 4 s of the round, `None` when B's command still ran, and B's stderr; A finishes
+/// with 0.
+fn floor_round(
+    name: &str,
+    flags: &[&str],
+    before: impl FnOnce(&Scratch, &HoldName),
+) -> (Option<i32>, String) {
+    let s = Scratch::new(name);
+    s.readings(CALM);
+    let a = s.start("A", &["--restart=no"], WAIT, &[]);
+    s.ticked("A");
+    let b = s.start("B", flags, WAIT, &[]);
+    let hold = s.ticked("B");
+    before(&s, &hold);
+    s.readings(FLOOR);
+    until("a round", || {
+        s.store().read_watch().detector.last_round_ns.is_some()
+    });
+    let got = b.exited(Duration::from_secs(4));
+    let got = got.or_else(|| (b.finish() != 0).then_some(-1));
+    assert_eq!(a.finish(), 0, "A: {}", a.stderr());
+    (got, b.stderr())
+}
+
+/// Go's watchdog table, the stop row: a floor round kills the newest victim's command group,
+/// and the run exits as its command did, killed (128 + SIGKILL); the oldest run is never listed.
+/// Mutation: send signal 0 in place of the kill, and B's command lives.
+#[test]
+fn a_floor_round_stops_the_newest_victim() {
+    let (b, err) = floor_round("stop", &["--restart=yes"], |_, _| {});
+    assert_eq!(b, Some(137), "{err}");
+}
+
+/// The rows that stop nothing: `--restart=no`, a do-not-stop mark and observe mode, which says
+/// what it would stop. Mutations: ignore the mark (the marked hold stays a victim); kill in
+/// observe mode, or make every run stoppable (that row's command is killed).
+#[test]
+fn restart_no_a_mark_and_observe_stop_nothing() {
+    let (b, err) = floor_round("no", &["--restart=no"], |_, _| {});
+    assert_eq!(b, None, "--restart=no: {err}");
+    let mark = |s: &Scratch, h: &HoldName| {
+        let store = s.store();
+        let sec = store.enter(BOUND).ok().unwrap();
+        assert!(sec.mark(Entry::NoStop, &hold_id(h).unwrap()).is_ok());
+        drop(sec);
+        until("victim false", || s.hold("B").is_some_and(|h| !h.1.victim));
+    };
+    let (b, err) = floor_round("mark", &["--restart=yes"], mark);
+    assert_eq!(b, None, "marked: {err}");
+    let observe = |s: &Scratch, _: &HoldName| {
+        let store = s.store();
+        let sec = store.enter(BOUND).ok().unwrap();
+        assert!(sec.set_watch_mode(Some(Mode::Observe)).is_ok());
+    };
+    let (b, err) = floor_round("observe", &["--restart=yes"], observe);
+    assert_eq!(b, None, "observe: {err}");
+    assert!(
+        err.contains("coreslot: would stop B (swap room under the floor, at "),
+        "{err}"
+    );
+}
+
+/// With every listing failing, the hold is written as the engine's holder writes a tree it could
+/// not read: sampled, at 0 MiB with no time; once listings read again, the command's CPU time
+/// comes in. Mutation: write nothing on a failed listing, and no sample is written.
+#[test]
+fn a_failed_listing_is_written_as_the_holder_says() {
+    let s = Scratch::new("fail");
+    s.readings("FailListing 1000000\n");
+    let busy = "while [ ! -e \"$0\" ] && [ $SECONDS -lt 30 ]; do :; done";
+    let r = s.start("F", &["--restart=yes"], busy, &[]);
+    let mut body = None;
+    until("a sampled hold", || {
+        body = s.hold("F").map(|h| h.1).filter(|b| b.sampled_ns.0 > 0);
+        body.is_some()
+    });
+    let b = body.unwrap();
+    let times = (b.footprint.0, b.d_user_ns.0, b.d_sys_ns.0, b.cpu_ns.0);
+    assert_eq!(times, (0, 0, 0, 0), "{b:?}");
+    s.readings("FailListing 0\n");
+    until("CPU time", || s.hold("F").is_some_and(|h| h.1.cpu_ns.0 > 0));
+    assert_eq!(r.finish(), 0, "{}", r.stderr());
+}
+
+/// A panic in the sample is caught at the run's boundary: the run says so, supervises its command
+/// to the end and exits with its status, its hold released. Mutation: let the panic end the run,
+/// and it exits 101 with its hold left behind.
+#[test]
+fn a_panic_in_the_sample_leaves_the_command_its_status() {
+    let s = Scratch::new("panic");
+    let script = "sleep 3; exit 7";
+    let r = s.start(
+        "P",
+        &["--restart=yes"],
+        script,
+        &[("CORESLOT_TESTHOOK_PANIC", "sampler")],
+    );
+    let exit = r.exited(BOUND);
+    let err = r.stderr();
+    assert_eq!(exit, Some(7), "{err}");
+    assert!(
+        err.contains("coreslot: the watchdog stopped on an internal error"),
+        "{err}"
+    );
+    assert!(s.hold("P").is_none(), "the hold was left");
+}

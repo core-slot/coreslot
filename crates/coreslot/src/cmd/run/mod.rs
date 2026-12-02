@@ -17,6 +17,8 @@ pub mod watchdog;
 
 use std::ffi::OsString;
 use std::os::fd::{AsFd, BorrowedFd};
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::time::Duration;
 
 use coreslot_core::config;
 use coreslot_core::engine::Engine;
@@ -26,18 +28,23 @@ use coreslot_core::engine::grant::Grant;
 use coreslot_core::engine::nested::{Nested, decide_nested};
 use coreslot_core::hooks;
 use coreslot_core::memsample::Sampler;
-use coreslot_core::spec::Request;
+use coreslot_core::spec::{Request, WallNs};
 use coreslot_core::store::Store;
 use coreslot_sys::event::EventLoop;
-use coreslot_sys::spawn::{shield_inherited_hold, stdin_is_foreground_terminal};
+use coreslot_sys::spawn::{Child, shield_inherited_hold, stdin_is_foreground_terminal};
 
 use crate::cli::{OnTimeout, RunOpts};
 use crate::exit::{ExitStatus, Io};
 use crate::support;
 use child::Launch;
 use failopen::Outside;
+use request::{Asked, NeedSource};
 use signals::SIGINT;
+use tick::{Attempt, Tick};
 use wait::Waited;
+
+/// The period of a granted run's timer: its command's tree is listed every second.
+const LISTING_EVERY: Duration = Duration::from_secs(1);
 
 /// Runs `opts`. Its first act shields an inherited hold's descriptor, before anything can start
 /// a process. It builds the request reading what it needs of the state directory, and decides
@@ -89,7 +96,9 @@ pub fn run(opts: &RunOpts, io: &mut Io) -> ExitStatus {
         return s;
     }
     let failure = match wait::wait(&engine, req, opts, &mut launch.events, io) {
-        Waited::Granted(grant) => return run_granted(io, &mut launch, grant, &env),
+        Waited::Granted(grant) => {
+            return run_granted(io, &mut launch, (&engine, grant), &env, (opts, &asked));
+        }
         Waited::Interrupted(sig) => {
             if sig == SIGINT {
                 let _ = io.err("coreslot: interrupted while waiting");
@@ -135,15 +144,26 @@ fn failed(
     support::refusal(io, "run", &r, engine)
 }
 
-/// Runs the command inside `grant`, its hold at 3, and returns the run's status.
+/// Runs the command inside the grant of `engine`, its hold at 3, with the tick of the run
+/// `asked` with `opts`, and returns the run's status.
 fn run_granted(
     io: &mut Io,
     launch: &mut Launch<'_>,
-    grant: Grant<'_>,
+    (engine, grant): (&Engine, Grant<'_>),
     inherited: &[(OsString, OsString)],
+    (opts, asked): (&RunOpts, &Asked),
 ) -> ExitStatus {
     let env = child_env(Some(&grant.name), None, false, inherited);
-    let status = start_command(io, launch, &env, Some(grant.hold.as_fd()));
+    let attempt = Attempt {
+        engine,
+        hold: &grant.hold,
+        name: &grant.name,
+        need: grant.need,
+        argv: &opts.argv,
+        pinned: matches!(asked.source, NeedSource::Flag | NeedSource::Pin),
+        stoppable: opts.restart == Some(true) && !asked.no_restart,
+    };
+    let status = start_ticking(io, launch, &env, Some(grant.hold.as_fd()), Some(attempt));
     let _ = grant.release();
     status
 }
@@ -158,14 +178,52 @@ fn start_command(
     env: &[(OsString, OsString)],
     hold: Option<BorrowedFd<'_>>,
 ) -> ExitStatus {
+    start_ticking(io, launch, env, hold, None)
+}
+
+/// [`start_command`], and with `attempt`, a granted run's, its tick every second while the
+/// command runs.
+fn start_ticking(
+    io: &mut Io,
+    launch: &mut Launch<'_>,
+    env: &[(OsString, OsString)],
+    hold: Option<BorrowedFd<'_>>,
+    attempt: Option<Attempt<'_>>,
+) -> ExitStatus {
     hooks::point("run.before-start");
     if let Some(sig) = signals::pending(&mut launch.events) {
         return ExitStatus::ChildSignal(sig);
     }
     let terminal = stdin_is_foreground_terminal();
-    match child::start(launch, env, hold.or(launch.kept), terminal) {
-        Ok(child) => child::supervise(&child, &mut launch.events, terminal),
-        Err(e) => io.err(&e.notice).map_or_else(|s| s, |()| e.status),
+    // The kernel's clock, unshifted: the tree is found by the start time the kernel lists.
+    let started = WallNs(coreslot_sys::host::wall_ns());
+    let child = match child::start(launch, env, hold.or(launch.kept), terminal) {
+        Ok(child) => child,
+        Err(e) => return io.err(&e.notice).map_or_else(|s| s, |()| e.status),
+    };
+    let mut tick = attempt.and_then(|a| Tick::start(a, &child, started, terminal));
+    if tick.is_some() && launch.events.arm_timer(LISTING_EVERY).is_err() {
+        tick = None;
+    }
+    let on_timer = &mut |c: &Child| second(&mut tick, c, io);
+    let status = child::supervise(&child, &mut launch.events, terminal, on_timer);
+    if let Some(t) = &mut tick {
+        t.ended();
+    }
+    status
+}
+
+/// One second of `tick` while `child` runs. A panic in it is caught here, at the run's
+/// boundary: the tick ends, the run says so on `io` and goes on supervising its command.
+fn second(tick: &mut Option<Tick<'_>>, child: &Child, io: &mut Io) {
+    let Some(t) = tick else {
+        return;
+    };
+    if catch_unwind(AssertUnwindSafe(|| t.second(child, io))).is_err() {
+        *tick = None;
+        let line =
+            "coreslot: the watchdog stopped on an internal error; the command runs on unwatched";
+        let _ = io.err(line);
     }
 }
 

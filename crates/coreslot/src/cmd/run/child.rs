@@ -105,9 +105,14 @@ fn not_started(program: &OsStr, e: SpawnError) -> NotStarted {
 
 /// Waits in `events` for `child` to end, and returns its exit code, or 128 and the signal that
 /// ended it. A signal the run receives meanwhile is relayed to the command, or stops the run, in
-/// terminal mode when `terminal`, and the run's timer goes to [`tick`]. Where the loop cannot report the command's
-/// end, the run looks for it every 100 ms.
-pub fn supervise(child: &Child, events: &mut EventLoop, terminal: bool) -> ExitStatus {
+/// terminal mode when `terminal`, and each period of the run's timer goes to `tick`. Where the
+/// loop cannot report the command's end, the run looks for it every 100 ms.
+pub fn supervise(
+    child: &Child,
+    events: &mut EventLoop,
+    terminal: bool,
+    tick: &mut dyn FnMut(&Child),
+) -> ExitStatus {
     let mut watched = events.watch_child(child.pid()).is_ok();
     loop {
         match child.try_reap() {
@@ -126,11 +131,6 @@ pub fn supervise(child: &Child, events: &mut EventLoop, terminal: bool) -> ExitS
             Err(_) => std::thread::sleep(POLL),
         }
     }
-}
-
-/// The run's work on each period of its timer while the command runs. No timer is armed yet.
-fn tick(child: &Child) {
-    let _ = child;
 }
 
 /// Raises this process's `oom_score_adj` to 500, never lowering a higher one, before the command
