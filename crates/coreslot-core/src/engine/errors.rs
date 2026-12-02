@@ -140,7 +140,7 @@ impl Refusal {
             NotAdmittedAtOnce { .. } => "not admitted at once (--no-wait)".into(),
             Timeout(d) => format!("not admitted within {} (--timeout); refusing", go(*d)),
             Cancelled => "the request was cancelled".into(),
-            Strict(e) | DoctorState(e) => format!("state error: {}", e.text()),
+            Strict(e) | DoctorState(e) => e.error(),
             OtherFormat(n) => {
                 format!("state format {n} is not supported; run coreslot doctor --reset")
             }

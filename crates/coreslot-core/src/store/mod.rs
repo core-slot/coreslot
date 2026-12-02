@@ -34,7 +34,7 @@ use crate::errors::StateError;
 use crate::store::layout::{Entry, LAYOUT, read_names};
 use crate::store::policy::{
     DIR_MODE, ENTRY_CLOSED, FILE_MODE, Opened, STATE_DIR_CLOSED, Stray, bytes_of, check, fault,
-    is_entry_name, is_ignored, stat_of, stat_of_file, unusable,
+    io_error, is_entry_name, is_ignored, stat_of, stat_of_file, unusable,
 };
 
 /// An opened state directory: the descriptor it was checked on, which every entry below is
@@ -107,7 +107,7 @@ impl Store {
             Err(err) if err.kind() == NotFound => return Ok(None),
             Err(err) => {
                 let fault = fault(&path, self.root.stat_at(name), true, ENTRY_CLOSED);
-                return Err(fault.unwrap_or_else(|| unusable(&path, err)));
+                return Err(fault.unwrap_or_else(|| io_error("open", &path, &err)));
             }
             Ok(d) => d,
         };
@@ -166,7 +166,7 @@ impl Store {
             AlreadyExists => Stray::Exists,
             _ => match fault(&path, dir.stat_at(name), false, ENTRY_CLOSED) {
                 Some(f) => failed(f),
-                None => Stray::State(unusable(&path, err)),
+                None => Stray::State(io_error("open", &path, &err)),
             },
         })?;
         let stat = stat_of_file(&file).map_err(|err| Stray::State(unusable(&path, err)))?;

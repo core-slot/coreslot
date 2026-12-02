@@ -76,6 +76,22 @@ pub(crate) fn bytes_of(path: &Path) -> Vec<u8> {
     path.as_os_str().as_bytes().to_vec()
 }
 
+/// The operation `op` on `path` that failed with `err`, said as the reference client's system
+/// error: `open <path>: permission denied`.
+pub(crate) fn io_error(op: &'static str, path: &Path, err: &io::Error) -> StateError {
+    let text = err.to_string();
+    let os = err.raw_os_error().map(|n| format!(" (os error {n})"));
+    let reason = os.and_then(|os| text.strip_suffix(&os)).unwrap_or(&text);
+    let mut chars = reason.chars();
+    let first = chars.next().map(|c| c.to_lowercase().to_string());
+    let detail = first.unwrap_or_default() + chars.as_str();
+    StateError::Io {
+        op,
+        path: bytes_of(path),
+        detail,
+    }
+}
+
 pub(crate) fn unusable(path: &Path, detail: impl std::fmt::Display) -> StateError {
     let (path, detail) = (bytes_of(path), detail.to_string());
     StateError::Unusable { path, detail }
@@ -523,6 +539,31 @@ pub(crate) mod tests {
         let name = OsStr::new("01791720000000000000-0000004800-000001");
         let r = store.open_entry(Entry::Queue, name, how(false));
         assert!(matches!(r, Err(Stray::State(StateError::Symlink { .. }))));
+    }
+
+    /// A directory or a file of the layout that cannot be opened is the system's error on it, as
+    /// the reference client printed it. Skipped as root, who opens a mode-000 entry. Mutation:
+    /// build it with `unusable` again, and both rows redden.
+    #[test]
+    fn an_entry_that_cannot_be_opened_is_the_systems_error() {
+        if real_uid() == 0 {
+            return;
+        }
+        let (s, mode) = (Scratch::new(), |m| std::fs::Permissions::from_mode(m));
+        let store = open(&s);
+        ok(store.dir(Entry::Queue));
+        let (queue, r#gen) = (s.state().join("queue"), s.state().join("gen"));
+        std::fs::write(&r#gen, "1\n").unwrap();
+        for p in [&queue, &r#gen] {
+            std::fs::set_permissions(p, mode(0)).unwrap();
+        }
+        let got = [
+            state_error(store.names(Entry::Queue)).text(),
+            state_error(store.r#gen()).text(),
+        ];
+        std::fs::set_permissions(&queue, mode(0o700)).unwrap();
+        let want = [&queue, &r#gen].map(|p| format!("open {}: permission denied", p.display()));
+        assert_eq!(got, want);
     }
 
     #[test]
