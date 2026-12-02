@@ -2,8 +2,12 @@
 #![allow(clippy::unwrap_used)]
 
 mod admit;
+mod election;
+mod order;
 mod outofturn;
+mod quiet;
 mod smoke;
+mod start;
 
 use super::*;
 use crate::config::Mode;
