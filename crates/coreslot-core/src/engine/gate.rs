@@ -2,17 +2,17 @@
 //! other test go now, and if not, why. Every admission path asks it and gets Go 0.14's answer,
 //! including the paths where Go does not read a signal:
 //!
-//! | path      | watch level   | spacing            | restart's rule | pressure  | fall in 60 s |
-//! |-----------|---------------|--------------------|----------------|-----------|--------------|
-//! | Head      | holds (1)     | holds, records (2) | not asked      | not asked | not asked    |
-//! | Passer    | holds (1)     | holds, records (2) | not asked      | not asked | not asked    |
-//! | Container | holds (1)     | holds, records (2) | not asked      | not asked | not asked    |
-//! | Restart   | restart's (3) | holds, records (2) | holds (3)      | not asked | not asked    |
-//! | Idle      | not asked     | not asked          | not asked      | goes (4)  | goes (4)     |
-//! | Forced    | not asked     | not asked          | not asked      | not asked | not asked    |
+//! | path      | watch level   | spacing            | restart   | pressure      | 60 s fall     |
+//! |-----------|---------------|--------------------|-----------|---------------|---------------|
+//! | Head      | holds (1)     | holds, records (2) | not asked | not asked (4) | not asked (4) |
+//! | Passer    | holds (1)     | holds, records (2) | not asked | not asked (4) | not asked (4) |
+//! | Container | holds (1)     | holds, records (2) | not asked | not asked (4) | not asked (4) |
+//! | Restart   | restart's (3) | holds, records (2) | holds (3) | not asked (4) | not asked (4) |
+//! | Idle      | not asked     | not asked          | not asked | not asked (4) | not asked (4) |
+//! | Forced    | not asked     | not asked          | not asked | not asked (4) | not asked (4) |
 //!
-//! "pressure" is the kernel's memory pressure level; "fall in 60 s" is the headroom falling by
-//! more than 1 GiB within the last 60 s.
+//! "restart" is the restart's rule; "pressure" is the kernel's memory pressure level; "60 s
+//! fall" is the headroom falling by more than 1 GiB within the last 60 s.
 //!
 //! 1. A fresh sample (`state::fresh`) at yellow, red or floor holds the start. A stale sample, or
 //!    the level unknown, holds nothing.
@@ -23,7 +23,8 @@
 //! 3. A restart needs a fresh sample (else `RestartStale`), the level green (else `RestartLevel`),
 //!    `calm_s` of green (else `RestartCalm`), and, with the headroom known, a room of its need
 //!    plus the margin (else `RestartMargin`); then it is spaced as any start.
-//! 4. Go 0.14's idle wait has a bound of 0: it read both signals and never waited on them.
+//! 4. Not asked by any path in 0.14 (the idle bound is 0): Go's idle wait read both signals
+//!    for the idle head and never waited on them. A change here belongs in the `Idle` row.
 //!
 //! `Head`, `Passer`, `Container` and `Restart` are starts with a hold live; `Idle` is the head's
 //! start with none, whatever its request. No path asks the watchdog's mode. The turn pass reads
@@ -74,8 +75,6 @@ pub enum GateReason {
         left: Duration,
     },
     RestartMargin,
-    /// Not given while the idle wait's bound is 0, as in Go 0.14.
-    IdleGrowing,
 }
 
 /// The gate's answer. A start that goes carries the host time its caller records as
@@ -87,14 +86,6 @@ pub enum Gate {
 }
 
 const GO: Gate = Gate::Go { record_admit: None };
-
-/// The kernel's readings beside the watch state: its pressure level is normal (`None` when it
-/// cannot be read), and the headroom fell by more than 1 GiB within the last 60 s.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct HostView {
-    pub pressure_normal: Option<bool>,
-    pub headroom_fell_1g_in_60s: bool,
-}
 
 /// What the watch state could tell a start: `watch_gate` in the run log.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -108,12 +99,7 @@ pub enum WatchGate {
 /// Whether the machine lets the start on `path` go at `now`, by the module's table. It holds back
 /// no hostile party: its anchor is `watch.json`, which the runs' ticks write inside the section
 /// from the kernel's readings, and a missing or stale one holds nothing back but a restart.
-pub fn machine_gate(
-    path: AdmissionPath,
-    watch: &WatchState,
-    _host: &HostView,
-    now: WallNs,
-) -> Gate {
+pub fn machine_gate(path: AdmissionPath, watch: &WatchState, now: WallNs) -> Gate {
     let ok = fresh(watch.sampled_ns, now);
     match path {
         AdmissionPath::Idle | AdmissionPath::Forced => return GO,
@@ -305,7 +291,7 @@ mod tests {
     }
 
     fn gate(path: AdmissionPath, w: &WatchState, age: i64) -> Gate {
-        machine_gate(path, w, &HostView::default(), at(age))
+        machine_gate(path, w, at(age))
     }
 
     fn record(ns: i64) -> Gate {
@@ -315,9 +301,9 @@ mod tests {
     }
 
     /// Each path's verdict, in `PATHS`' order, on a sample taken just now.
-    fn column(name: &str, w: &WatchState, host: &HostView, want: [Gate; 6]) {
+    fn column(name: &str, w: &WatchState, want: [Gate; 6]) {
         for (path, want) in PATHS.into_iter().zip(want) {
-            assert_eq!(machine_gate(path, w, host, at(0)), want, "{name}: {path:?}");
+            assert_eq!(machine_gate(path, w, at(0)), want, "{name}: {path:?}");
         }
     }
 
@@ -329,7 +315,7 @@ mod tests {
         for l in [Level::Yellow, Level::Red, Level::Floor] {
             let held = Gate::Hold(R::WatchLevel(l));
             let want = [held, held, held, Gate::Hold(R::RestartLevel), GO, GO];
-            column(l.name(), &level(l), &HostView::default(), want);
+            column(l.name(), &level(l), want);
         }
     }
 
@@ -339,14 +325,9 @@ mod tests {
     /// spaced, and its cells redden.
     #[test]
     fn spacing_column() {
-        let (held, rec, host) = (Gate::Hold(R::WatchSpacing), record(0), HostView::default());
-        column(
-            "spaced",
-            &cleared(true),
-            &host,
-            [held, held, held, held, GO, GO],
-        );
-        column("free", &cleared(false), &host, [rec, rec, rec, rec, GO, GO]);
+        let (held, rec) = (Gate::Hold(R::WatchSpacing), record(0));
+        column("spaced", &cleared(true), [held, held, held, held, GO, GO]);
+        column("free", &cleared(false), [rec, rec, rec, rec, GO, GO]);
     }
 
     /// The restart's column: 4 s of the 10 s of calm hold the restart alone, and a room under
@@ -357,48 +338,12 @@ mod tests {
         let calm = Gate::Hold(R::RestartCalm {
             left: Duration::from_secs(6),
         });
-        column(
-            "calm",
-            &calm_since(4),
-            &HostView::default(),
-            [GO, GO, GO, calm, GO, GO],
-        );
+        column("calm", &calm_since(4), [GO, GO, GO, calm, GO, GO]);
         let short = restart(700, Some(896));
         assert_eq!(
             gate(short, &calm_since(11), 0),
             Gate::Hold(R::RestartMargin)
         );
-    }
-
-    /// The kernel pressure's column: no path holds on it, the idle head included, whose wait has
-    /// a bound of 0. Mutation: the idle head holds while the pressure is not normal, and its cell
-    /// reddens.
-    #[test]
-    fn pressure_column() {
-        for pressure_normal in [Some(false), None, Some(true)] {
-            let host = HostView {
-                pressure_normal,
-                headroom_fell_1g_in_60s: false,
-            };
-            column(
-                &format!("{pressure_normal:?}"),
-                &calm_since(11),
-                &host,
-                [GO; 6],
-            );
-        }
-    }
-
-    /// The headroom fall's column: a fall of more than 1 GiB within 60 s holds no path, the idle
-    /// head included (Go's TestNoIdleWait). Mutation: the idle head holds on the fall, and its
-    /// cell reddens.
-    #[test]
-    fn headroom_fall_column() {
-        let host = HostView {
-            pressure_normal: Some(true),
-            headroom_fell_1g_in_60s: true,
-        };
-        column("fell", &calm_since(11), &host, [GO; 6]);
     }
 
     /// A yellow sample 1 s old holds admission; one 10 s old is no reading and holds nothing but
