@@ -233,8 +233,9 @@ pub(crate) mod tests {
     }
 
     /// A configuration read again with the bytes it was last parsed from is not parsed again;
-    /// changed bytes are, and an invalid file is refused at every read. Mutation: parse at
-    /// every read, and the second and last rows count a parse.
+    /// changed bytes are, even of the same length, and an invalid file is refused at every read.
+    /// Mutations: parse at every read, and the second and sixth rows count a parse; key the
+    /// parse on the length, and the last row reads the old reserve.
     #[test]
     fn config_is_parsed_once_per_change_of_its_bytes() {
         let s = Scratch::new();
@@ -253,5 +254,7 @@ pub(crate) mod tests {
         assert_eq!(read(bad), (None, 1));
         assert_eq!(read(bad), (None, 1));
         assert_eq!(read(three), (Some(3072), 0));
+        assert_eq!(read(two), (Some(2048), 1));
+        assert_eq!(read(&two.replace('2', "3")), (Some(3072), 1));
     }
 }
