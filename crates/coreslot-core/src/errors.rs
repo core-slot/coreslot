@@ -6,6 +6,12 @@ pub enum StateError {
         what: &'static str,
         path: Vec<u8>,
     },
+    /// The operation `op` on an entry, failed with the system's reason, as `permission denied`.
+    Io {
+        op: &'static str,
+        path: Vec<u8>,
+        detail: String,
+    },
     /// An entry that could not be created, opened, listed or examined.
     Unusable {
         path: Vec<u8>,
@@ -56,10 +62,20 @@ pub enum StateError {
 }
 
 impl StateError {
+    /// The error as a command prints it whole: a failed operation as the system's error alone,
+    /// `open <path>: permission denied`, and any other after `state error: `.
+    pub fn error(&self) -> String {
+        match self {
+            StateError::Io { .. } => self.text(),
+            _ => format!("state error: {}", self.text()),
+        }
+    }
+
     /// The reason, as a command prints it after "state error: ".
     pub fn text(&self) -> String {
         use StateError::*;
         match self {
+            Io { op, path, detail } => format!("{op} {}: {detail}", shown(path)),
             NotAbsolute { what, path } => {
                 format!("{what}{:?} is not an absolute path", lossy(path))
             }
