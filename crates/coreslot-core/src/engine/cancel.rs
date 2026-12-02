@@ -58,7 +58,7 @@ impl Engine {
             _ => Verb::Start,
         };
         if let TicketRef::Label(_) = target {
-            let seen = self.snapshot(None, now).map_err(Refusal::Strict)?;
+            let seen = self.snapshot(None, || now).map_err(Refusal::Strict)?;
             self.store().names(Entry::Holds).map_err(Refusal::Strict)?;
             matched(&seen.tickets, target, verb)?;
         }
@@ -87,7 +87,7 @@ impl Engine {
     ) -> Result<(Section<'_>, Vec<TicketView>), Refusal> {
         let sec = self.store().enter(bound)?;
         sec.reconcile().map_err(Refusal::Strict)?;
-        let snap = self.snapshot(None, now).map_err(Refusal::Strict)?;
+        let snap = self.snapshot(None, || now).map_err(Refusal::Strict)?;
         Ok((sec, snap.tickets))
     }
 }
@@ -152,7 +152,7 @@ pub(crate) mod tests {
     /// The queue as the election reads it: each ticket's label and id, in effective order.
     pub(crate) fn queue(e: &Engine) -> Vec<(String, TicketId)> {
         let label = |t: &TicketView| String::from_utf8(t.label.as_bytes().to_vec()).unwrap();
-        let snap = ok(e.snapshot(None, at(0)));
+        let snap = ok(e.snapshot(None, || at(0)));
         snap.tickets.iter().map(|t| (label(t), t.name.id)).collect()
     }
 

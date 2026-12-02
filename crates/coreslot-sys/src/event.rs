@@ -41,6 +41,11 @@ impl EventLoop {
         self.0.arm_timer(every)
     }
 
+    /// Stops the timer, and drops an expiration not yet waited for; one not armed stays so.
+    pub fn disarm_timer(&mut self) -> io::Result<()> {
+        self.0.disarm_timer()
+    }
+
     /// Reports once the exit of `pid`, a child of this process that is not yet reaped.
     pub fn watch_child(&mut self, pid: i32) -> io::Result<()> {
         if pid <= 0 {
@@ -136,6 +141,13 @@ mod imp {
             let ns = isize::try_from(every.as_nanos()).map_err(out_of_range)?;
             let timer = libc::EVFILT_TIMER;
             self.change(kevent(0, timer, libc::EV_ADD, libc::NOTE_NSECONDS, ns))
+        }
+
+        pub fn disarm_timer(&mut self) -> io::Result<()> {
+            match self.change(kevent(0, libc::EVFILT_TIMER, libc::EV_DELETE, 0, 0)) {
+                Err(e) if e.raw_os_error() == Some(libc::ENOENT) => Ok(()),
+                deleted => deleted,
+            }
         }
 
         pub fn watch_child(&mut self, pid: i32) -> io::Result<()> {
@@ -262,6 +274,13 @@ mod imp {
             Ok(())
         }
 
+        pub fn disarm_timer(&mut self) -> io::Result<()> {
+            match self.timer.take() {
+                Some(timer) => Ok(epoll::delete(&self.ep, &timer)?),
+                None => Ok(()),
+            }
+        }
+
         /// A pidfd, created close-on-exec by the kernel; replacing an earlier one closes it,
         /// which takes it out of the set.
         pub fn watch_child(&mut self, pid: i32) -> io::Result<()> {
@@ -335,6 +354,32 @@ mod tests {
         let last = at.last().copied().unwrap_or_default();
         assert!(last > period * 8, "the timer stopped: {at:?}");
         assert!(at.len() <= 11, "too many events: {at:?}");
+    }
+
+    /// A disarmed timer wakes no one, even with an expiration pending, and one armed again fires.
+    /// Mutation: disarm nothing (the wait after the disarm counts events).
+    #[test]
+    fn a_disarmed_timer_wakes_no_one() {
+        let (period, mut events) = (Duration::from_millis(20), EventLoop::new(&[]).unwrap());
+        events.arm_timer(period).unwrap();
+        assert!(matches!(
+            events.wait(Some(period * 50)).unwrap(),
+            Some(Event::Timer)
+        ));
+        std::thread::sleep(period * 2);
+        events.disarm_timer().unwrap();
+        let mut woken = 0;
+        let start = Instant::now();
+        while let Some(left) = (period * 10).checked_sub(start.elapsed()) {
+            woken += usize::from(events.wait(Some(left)).unwrap().is_some());
+        }
+        assert_eq!(woken, 0, "events after the disarm");
+        events.disarm_timer().unwrap();
+        events.arm_timer(period).unwrap();
+        assert!(matches!(
+            events.wait(Some(period * 50)).unwrap(),
+            Some(Event::Timer)
+        ));
     }
 
     /// A child that exits while watched, and one already exited (a zombie) when the watch starts.

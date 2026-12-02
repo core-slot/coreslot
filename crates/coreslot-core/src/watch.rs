@@ -149,6 +149,7 @@ pub struct Kept {
 #[serde(default)]
 pub struct Detector {
     /// The real readings of the last 20 s, oldest first.
+    #[serde(deserialize_with = "null_is_empty")]
     pub window: Vec<Point>,
     pub rates: Rates,
     pub excess: f64,
@@ -175,6 +176,7 @@ pub struct Detector {
     #[serde(with = "host_ns_or_none")]
     pub last_admit_ns: Option<HostNs>,
     /// The hold names the last round listed.
+    #[serde(deserialize_with = "null_is_empty")]
     pub stop: Vec<String>,
     /// By hold name, the holds a red round kept as nearly finished; a record lasts as long as its
     /// hold is live.
@@ -213,6 +215,13 @@ mod host_ns_or_none {
     pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Option<HostNs>, D::Error> {
         u64::deserialize(d).map(|n| (n != 0).then_some(HostNs(n)))
     }
+}
+
+/// A list the reference client writes as `null` while it is empty, read as empty.
+pub(crate) fn null_is_empty<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
+    d: D,
+) -> Result<Vec<T>, D::Error> {
+    Ok(Option::<Vec<T>>::deserialize(d)?.unwrap_or_default())
 }
 
 /// The red bucket never leaves 0 to `RED_SAMPLES`: a larger one read back would hold red long
@@ -1137,7 +1146,9 @@ mod tests {
         assert_eq!(round(&mut d, &holds, 60, false), Err(NoRound::Calm));
     }
 
-    /// Mutation: dropping the bucket's range check reads the 11 back.
+    /// A list spelled `null`, as the reference client writes an empty one, reads as empty.
+    /// Mutations: dropping the bucket's range check reads the 11 back; refusing `null` fails the
+    /// last row.
     #[test]
     fn the_detector_keeps_unknown_keys_and_refuses_out_of_range() {
         let body = json!({"level": 3, "bucket": 10, "calm_since_ns": 0, "last_round_ns": 5,
@@ -1161,6 +1172,8 @@ mod tests {
         }
         let empty = serde_json::from_str::<Detector>("{}").unwrap();
         assert_eq!(empty, Detector::default());
+        let null = r#"{"window":null,"stop":null}"#;
+        assert_eq!(serde_json::from_str::<Detector>(null).unwrap(), empty);
         assert!(!serde_json::to_string(&empty).unwrap().contains("kept"));
     }
 }

@@ -9,9 +9,7 @@
 
 pub use crate::spec::MAX_STOPS;
 use crate::spec::{Kib, Label, Mib};
-use crate::state::tail::{
-    TAIL_FACTOR_DEN, TAIL_FACTOR_NUM, TAIL_FLOOR_S, TAIL_MAX_WINDOW_S, TAIL_MIN_WINDOWS,
-};
+use crate::state::tail::{TAIL_FACTOR_DEN, TAIL_FACTOR_NUM, TAIL_MAX_WINDOW_S, TAIL_MIN_WINDOWS};
 use crate::store::runlog::RunRecord;
 
 /// How many of a label's latest counted runs its need rests on.
@@ -120,13 +118,13 @@ pub fn normal_share(stats: &LabelStats) -> Option<f64> {
 
 /// The label's reservation window in seconds (PROTOCOL.md section 20): with at least
 /// `TAIL_MIN_WINDOWS` runs carrying a `mem_window_s` in (0, `TAIL_MAX_WINDOW_S`], 1.5 times the
-/// largest, rounded up, at least `TAIL_FLOOR_S` and at most `TAIL_MAX_WINDOW_S`; `None` otherwise,
+/// largest, rounded up, at least `floor_s` and at most `TAIL_MAX_WINDOW_S`; `None` otherwise,
 /// and the caller's default (`TAIL_DEFAULT_S`) applies. Any other value is ignored as if absent.
 /// The window is a convenience, not a control: the run-log lines it reads can be appended by any
 /// process of the user, which can already pin needs or write holds. The floor bounds the harm of
 /// a forged or honestly short window, and the range check and the cap keep a forged or corrupt
 /// long one from overflowing; a long window only keeps the need longer.
-pub fn window_s(stats: &LabelStats) -> Option<u64> {
+pub fn window_s(stats: &LabelStats, floor_s: u64) -> Option<u64> {
     let max = TAIL_MAX_WINDOW_S as f64;
     let keys = stats.window.iter().filter_map(|r| r.mem_window_s);
     let keyed: Vec<f64> = keys.filter(|w| *w > 0.0 && *w <= max).collect(); // a NaN fails both
@@ -135,7 +133,7 @@ pub fn window_s(stats: &LabelStats) -> Option<u64> {
     }
     let largest = keyed.into_iter().fold(0.0, f64::max);
     let s = whole_up(largest * TAIL_FACTOR_NUM as f64 / TAIL_FACTOR_DEN as f64);
-    Some(s.clamp(TAIL_FLOOR_S, TAIL_MAX_WINDOW_S))
+    Some(s.clamp(floor_s, TAIL_MAX_WINDOW_S))
 }
 
 /// The 90th percentile of `figure` over the window's runs that have a peak, in KiB, rounded up to
@@ -180,7 +178,7 @@ fn whole_up(x: f64) -> u64 {
 mod tests {
     use super::*;
     use crate::spec::WallNs;
-    use crate::state::tail::TAIL_DEFAULT_S;
+    use crate::state::tail::{TAIL_DEFAULT_S, TAIL_FLOOR_S};
 
     /// 1 GiB in KiB.
     const G: u64 = 1 << 20;
@@ -386,7 +384,7 @@ mod tests {
                 .iter()
                 .zip(0..)
                 .map(|(&k, i)| at(i, |r| r.mem_window_s = k));
-            window_s(&win(runs.collect()))
+            window_s(&win(runs.collect()), TAIL_FLOOR_S)
         };
         let (k, n) = (Some, None);
         // Mutation: learning from 2 keyed runs → 150.

@@ -1,7 +1,6 @@
 //! `status --docker`: Docker Desktop's VM and its running containers, as text and as the `docker`
 //! object of `status --json`.
 // `status` is its one caller and is built after it.
-#![allow(dead_code)]
 
 use std::os::unix::ffi::OsStrExt;
 use std::path::PathBuf;

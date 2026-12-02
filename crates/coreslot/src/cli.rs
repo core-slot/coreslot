@@ -1,5 +1,4 @@
 //! The command line: the commands, the options each one keeps, and their usage texts.
-#![allow(dead_code, reason = "read by the commands that later changes write")]
 
 use std::ffi::{OsStr, OsString};
 use std::time::Duration;

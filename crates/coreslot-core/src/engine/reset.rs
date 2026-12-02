@@ -33,7 +33,7 @@ impl Engine {
             mono: MonoNs(0),
             host: HostNs(0),
         };
-        let queue = self.snapshot(None, zero).map(|s| s.tickets);
+        let queue = self.snapshot(None, || zero).map(|s| s.tickets);
         let queue = queue.unwrap_or_default();
         let (mut h, mut t) = (Vec::new(), Vec::new());
         for n in names.iter().map(|n| n.as_bytes()) {

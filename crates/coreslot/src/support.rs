@@ -40,7 +40,6 @@ const ANSWER_POLL: Duration = Duration::from_millis(250);
 
 /// What a wait for a hold's answer saw last: the view of the hold its predicate held for; no
 /// such hold in a snapshot; or nothing before its bound.
-#[allow(dead_code)]
 pub enum Awaited {
     Done(Box<HoldView>),
     Gone,
@@ -53,7 +52,6 @@ pub enum Awaited {
 /// refuses it. A directory that cannot be used is said once on stderr and ends the command: with
 /// `strict` as `command`'s refusal (a verb), exit 75; without it as `status` says it, exit 3,
 /// since runs fail open while it lasts. A run opens with `Engine::open`, which creates it.
-#[allow(dead_code)]
 pub fn open_engine(io: &mut Io, command: &str, strict: bool) -> Result<Option<Engine>, ExitStatus> {
     let r = match Engine::open_read_only() {
         Ok(e) => return Ok(e),
@@ -103,7 +101,6 @@ pub fn observer_for(
 /// Why a waiter asking `req` waits, for a person, from `snap`, in the Go client's order: the room
 /// it lacks while a hold is live, then the memory level that holds admissions, then a restart's
 /// wait for calm; empty when none applies. A quiet window (`r`) says until whose end instead.
-#[allow(dead_code)]
 pub fn reason_text(r: &WaitReason, snap: &Snapshot, req: &Request) -> String {
     if *r == WaitReason::Quiet {
         let until = Some(quiet_labels(snap)).filter(|q| !q.is_empty());
@@ -179,7 +176,6 @@ fn since(now: WallNs, then: WallNs) -> Duration {
 
 /// The entries ignored per directory of the layout, `queue 1, holds 2`, leaving out a directory
 /// with none; empty when nothing was ignored.
-#[allow(dead_code)]
 pub fn ignored_text(i: &Ignored) -> String {
     let dirs = ["queue", "holds", "cancel", "start", "order"];
     let counts = [i.queue, i.holds, i.cancel, i.start, i.order];
@@ -210,7 +206,6 @@ pub fn mode_name(m: Mode) -> &'static str {
 /// The mode `m` while this machine's override sets it, with `configured` the configuration's
 /// own mode (`WatchView::configured`): switched by hand, which lasts until switched back. The
 /// configuration's mode and the default (`None`) say nothing, as in the reference client.
-#[allow(dead_code)]
 pub fn mode_text(m: Mode, configured: Option<Mode>) -> String {
     let m = mode_name(m);
     let text = configured.map(|c| {
@@ -224,7 +219,6 @@ pub fn mode_text(m: Mode, configured: Option<Mode>) -> String {
 }
 
 /// The command for a message: escaped for a terminal, cut at 200 characters, between backquotes.
-#[allow(dead_code)]
 pub fn command_text(argv: &[OsString]) -> String {
     let words: Vec<&[u8]> = argv.iter().map(|a| a.as_bytes()).collect();
     let text = escape_human(&Untrusted::new(words.join(&b' ')));
@@ -245,13 +239,12 @@ pub fn waiting_tickets(snap: &Snapshot) -> Vec<TicketId> {
 /// for that command, and returns its exit status. A held section names its holder from a
 /// snapshot of `engine` read now, a run refused at once names the holders, and a move next to
 /// itself shows the usage.
-#[allow(dead_code)]
 pub fn refusal(io: &mut Io, command: &str, r: &Refusal, engine: Option<&Engine>) -> ExitStatus {
     use Refusal::*;
     let text = r.text();
     let refused = |t: &str| format!("coreslot: {command} refused: {t}");
     let now = RealClock.now();
-    let read = |sampler: Option<&mut Sampler>| engine?.snapshot(sampler, now).ok();
+    let read = |sampler: Option<&mut Sampler>| engine?.snapshot(sampler, || RealClock.now()).ok();
     let line = match r {
         Usage(Misuse::NextToItself) => format!("coreslot: {text}\n{MOVE_USAGE}"),
         Usage(_) | Timeout(..) | Cancelled | GaveUp(_) => format!("coreslot: {text}"),
@@ -265,7 +258,7 @@ pub fn refusal(io: &mut Io, command: &str, r: &Refusal, engine: Option<&Engine>)
                 let pid = s.section.recorded.map(|a| a.pid).filter(|&p| p != 0);
                 let by = pid.map_or_else(String::new, |p| format!(" by pid {p}"));
                 let held = format!("; the admission section is held{by}");
-                holders_text(&s.holds, now.wall) + if s.section.held { &held } else { "" }
+                holders_text(&s.holds, s.now.wall) + if s.section.held { &held } else { "" }
             });
             format!("coreslot: {text}{tail}")
         }
@@ -329,7 +322,6 @@ fn nothing_done(command: &str) -> &'static str {
 
 /// Looks for `hold` outside the section every 0.25 s, up to `bound`, until `done` holds for its
 /// view or a snapshot no longer shows it; a snapshot that fails is read again.
-#[allow(dead_code)]
 pub fn await_hold(
     engine: &Engine,
     hold: &HoldName,
@@ -337,8 +329,10 @@ pub fn await_hold(
     done: impl Fn(&HoldView) -> bool,
 ) -> Awaited {
     let (mut sampler, id) = (Sampler::new(), hold_id(hold));
-    let seen = poll(bound, |now| {
-        let snap = engine.snapshot(Some(&mut sampler), now).ok()?;
+    let seen = poll(bound, |_| {
+        let snap = engine
+            .snapshot(Some(&mut sampler), || RealClock.now())
+            .ok()?;
         let mut holds = snap.holds.into_iter();
         match holds.find(|h| id.is_some() && hold_id(&h.name) == id) {
             None => Some(Awaited::Gone),
@@ -351,10 +345,9 @@ pub fn await_hold(
 
 /// Whether the ticket `id` left the queue within `bound`, looking outside the section every
 /// 0.25 s; a snapshot that fails is read again.
-#[allow(dead_code)]
 pub fn await_ticket_gone(engine: &Engine, id: &TicketId, bound: Duration) -> bool {
     let gone = poll(bound, |now| {
-        let snap = engine.snapshot(None, now).ok()?;
+        let snap = engine.snapshot(None, || now).ok()?;
         (!waiting_tickets(&snap).contains(id)).then_some(())
     });
     gone.is_some()
@@ -860,7 +853,7 @@ MOVE_USAGE
         let ticket = e.enqueue(&request(1, false, false), &mut || clock.now(), CANCEL_WAIT);
         let (_ticket, snap) = (
             ticket.ok().unwrap(),
-            e.snapshot(Some(&mut sampler), clock.now()),
+            e.snapshot(Some(&mut sampler), || clock.now()),
         );
         let (snap, watch) = (snap.ok().unwrap(), e.store().read_watch());
         let (obs, d) = observer_for(&snap, &watch, &snap.tickets[0], &mut sampler);

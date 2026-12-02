@@ -142,7 +142,7 @@ pub(crate) mod tests {
             match Engine::open_read_only() {
                 Ok(None) => println!("@nothing has run"),
                 Ok(Some(e)) => {
-                    let format = e.snapshot(None, clock).map(|s| s.format);
+                    let format = e.snapshot(None, || clock).map(|s| s.format);
                     let other = matches!(format, Ok(FormatState::Other(9)));
                     let reset = e.reset().is_ok();
                     let ours = matches!(e.store().read_format(), FormatState::Ours);

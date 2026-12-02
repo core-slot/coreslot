@@ -58,12 +58,16 @@ pub fn inherited() -> &'static Inherited {
 static RECORD: extern "C" fn() = record;
 
 /// Runs before the Rust runtime starts. It reads SIGPIPE's disposition, the signal mask and
-/// which of SIGINT, SIGQUIT, SIGTERM and SIGHUP are ignored, and sets an ignored SIGCHLD back
-/// to default.
+/// which of SIGINT, SIGQUIT, SIGTERM, SIGHUP, SIGTSTP, SIGTTIN, SIGTTOU and SIGCONT are ignored,
+/// and sets an ignored SIGCHLD back to default.
 extern "C" fn record() {
     reset_sigchld();
     let mut ignored = SigSet::empty();
-    for sig in [libc::SIGINT, libc::SIGQUIT, libc::SIGTERM, libc::SIGHUP] {
+    let job_control = [libc::SIGTSTP, libc::SIGTTIN, libc::SIGTTOU, libc::SIGCONT];
+    for sig in [libc::SIGINT, libc::SIGQUIT, libc::SIGTERM, libc::SIGHUP]
+        .into_iter()
+        .chain(job_control)
+    {
         if is_ignored(sig) {
             let _ = ignored.add(sig);
         }
@@ -101,6 +105,18 @@ fn is_ignored(sig: i32) -> bool {
     // SAFETY: a null new action only reads the current one into `old`, which is valid for writes.
     let rc = unsafe { libc::sigaction(sig, std::ptr::null(), &mut old) };
     rc == 0 && old.sa_sigaction == libc::SIG_IGN
+}
+
+/// Stops this process with SIGSTOP, which nothing can catch, block or ignore; coreslot runs on
+/// one thread, so the stop takes effect before the call returns, and it returns once the process
+/// is continued.
+pub fn stop_self() -> io::Result<()> {
+    // SAFETY: getpid and kill take and return integers and touch no memory of this process; the
+    // pid is this process's own, never a group or every process.
+    match unsafe { libc::kill(libc::getpid(), libc::SIGSTOP) } {
+        0 => Ok(()),
+        _ => Err(io::Error::last_os_error()),
+    }
 }
 
 /// The calling thread's signal mask.

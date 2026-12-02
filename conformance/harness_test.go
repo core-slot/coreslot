@@ -14,6 +14,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -54,7 +55,9 @@ var (
 )
 
 // Build builds the coreslot CLI and the helper child with the coreslot_testhooks tag, once per
-// test binary, and returns the CLI's path.
+// test binary, and returns the CLI's path. When CORESLOT_BIN names a coreslot binary built with
+// its test hooks, the suite runs that binary instead of building the CLI; the child is built
+// either way.
 func Build(t *testing.T) (bin string) {
 	t.Helper()
 	buildOnce.Do(func() {
@@ -63,13 +66,20 @@ func Build(t *testing.T) (bin string) {
 			buildErr = err
 			return
 		}
-		for _, b := range []struct {
+		builds := []struct {
 			out       *string
 			pkg, name string
 		}{
 			{&bins.coreslot, "./cmd/coreslot", "coreslot"},
 			{&bins.child, "./conformance/child", "child"},
-		} {
+		}
+		if given := os.Getenv("CORESLOT_BIN"); given != "" {
+			if bins.coreslot, buildErr = filepath.Abs(given); buildErr != nil {
+				return
+			}
+			builds = builds[1:]
+		}
+		for _, b := range builds {
 			out := filepath.Join(buildDir, b.name)
 			cmd := exec.Command("go", "build", "-tags", "coreslot_testhooks", "-o", out, b.pkg)
 			cmd.Dir = root
@@ -269,8 +279,37 @@ func calm(swapUsedMiB int64) map[string]int64 {
 }
 
 // SetReadings replaces the named machine readings of every process sharing e's hook directory, as
-// StepClock steps their clock; the readings it leaves out are the host's.
+// StepClock steps their clock; the readings it leaves out are the host's. It keeps the settings
+// WriteConfig made readings.
 func (e Env) SetReadings(nums map[string]int64) {
+	e.t.Helper()
+	merged := map[string]int64{}
+	for name, n := range e.readings() {
+		for _, setting := range settingReadings {
+			if name == setting {
+				merged[name] = n
+			}
+		}
+	}
+	maps.Copy(merged, nums)
+	e.writeReadings(merged)
+}
+
+// readings is what the readings file sets now, empty when there is none.
+func (e Env) readings() map[string]int64 {
+	nums := map[string]int64{}
+	body, _ := os.ReadFile(filepath.Join(e.HookDir, testhooks.ReadingsFile))
+	for _, line := range strings.Split(string(body), "\n") {
+		if name, v, ok := strings.Cut(line, " "); ok {
+			if n, err := strconv.ParseInt(v, 10, 64); err == nil {
+				nums[name] = n
+			}
+		}
+	}
+	return nums
+}
+
+func (e Env) writeReadings(nums map[string]int64) {
 	e.t.Helper()
 	var b strings.Builder
 	for name, n := range nums {
@@ -285,14 +324,34 @@ func (e Env) SetReadings(nums map[string]int64) {
 	}
 }
 
+// settingReadings are the three [watch] settings that became test hooks, by the reading that
+// carries each.
+var settingReadings = map[string]string{"calm_s": "CalmS", "post_kill_s": "PostKillS", "trim_window_s": "TrimWindowS"}
+
 // WriteConfig writes body as the state directory's config.toml (PROTOCOL.md section 5.3: under
-// the override the configuration lives there), creating the directory when needed.
+// the override the configuration lives there), creating the directory when needed. A line that
+// sets calm_s, post_kill_s or trim_window_s is not written: its value is merged into the readings
+// the trace has set, which the binary reads instead.
 func (e Env) WriteConfig(body string) {
 	e.t.Helper()
 	if err := os.MkdirAll(e.Dir, 0o700); err != nil {
 		e.t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(e.Dir, store.ConfigFile), []byte(body), 0o600); err != nil {
+	var kept strings.Builder
+	settings, found := e.readings(), false
+	for _, line := range strings.SplitAfter(body, "\n") {
+		key, v, _ := strings.Cut(strings.TrimSpace(line), " = ")
+		n, err := strconv.ParseInt(v, 10, 64)
+		if name, ok := settingReadings[key]; ok && err == nil {
+			settings[name], found = n, true
+			continue
+		}
+		kept.WriteString(line)
+	}
+	if found {
+		e.writeReadings(settings)
+	}
+	if err := os.WriteFile(filepath.Join(e.Dir, store.ConfigFile), []byte(kept.String()), 0o600); err != nil {
 		e.t.Fatal(err)
 	}
 }
