@@ -54,7 +54,9 @@ var (
 )
 
 // Build builds the coreslot CLI and the helper child with the coreslot_testhooks tag, once per
-// test binary, and returns the CLI's path.
+// test binary, and returns the CLI's path. When CORESLOT_BIN names a coreslot binary built with
+// its test hooks, the suite runs that binary instead of building the CLI; the child is built
+// either way.
 func Build(t *testing.T) (bin string) {
 	t.Helper()
 	buildOnce.Do(func() {
@@ -63,13 +65,20 @@ func Build(t *testing.T) (bin string) {
 			buildErr = err
 			return
 		}
-		for _, b := range []struct {
+		builds := []struct {
 			out       *string
 			pkg, name string
 		}{
 			{&bins.coreslot, "./cmd/coreslot", "coreslot"},
 			{&bins.child, "./conformance/child", "child"},
-		} {
+		}
+		if given := os.Getenv("CORESLOT_BIN"); given != "" {
+			if bins.coreslot, buildErr = filepath.Abs(given); buildErr != nil {
+				return
+			}
+			builds = builds[1:]
+		}
+		for _, b := range builds {
 			out := filepath.Join(buildDir, b.name)
 			cmd := exec.Command("go", "build", "-tags", "coreslot_testhooks", "-o", out, b.pkg)
 			cmd.Dir = root
