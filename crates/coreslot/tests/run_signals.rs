@@ -209,13 +209,15 @@ fn alive(pid: i32) -> bool {
 
 /// Each of SIGINT, SIGQUIT, SIGTERM and SIGHUP sent to the run's pid reaches the command's own
 /// group, a shell and the grandchild it runs in the foreground: both die, and the run exits 128
-/// and the number, the shell's status, with no hold left. Mutation: relay to the command's pid
-/// alone (the grandchild lives on, and the shell waits for it).
+/// and the number, the shell's status, with no hold left. The grandchild closes the hold's
+/// descriptor: one that still held it as the run released (a dump of its core can keep it alive
+/// that long) would leave the hold to reconciliation. Mutation: relay to the command's pid alone
+/// (the grandchild lives on, and the shell waits for it).
 #[test]
 fn a_signal_to_the_run_reaches_the_command_group() {
     let dir = Scratch::new("group");
     let script = "ulimit -c 0; echo $$ > \"$0\"; \
-                  sh -c 'echo $$ > \"$0\"; exec sleep 5' \"$1\"; :";
+                  sh -c 'echo $$ > \"$0\"; exec sleep 5 3>&-' \"$1\"; :";
     for (n, (sig, name)) in SIGNALS.into_iter().enumerate() {
         let (sh_file, gc_file) = (dir.path(&format!("sh{n}")), dir.path(&format!("gc{n}")));
         let run = dir.start(script, &[&sh_file, &gc_file], None);
