@@ -4,80 +4,95 @@
 [![Release](https://img.shields.io/github/v/release/core-slot/coreslot?sort=semver)](https://github.com/core-slot/coreslot/releases/latest)
 [![License: MIT](https://img.shields.io/github/license/core-slot/coreslot)](LICENSE)
 
-Several coding agents on one laptop each run their own test suite, type check or build, and each of
-those sizes itself to the whole machine. Together they use more memory than the machine has: it
-swaps, the work slows to a crawl, and in the end the machine freezes or the kernel kills something
-you cared about. On the Claude Code tracker, a Mac running a workflow of many agents ended with its
-swap full ([anthropics/claude-code#101193](https://github.com/anthropics/claude-code/issues/101193)).
+Four coding agents on one laptop each start a test suite or a build, and each of those sizes itself
+to the whole machine. Together they need more memory than the machine has: it swaps, everything
+slows to a crawl, and in the end the kernel kills something you cared about. On the Claude Code
+tracker, a Mac running many agents ended with its swap full
+([anthropics/claude-code#101193](https://github.com/anthropics/claude-code/issues/101193)).
 
-`coreslot` is a memory guard for those heavy commands. [Install](#install) it and put it in front of one:
+**coreslot is a memory guard for those heavy commands**, on macOS (Apple silicon) and Linux. Put
+`coreslot run` in front of one, and it starts when the machine has the memory for it.
+
+<!-- DEMO: a 20-second recording of docs/demo/demo.sh goes here once the maintainer has approved it. -->
 
 ```sh
-coreslot run --restart=yes -- go test ./...   # starts when the machine has the memory for it
-coreslot status                                # what runs, what waits, whether the watchdog is protecting
+curl -fsSL https://github.com/core-slot/coreslot/releases/download/v0.15.0/coreslot_0.15.0_darwin_arm64.tar.gz | tar -xzf - coreslot
+sudo install -d /usr/local/bin && sudo install coreslot /usr/local/bin/   # or any directory on your PATH
 ```
 
-- **It starts a command when the memory is there.** A command starts when the memory the machine
-  can really hand out, less what running commands are still expected to grow into and a small
-  reserve, covers what that command typically needs, learned from its earlier runs. Otherwise it
-  waits in one first-in, first-out queue. A command that fits may pass the head of the queue when
-  its earlier runs say it will be done before the head could start, or, while the head does not fit
-  and the kernel reports normal memory pressure, out of turn: one at a time, and for no longer than
-  it has itself watched the head wait. A
-  command with no earlier run never passes. The exception is
-  container work: while another command runs, a command named `docker`, `docker-compose` or
-  `podman` with no pinned need passes the queue, with or without
-  earlier runs ([how it decides](#how-it-decides)). When no coreslot command is running, the head of
-  the queue always starts.
-- **It stops the newest commands only under real danger.** A little swap is survivable, so it does
-  not kill for a full memory. It kills when the machine is paging and coreslot's own commands are
-  losing a large share of their time to it, or when swap is about to run out
-  ([exact conditions](#when-it-kills)), and it starts with the newest. It restarts each one by itself
-  once memory is calm.
-- **It never touches what it did not start.** It kills only the process group of a command that its
-  own `coreslot run` started and has not yet reaped.
-- **There is no daemon, no root and no setup.** State is a directory of files and `flock(2)` locks,
-  so a killed run never leaks its reservation, and a client written from
-  [`PROTOCOL.md`](PROTOCOL.md) shares the same budget.
+On Linux take `linux_amd64` or `linux_arm64`; [Install](#install) checks the checksum and the
+build provenance first. Then:
 
-**Measured.** These runs used the v0.4.0 and v0.4.1 releases and have not been repeated since;
-admission has changed in later releases, from v0.5.0 on ([changelog](CHANGELOG.md)). On a 16 GB
-MacBook Air, four agents started a VS Code type check (twice), FastAPI's
-tests and SQLAlchemy's ORM tests at once, five times unwrapped and five times under `coreslot run`,
-in alternating order. Unwrapped, the machine sat at memory pressure warn for 66 to 115 s of each set
-and wrote 8 to 13 GiB to swap; under coreslot it never left normal and wrote none, and the agents'
-mean time to a verdict was 0.41 of the unwrapped one (median over the pairs). Both held in 5 of 5
-pairs against a criterion committed before them. Against the best fixed semaphore, one command at a
-time, coreslot was within 5 % in three of five pairs, not five (median 1.02, worst 1.27: it lets
-two suites that each use every core run together when both fit in memory). With room for all the
-commands it stayed within 5 % of unwrapped in five of five pairs (median 1.005, worst 1.036), a
-narrow result that one slow unwrapped set carries. A third, overnight run on the v0.4.1 release
-asked all of it again with more pairs, each claim registered before its sets: coreslot beat
-unwrapped in 10 of 10 pairs (K/F 0.40), was within 5 % of the semaphore of one in 23 of 24 pairs
-over all 24 arrival orders (median 1.003), and within 5 % of unwrapped with room in 20 of 20 (median
-1.000, worst 1.012); the watchdog demo met its four checks in five of five. One machine, one stand
-([the runs, their records and their limits](evidence/air-v04/README.md)).
+```sh
+coreslot run --restart=yes -- go test ./...   # starts when the memory is there
+coreslot status                                # what runs, what waits, and why
+```
 
-**For coding agents.** A [Claude Code plugin](integrations/claude-code/README.md) refuses a bare
-`go test ./...`, `cargo test` or `pytest -n 8` once and offers it back as
-`coreslot run --restart=yes -- <the same command>`:
+What happens next:
+
+- **It waits for room, in one queue.** The first run of a command reserves a default (the smaller
+  of 4 GiB and a quarter of the machine's memory); later runs reserve what its earlier runs used.
+  A command that does not fit waits its turn and says why.
+- **It stops its own commands only under real danger.** When the machine is paging hard or swap is
+  about to run out, it kills the newest restartable command it started and runs it again once
+  memory is calm.
+- **It guards only what you start with `coreslot run`.** Nothing else is queued, slowed or killed.
+  There is no daemon and no root: the state is a directory of files and `flock(2)` locks.
+
+## For coding agents
+
+A [Claude Code plugin](integrations/claude-code/README.md) refuses a bare `go test ./...`,
+`cargo test` or `pytest -n 8` once and offers it back as `coreslot run --restart=yes -- <the same
+command>`:
 
 ```text
 /plugin marketplace add core-slot/coreslot
 /plugin install coreslot@coreslot
 ```
 
-Other agents get the same rule as a line in their instructions
+Other agents get the same rule as one line in their instructions
 ([the snippet](integrations/claude-code/README.md#other-coding-agents)).
 
-**Status:** `v0`. macOS on Apple silicon is the supported platform and Linux is experimental;
-there is no build for Intel Macs or Windows. The watchdog's yellow and red points were chosen
-on recorded runs of two Macs and its other defaults are not calibrated ([what the records
-show](calibration/README.md#what-the-defaults-rest-on)). Until `v1.0.0` anything may change between
-minor releases, the CLI, the configuration and `status --json` included, and the
-[changelog](CHANGELOG.md) says what did. The on-disk format is versioned
-([`PROTOCOL.md` section 15](PROTOCOL.md#15-formats-and-an-unimplemented-format)): a client never
-uses a state directory of another format, and `coreslot doctor --reset` moves one to its own.
+## Measured
+
+All of this is 0.15.0, measured on 2026-12-02.
+
+**No slower than 0.14.0 on real checks.** On a 16 GiB MacBook Air (Apple M4, `Mac16,12`), the
+published 0.15.0 binary and the Go 0.14.0 one each ran the same set ten times: four agents, arriving
+1 s apart, start five real checks (a VS Code type check twice, FastAPI's ruff and its tests,
+SQLAlchemy's ORM tests), in ten arrival orders, with the version that goes first alternating and a
+rest before every set. The criterion, registered before the first pair, was 0.15.0's mean time from
+an agent's arrival to its verdict at most 1.04 times 0.14.0's in at least 9 of 10 pairs. It held in
+10 of 10 (median ratio 0.995, range 0.936 to 1.035). Neither version failed a check, grew swap or
+stopped a command. This mix fits in the Air's memory, so it shows that the rewrite queues no worse;
+it does not show the protection itself.
+
+**What coreslot itself costs.** The same Air, a pre-release build of 0.15.0 (the release's code
+without its last fix, which changes only `status` when nothing runs) against Go 0.14.0, two runs
+each, alternating. Long rows are per process over a 120 s window after a 15 s warm-up; one-shot rows
+are the median of 200 runs. The local record is off, as it is by default.
+
+| | 0.15.0 | 0.14.0 |
+|---|---|---|
+| a `coreslot run` watching its command: CPU | 2.81 to 3.14 ms per second | 3.48 to 4.13 ms |
+| its physical footprint | 2.55 to 2.56 MiB | 10.91 to 11.72 MiB |
+| its threads and wakeups | 1 thread, 1.34 to 1.48 wakeups per second | 12 to 13, 50.0 to 52.8 |
+| a run waiting behind the head of the queue: CPU | 0.58 to 0.68 ms per second | 0.75 to 0.92 ms |
+| `coreslot run -- true`, start to exit | 4.36 to 4.37 ms | 6.65 to 6.72 ms |
+| `coreslot status --json` beside 5 running commands | 1.86 to 1.87 ms | 3.71 to 3.72 ms |
+
+On Linux (WSL2 on an AMD Ryzen 7 5700G, the same scenarios and day, a build of 0.15.0's code
+before its last two fixes), a watching run used 1.98 to 2.05 ms of CPU per second and 0.25 to
+0.26 MiB of private memory, against 0.14.0's 3.34 to 3.35 ms and 6.98 to 7.01 MiB. The macOS
+binary is 1,448,448 bytes; each release archive is under 900 kB.
+
+**Not covered.** No container ran in the acceptance run, and no command came near a stop, so the
+watchdog's stop and restart were not exercised. Linux had no acceptance run, only the cost
+measurement. It is one machine and one mix of checks.
+
+Earlier releases were measured against running the same work without coreslot
+([the runs, their records and their limits](evidence/air-v04/README.md)). Admission has changed
+since v0.5.0, so those numbers are not repeated here.
 
 ## When you do not need coreslot
 
@@ -89,146 +104,13 @@ uses a state directory of another format, and `coreslot doctor --reset` moves on
 
 | Instead of coreslot | Good at | Where it stops |
 |---|---|---|
-| cgroup memory limits (`systemd-run -p MemoryMax=`) | A hard cap the kernel enforces | A command over its cap is killed, not queued; Linux only. Pair one with coreslot for a hard cap: coreslot decides when to start, the cap bounds what one command may take. |
-| `earlyoom`, `systemd-oomd` | Keeping a Linux machine alive when memory runs out | They kill whatever their policy picks, anywhere on the machine, with no queue and no restart. |
-| `make -j` and its jobserver | Sharing job slots inside one build tree | Each top-level build has its own pool, and memory is not counted. |
-| GNU `sem`, a semaphore script | Simple, and fine when one slot count fits every command | A fixed slot count for all commands: it does not know what a command needs or how much memory is free. |
+| Tuning each tool (`make -jN`, `pytest -n`, `--maxWorkers`) | No new tool; the right fix when one command runs at a time | Each tool sizes itself without knowing the others, so four tuned commands still overlap, and a worker count is not a memory size. |
+| `nice`, `taskset` | Keeping the desktop responsive under CPU load | They share CPU time, not memory: a lower priority does not make a test suite need less of it. |
+| cgroup memory limits (`systemd-run -p MemoryMax=`) | A hard cap the kernel enforces | A command over its cap is killed, not queued; Linux only. Pair one with coreslot: coreslot decides when to start, the cap bounds what one command may take. |
+| The kernel's out-of-memory killer, or a userspace one | Keeping a machine alive when memory runs out | It acts after the slowdown, picks its victim anywhere on the machine, your editor included, and neither queues nor restarts. |
+| GNU parallel's `sem`, a lock file | Simple, and fine when one slot count fits every command | One fixed count for all commands: it does not know what a command needs or how much memory is free. |
+| The `make` jobserver | Sharing job slots inside one build | Each top-level build has its own pool, and memory is not counted. |
 | Running agents in the cloud | Not sharing a laptop at all | Do it where you can; coreslot is for work that stays on your machine. |
-
-## How it decides
-
-**Admission.** A command's need is `--mem`, else the `mem` of its label in
-[`needs.toml`](#configuration), else the 90th percentile of what the label's last 20 counted runs
-held ([`PROTOCOL.md` section 20](PROTOCOL.md#20-run-log)): the level a run's memory held for about
-10 s, at most 1 GiB under its peak, or its peak for a run shorter than that. Brief peaks are
-therefore not reserved: the watchdog acts when pressure lasts, a stopped run comes back with its
-label's peak reserved, and a label pinned in `needs.toml` reserves its full peak, which `coreslot
-stats` prints. Else 1 MiB for a command named
-`docker`, `docker-compose` or `podman`, else the smaller of 4 GiB and a quarter of the machine's memory. The room is the free memory
-(on macOS free, speculative, purgeable and file-backed pageable pages; on Linux `MemAvailable`),
-less the reserve, less what each running command still has to grow into (its need less what it uses
-now). A command starts when its need fits the room. A running command reports what it uses every
-2 s, so before a command starts beside running ones, coreslot measures them at that moment rather
-than trust their last report, and waits if the room is not there now. A need larger than the machine's memory less the
-reserve starts only when no other coreslot job runs. The wait of 0.13 for memory outside coreslot to stop growing
-is off, since it took the growth of coreslot's own Docker containers for outside growth. Waiting runs say why, and queued ones where they stand, when they begin to wait and every 30 s; a tool with
-a time limit of its own can expire first, so run coreslot in the background or raise the limit.
-
-**After the peak.** A command whose need was not pinned, learned or the default, does not keep its
-whole need reserved until it ends. Once it has run for its label's window, it reserves the most it
-used within that window plus a margin (a tenth of its need, at least 256 MiB), never more than its
-need, and its reservation rises again at the next report when it grows. The window is learned from
-the label's runs: each run records the longest stretch after which its memory still came back to
-near its later peak, and the window is 1.5 times the longest of those over the last 20 runs, at
-least 2 minutes; 10 minutes until 3 runs have recorded one. `coreslot stats` prints it. A need
-pinned with `--mem` or in `needs.toml`, a command with Docker work, a need larger than the machine's
-memory less the reserve and a restart keep their whole need. A command that grows back past what was
-released, on a machine that is short meanwhile, is the watchdog's.
-
-**Container work.** A container's processes are not in the command's tree, so the run's footprint
-leaves them out. Container work is a command named `docker`, `docker-compose` or `podman`, or a run whose tree
-holds one or, on macOS, talks to a socket named `docker.sock`. A program named `docker` counts
-whatever it is, a wrapper script of your own included. While another command runs, a command so
-named waits only on the machine's real memory: it passes the queue and ignores what running commands
-still have to grow into, but it waits below the reserve and at the yellow level and above. With none
-running it queues like any other, so the head of the queue goes first. A `mem` pin in `needs.toml`
-or `--mem` reserves and queues as usual. No container work is stopped to free memory. coreslot
-cannot see inside a VM, so it does not prevent a container being killed there, and after its work a
-VM's memory can stay out of the host's free memory for a long time, which later commands wait on.
-A run marked from its tree starts like any other, and is only spared from then on. On Linux coreslot
-goes by process names alone. It does not see a client that connects by TCP, a Podman library client
-on macOS, a call shorter than a second, or a client outside the run's tree. So an indirect command
-whose only Docker call is a quick `docker run -d` stays ordinary work and can be stopped: give it
-`--restart=no`, or `no_restart` in `needs.toml`. Docker Desktop is supported on Docker VMM, whose
-VM `coreslot status --docker` reads.
-
-**Labels are automatic.** Without `--label`, the label is the command's shape (its executable and
-up to two leading word-like arguments: `go test`, `npm run test`) and the name of the git repository
-it runs in, such as `go test@proj`. The worktrees of one repository share it, so a label's history
-and its `needs.toml` entry follow the project, not the directory.
-
-A command behind a launcher (`caffeinate`, `env`, `nice`, `nohup`, `stdbuf`, `time`, `timeout`) takes
-the shape of the command it runs, found past the launcher's arguments that start with a digit or
-contain `=` and taken again when it is a launcher too: `timeout 10m npx jest` is `npx jest@proj`,
-`env A=1 timeout 10m npm run check` is `npm run check@proj` and `timeout 10m ./scripts/x.sh` is
-`x.sh@proj`. Those skipped arguments never reach the label. A launcher followed by an option
-(`nice -n 10 make`, `time -p make`), an empty argument or no command keeps its own name; give such
-commands a `--label`.
-
-The label is only that shape and name, so commands that share them share one learned need. Two cases
-to know. First, the shape ends at the first argument that starts with `-` or a digit, or contains
-`/`, `=` or `.`, so a command run by an interpreter or a shell collapses to its label:
-`python -m pytest` and `python -m mypy` both become `python@proj` (`python3` gives `python3@proj`),
-and `sh -c '…'` becomes `sh@proj`. Give such commands a `--label` of their own. Second, the
-repository part is the directory name only, not its path, so two repositories with the same
-directory name share their automatic labels. A `--label` separates them; a `needs.toml` key on the
-shared label pins one need for both.
-
-### When it kills
-
-Every running `coreslot run` measures how much of its command's time goes to memory work: system
-time, plus page-wait time where macOS reports it, as a share of the command's running time, beyond
-what that label normally spends. One shared state turns those measurements into a level, only while the
-kernel is actually paging:
-
-| Level | When | Effect |
-|---|---|---|
-| yellow | the commands lose noticeably more time to memory than their normal | nothing new starts; starts resume one at a time after it clears |
-| red | they lose a large share of it for tens of seconds | a stop round: the newest commands are killed until their footprints cover how far free memory is under the reserve |
-| floor | swap is nearly out of room and still growing | the same stop round, at once, and it may take a command that is still learning |
-
-A command whose tree holds under 128 MiB adds nothing to the share of time lost to memory, so it never
-makes the level yellow or red by itself.
-
-A red round may spare its newest victim when it is nearly finished and stop the next newest instead,
-if that one alone covers what the round must free, holds at least 128 MiB, and has done less CPU
-work. Nearly finished means
-a command whose label has at least 10 earlier runs, whose CPU time so far, against the median CPU
-time of those runs, says it will end within the label's typical run time (slowed by the share of its
-recent time it lost to memory). A later round spares it again only before the time that first
-estimate gave and while the estimate keeps shrinking. The run says so:
-`coreslot: kept … (memory red, about 9 s left, 80% done, until 12:00:10)`. A floor round spares
-nothing.
-
-A stopped command is killed with `SIGKILL` and put back in the queue at its **first arrival**, so it
-keeps its place; it starts again once memory has been calm for a while and there is room for it
-with a margin. After the third stop it gives up with the refusal code and prints `coreslot: gave up
-after 3 memory stops`. After a floor stop the run also tells the agent to free memory outside
-coreslot before the command comes back.
-
-Never stopped: the oldest running command, a command run with `--restart=no`, a command whose
-label has `no_restart = true` in `needs.toml` (which wins over `--restart=yes`), a command that shares coreslot's process group (a run in a terminal
-or a run nested inside another run's reservation), container work (a command named `docker`,
-`docker-compose` or `podman`, or a run seen using one), a run outside the budget and anything
-coreslot did not start. A stop kills the command's process group: a process that left it (`setsid`, a build
-daemon, a dev server) survives and may still hold memory or a port when the command comes back. A
-command that exits `SIGKILL` for another reason is reported and not restarted. A `--no-wait` run
-whose command is stopped refuses instead of restarting it. The thresholds are fixed
-([`PROTOCOL.md` section 22](PROTOCOL.md#22-timing-constants)); [the calibration
-notes](calibration/README.md#what-the-defaults-rest-on) say what recorded runs of two Macs show about
-each default, and which are not calibrated. See
-[`PROTOCOL.md` section 23](PROTOCOL.md#23-the-watchdog) for the exact rules. `[watch] mode = "observe"` runs everything but
-the kill and says what it would have stopped. `coreslot watch observe` or `coreslot watch enforce` switches
-the mode on this machine without touching the configuration, until `coreslot watch config`;
-`status` says which mode applies and where it comes from. A stop round already written
-still acts after a switch to observe.
-
-A command is judged only once a run of its label has completed and measured that. Until then coreslot does
-not know what is normal for it (the median share its earlier runs measured, the same way, while the
-kernel was not paging), so it does not count towards the level and no red round
-stops it; only a floor round does, after every command that has a normal share. A run shorter than
-one sampling period (2 s), or one during which the kernel paged all along, measures no share and
-leaves its label learning. A learning command still holds its memory, and `status` says the
-watchdog is learning and how many running commands have no normal share yet.
-
-On Linux the run also raises its own `oom_score_adj` to 500, so the kernel's out-of-memory kill
-takes a coreslot command before your desktop; a `--restart=no` run, a label with
-`no_restart = true` and a command named `docker`, `docker-compose` or `podman` keep their score.
-The floor needs swap to grow, so on a host without swap it never fires and the kernel's
-out-of-memory killer acts instead, and the paging gate opens on any rise of the memory stall, which
-is nearly every period. A label's normal share is measured only while the gate is closed, so on
-Linux most labels stay learning: red rounds stop almost nothing there, and only the floor acts,
-which needs swap. Linux is experimental and its defaults are not calibrated.
 
 ## Install
 
@@ -253,20 +135,16 @@ Or build it from a checkout with the Rust toolchain that `rust-toolchain.toml` n
 cargo install --locked --path crates/coreslot
 ```
 
-The binaries are not signed with an Apple Developer ID. A binary built with `cargo` is not
-quarantined, but an archive downloaded with a browser is: if macOS refuses to run
-the extracted binary, clear the attribute once:
+There is no Homebrew formula for this release and no build for Intel Macs or Windows. The binaries
+are not signed with an Apple Developer ID. `curl` and `cargo` do not quarantine what they write, but
+a browser does: if macOS refuses to run a binary extracted from a downloaded archive, clear the
+attribute once with `xattr -d com.apple.quarantine ./coreslot`.
 
-```sh
-xattr -d com.apple.quarantine ./coreslot
-```
-
-`coreslot version` prints the version and the protocol formats it implements. A state directory of
-another format is not used: runs start unbudgeted with a notice until `coreslot doctor --reset`,
-which keeps the run log, so no label learns its memory need again; to make the labels learn again,
-remove `log/runs.jsonl` and `log/runs.1.jsonl` from the state directory.
-
-To uninstall, remove the binary, the state directory and `~/.config/coreslot/`.
+`coreslot version` prints the version and the protocol format it implements (8). **Upgrading from
+0.14.0 or earlier:** 0.15.0 does not use an older state directory; its runs start unbudgeted with a
+notice until `coreslot doctor --reset`, which keeps the run log, so no command learns its memory
+need again. Do not run 0.14.0 and 0.15.0 on one machine. To uninstall, remove the binary, the state
+directory and `~/.config/coreslot/`.
 
 ## Usage
 
@@ -276,18 +154,30 @@ coreslot run --restart=yes --mem 3G -- make test          # say what it needs wh
 coreslot run --restart=yes --label gate:unit -- npm test  # a label of your own
 coreslot run --restart=no -- ./migrate.sh                 # never killed and run twice
 coreslot status            # the watchdog's level, running commands, the queue; --json for scripts
-coreslot status --docker   # also Docker Desktop's VM and each running container, read from the Docker socket
-coreslot stats             # per label, what the need and the reservation's window are learned from
+coreslot status --docker   # also Docker Desktop's VM and each running container
+coreslot stats             # per label, what its need is learned from
 coreslot report            # the last 7 days: runs, waits, memory stops, heaviest labels
 coreslot doctor            # state directory, filesystem, permissions, format, readings
-coreslot cancel <ticket-id>   # or: coreslot cancel --label L; withdraws a waiting request
-coreslot start <ticket-id>    # starts a waiting job now, out of turn
+coreslot cancel <ticket-id>   # withdraw a waiting request; or --label L
+coreslot start <ticket-id>    # start a waiting job now, out of turn
+coreslot move <ticket-id> --first   # or --last, --before <id>, --after <id>
 coreslot quiet <id>           # while this job runs, no other job starts; --off removes the mark
 coreslot no-stop <id>         # the watchdog never stops this job; --off removes the mark
-coreslot move <ticket-id> --first   # or --last, --before <id>, --after <id>; changes its place, keeps its run
 coreslot trim <hold-id>       # a running job reserves what it uses; --to SIZE: at least SIZE
-coreslot stop <hold-id>       # SIGTERM to a running job's run once its pid checks out; not restarted
+coreslot stop <hold-id>       # SIGTERM to a running job's run; it is not restarted
 ```
+
+`coreslot <command> --help` prints each command's usage, and [`PROTOCOL.md`](PROTOCOL.md) sections 13
+and 12.5 define `cancel`, `move`, `start` and `trim` exactly.
+
+While it waits, a run prints why, and every 30 s again:
+
+```text
+coreslot: waiting for mem 28.8 GiB: position 1 (0s); needs 28.8 GiB, 0 MiB free; holders: sleep pid 36022 mem 28.8 GiB (0s); if your tool has a time limit, run this in the background or raise the limit
+```
+
+An agent's tool call can time out before the wait ends, so run long waits in the background or raise
+the tool's limit.
 
 **`--restart=yes|no` is required** wherever coreslot could stop the command: when memory runs
 short it kills the newest commands and runs them again from scratch. `--restart=yes` is for a
@@ -295,108 +185,79 @@ command that is safe to kill at any moment and run again (tests, builds, linters
 `--restart=no` for anything that changes the world outside its own output (databases,
 migrations, deploys, pushes, sending messages, writing shared files), which is then never
 stopped. When unsure, choose no. Without it such a run refuses with a usage error (exit 64) that
-says so. Where the command is never stopped anyway (a run in a terminal, a run
-nested inside another run's reservation, a run outside the budget) the flag is not required;
-there `--restart=no` only keeps the Linux `oom_score_adj` the run would otherwise raise, and
-`--restart=yes` changes nothing. A command named `docker`, `docker-compose` or `podman` needs no
-flag and does not honour `--restart=yes`: a stop would kill the client and leave its container
-running. With no pin and no history it needs 1 MiB. `sh -c 'docker run ...'` is not such a command:
-only the name of the command itself counts.
+says so. A run in a terminal, a run nested inside another run, and a command named `docker`,
+`docker-compose` or `podman` are never stopped and need no flag.
 
-`--no-wait` refuses at once instead of queueing, `--timeout D` bounds all the waiting of the run,
-restarts included, counted from its start (it never stops a running command), and
-`--on-timeout run` runs the command without the budget when the timeout passes; a restart that
-waits past it refuses. The command inherits the descriptor that holds its reservation
-([`PROTOCOL.md` section 17](PROTOCOL.md#17-descriptor-and-environment-contract)).
+`--no-wait` refuses at once instead of queueing; `--timeout D` bounds all of the run's waiting,
+restarts included, and `--on-timeout run` then runs the command outside the budget. To stop a run,
+send `SIGTERM` to the `coreslot run` process, which relays it to the command's process group, or use
+`coreslot stop <hold-id>`. Run a pipeline as one command with a label of its own:
+`coreslot run --restart=yes --label gate:pipe -- sh -c 'a | b'`.
 
-**Nested runs are pass-through.** A `coreslot run` started inside another run's reservation does not
-queue: it runs inside its parent's, and its memory counts in the parent's footprint. Its command
-stays in its parent command's process group, so stopping the parent stops it too.
+### Labels are automatic
 
-**Stop a run by signalling coreslot.** Without a terminal, `run` starts its command in a
-process group of its own and relays signals to it, which a SIGKILL of coreslot's group cannot do:
-the command would live on holding the reservation. Send `SIGTERM` to the `coreslot run` process,
-which relays it to the command's group, or use `coreslot stop <hold-id>`.
+Without `--label`, the label is the command's shape (its program and up to two leading word-like
+arguments: `go test`, `npm run test`) and the name of the git repository it runs in, such as
+`go test@proj`. The worktrees of one repository share it, so what a label learns follows the
+project. A launcher (`caffeinate`, `env`, `nice`, `nohup`, `stdbuf`, `time`, `timeout`) takes the
+shape of the command it runs: `timeout 10m npx jest` is `npx jest@proj`.
 
-**Run a pipeline under one `coreslot run`.** The stages of `a | b` run at the same time: write
-`coreslot run --restart=yes --label gate:pipe -- sh -c 'a | b'` so that they are one command with one need. The
-`--label` matters here: without it the pipeline is labelled `sh@proj`, like every other `sh -c`.
-
-**Lower a running job's reservation by hand.** A job reserves what it asked for until it ends,
-even when it uses far less, and the queue waits on what it may still grow into. `coreslot trim
-<hold-id>`, with the id `coreslot status` shows at the end of the job's line, asks the job's own
-`coreslot run` to reserve what the job has used lately (its largest reading of the last minute) plus a margin of a tenth of its need, at least 256 MiB, instead of what
-it asked for. A job younger than that window keeps what it asked for until it is that old, and the
-reservation rises again as the job grows, never above what it asked for. `coreslot trim <hold-id>
---to 6G` sets a value instead: once that window is full the job reserves at least 6 GiB, more while
-its use calls for more, up to what it asked for, and a size above that is exit 64. It raises the
-room and nothing more: it does not change the queue's order, and nothing is admitted past the room. The
-job's run must be a coreslot that knows the request; an older one never answers, and `trim` says
-so. It is your call and your risk: if the job grows back and memory runs short, a stop round stops
-the newest restartable job, which may be another one. There is no undo: a trim holds until the
-job's attempt ends, and a job that is stopped and restarted comes back untrimmed, with its full
-need. For a container command the reservation follows the client's own memory, not its
-containers'. Exit status 75 means nothing was written; `trim` also exits 0 when the run never
-answers. Any process of yours can trim any of your jobs, and the job's own session learns of it
-from the one line its `coreslot run` prints. `status` marks such a job `trimmed` and shows
-`(asked …)` beside what it reserves; `status --json` has each hold's `id`, `asked_mib` and
-`trimmed`.
-
-**Start a waiting job now.** `coreslot start <ticket-id>` starts a waiting job at
-once, ahead of the queue and whatever memory is free: its own `coreslot run` acts on the request at
-its next poll, and `start` waits up to 8 s for it. Its full need still
-counts, so the room may go below zero and other jobs wait until memory frees up; if memory runs out,
-the watchdog may stop it as it would any job that queued when it did, and a job stopped that way
-comes back as an ordinary waiting job. The job's run must be a coreslot that knows the request; an
-older one never answers, and `status --json` then marks the request `unanswered` after 10 s. Exit
-status 75 means nothing was written. `status` marks such a job `started now, out of turn`, and
-`status --json` has each hold's `forced` and the pending `start_requests`.
-
-**Mark a job.** Two marks, set on a waiting or a running job by the id `coreslot status` shows, and
-removed with `--off`; they combine, and neither changes the job's place in the queue or anyone
-else's:
-
-- `coreslot quiet <id>`, a quiet window: while the job runs, no other job is admitted; jobs already
-  running go on. On a running job it closes admissions within about a second; a waiting job keeps
-  its place and its window opens when it starts, in its turn. The window ends when the job ends,
-  however it ends (exit, crash, a stop by the watchdog), or with `--off`. Several waiting quiet jobs
-  start one after another; several running ones hold the window until the last ends. `coreslot
-  start` still starts a job during a window. A `coreslot run` that the quiet job
-  itself starts runs inside the job's grant instead of waiting for its window. A quiet window is no
-  reservation: the job still needs its room, and the watchdog may still stop it.
-- `coreslot no-stop <id>`: the watchdog never stops the job; a round stops another job instead, or
-  none, which is what the machine would do without coreslot. It does not keep the machine out of
-  swap.
-
-`status` shows `quiet window` and `do not stop` on the job's line, and `status --json` each hold's
-and ticket's `quiet` and `no_stop`. Any process of the user can set or remove a mark. Exit status 75
-means nothing was changed.
-
-### What it did: `coreslot report`
-
-`coreslot report [--days N] [--json]` reads the run log of the last N days (7 by default) and
-prints what was measured: the runs, their labels and attempts (a stopped command's restart is a
-new attempt of the same run); the attempts that waited 1 s or more, with the total, median, p90 and
-longest wait, and how many waited over 2 and over 10 minutes, where an agent's tool call may time
-out (Claude Code's Bash tool waits 2 minutes by default, 10 at most); the attempts stopped for
-memory and the run time lost to those stops, and the runs that gave up; and the heaviest labels by
-memory peak, with their need, run time and wait; a label with container work is marked, since its
-peak and need leave out its containers. `--json` prints the same as one document (schema 1). Lines that do not decode, lie in the future or hold an impossible value are skipped
-and counted.
-
-What the runs would have done without coreslot is not measured, so the report claims no time
-saved; it points to the [results measured on one MacBook Air](evidence/air-v04/README.md).
+Commands with the same shape share one learned need. The shape ends at the first argument that
+starts with `-` or a digit or contains `/`, `=` or `.`, so `python -m pytest` and `python -m mypy`
+both become `python@proj`, and every `sh -c '…'` is `sh@proj`: give such commands a `--label`. Two
+repositories with the same directory name share their automatic labels too.
 
 ### Exit status
 
-A run exits with its command's own status. Otherwise 75 means refused (`--no-wait`,
-`--on-timeout fail`, cancellation, `--strict`, giving up after 3 stops), 64 a usage error, 130 `Ctrl-C` while waiting, 126 / 127 a command that is not executable / not
-found, and 70 an internal error. `status` exits 3 while runs fail open, and `doctor` 1 when it finds
-a problem. [`PROTOCOL.md` section 19](PROTOCOL.md#19-exit-status) has the full table.
+A run exits with its command's own status. Otherwise 75 means refused (`--no-wait`, a timeout,
+cancellation, `--strict`, giving up after 3 stops), 64 a usage error, 130 `Ctrl-C` while waiting,
+126 / 127 a command that is not executable / not found, and 70 an internal error. `status` exits 3
+while runs fail open, and `doctor` 1 when it finds a problem
+([`PROTOCOL.md` section 19](PROTOCOL.md#19-exit-status)).
 
-When the state directory cannot be used (a network filesystem, wrong permissions, an invalid
-configuration), `run` fails open: it runs the command at once, says so on stderr, records degraded
-mode, and exports `CORESLOT_UNBUDGETED`. `--strict` refuses instead.
+When the state directory cannot be used (a network filesystem, permissions open to group or others,
+an invalid configuration), `run` fails open: it runs the command at once, says so on stderr and
+exports `CORESLOT_UNBUDGETED`. `--strict` refuses instead. `coreslot doctor` names the fix.
+
+## How it decides
+
+**Admission.** A command's need is `--mem`, else its label's `mem` in `needs.toml`, else the 90th
+percentile of what the label's last 20 runs held, else 1 MiB for a command named `docker`,
+`docker-compose` or `podman`, else the smaller of 4 GiB and a quarter of the machine's memory. The
+room is the free memory (on macOS free, speculative, purgeable and file-backed pages; on Linux
+`MemAvailable`), less a reserve (1 GiB by default), less what each running command may still grow
+into. A command starts when its need fits the room; otherwise it waits in one first-in, first-out
+queue. A command that fits may start ahead of a head that does not when its earlier runs say it ends
+before the head could start, or, one at a time, while macOS reports normal memory pressure; a
+command with no earlier run never does. When no coreslot command runs, the head always starts.
+After a command's peak, a learned or default need shrinks to what it has used lately plus a margin
+([`PROTOCOL.md` sections 10 and 12](PROTOCOL.md#12-admission)).
+
+**Container work.** A container's processes are not in the command's process tree. A command named
+`docker`, `docker-compose` or `podman` with no pinned need passes the queue while another command
+runs, waits only on the machine's real memory, and is never stopped. coreslot cannot see inside a
+VM, so it does not prevent a container being killed there. `coreslot status --docker` reads Docker
+Desktop on Docker VMM; OrbStack and Colima are not supported.
+
+**When it kills.** Every running `coreslot run` measures how much of its command's time goes to
+memory work, beyond what that label normally spends, while the kernel is paging:
+
+| Level | When | Effect |
+|---|---|---|
+| yellow | the commands lose noticeably more time to memory than their normal | nothing new starts |
+| red | they lose a large share of it for tens of seconds | the newest commands are killed until enough memory is free |
+| floor | swap is nearly out of room and still growing | the same, at once |
+
+A stopped command is killed with `SIGKILL` and queued again at its first arrival, so it keeps its
+place; after the third stop it gives up and prints `coreslot: gave up after 3 memory stops`. Never
+stopped: the oldest running command, a `--restart=no` run, a label with `no_restart = true`, a run
+marked `no-stop`, container work, and anything coreslot did not start. A process that left the
+command's process group (`setsid`, a build daemon) survives a stop. A command is judged only after
+a run of its label has completed and measured its normal; until then only the floor can stop it.
+`[watch] mode = "observe"` does everything but the kill. The thresholds are fixed
+([`PROTOCOL.md` sections 22 to 24](PROTOCOL.md#23-the-watchdog)), and
+[the calibration notes](calibration/README.md#what-the-defaults-rest-on) say which of them recorded
+runs of two Macs support.
 
 ## Configuration
 
@@ -414,61 +275,56 @@ mode = "enforce"      # "observe": everything but the kill
 enabled = false       # true: keep a local record of what each run waited for
 ```
 
-The watchdog's thresholds and waits are fixed
-([`PROTOCOL.md` section 22](PROTOCOL.md#22-timing-constants)); [the calibration
-notes](calibration/README.md#what-the-defaults-rest-on) say which of them the records support.
-
-`[telemetry] enabled = true` keeps a record, on this machine only, of what each run waited for and
-of where the machine's memory was, in `telemetry/` under the state directory. It is off by default.
-coreslot sends nothing anywhere and opens no network connection itself; looking up the home
-directory may contact a directory service such as LDAP ([SECURITY.md](SECURITY.md)).
-[The keys](docs/telemetry.md) say what each line
-means, what the record holds and how large it grows.
-
-coreslot reads the Docker socket, always a unix socket on this machine, only when you ask:
-`coreslot status --docker` reads it once per call, read-only, within 2 s. It shows Docker Desktop's VM and, for every running
-container, its name, image, Compose project, `local-ci-pool` label and memory, to whoever runs it as you, so a process of
-yours can learn what your containers are called. It reads only Docker Desktop on Docker VMM;
-OrbStack and Colima are not supported, and for them it says `not_running`.
-
-`needs.toml`, beside it, pins what a label needs and spares it from stop rounds. A label with a
-space or an `@` is not a bare TOML key, so quote it:
+`needs.toml`, beside it, pins what a label needs or spares it from stop rounds. A label with a space
+or an `@` is not a bare TOML key, so quote it:
 
 ```toml
 [needs."go test@proj"]
 mem = "3G"            # a pin: learning never replaces it
 
 [needs."gate:docker"]
-no_restart = true     # never stopped by a stop round, so never restarted; wins over --restart=yes
+no_restart = true     # never stopped, so never run twice; wins over --restart=yes
 ```
 
 The state lives in `~/Library/Application Support/coreslot/` on macOS and `~/.local/state/coreslot/`
-on Linux. `CORESLOT_STATE_DIR` overrides it for tests and moves the configuration to
-`$CORESLOT_STATE_DIR/config.toml` with it: an override is a separate budget.
+on Linux, and must not be open to group or others. `CORESLOT_STATE_DIR` overrides it, with the
+configuration, for a separate budget. The local record ([its files](docs/telemetry.md)) stays on
+this machine, and [`docs/status-json.md`](docs/status-json.md) describes `status --json`.
 
-## What it is not
+## Status and limits
 
+`v0`, one maintainer, a young tool with few users so far. Until `v1.0.0` anything may change
+between minor releases, the CLI, the configuration and `status --json` included, and the
+[changelog](CHANGELOG.md) says what did. The on-disk format is versioned
+([`PROTOCOL.md` section 15](PROTOCOL.md#15-formats-and-an-unimplemented-format)): a client never
+uses a state directory of another format.
+
+- **Platforms.** macOS on Apple silicon and Linux on x86_64 and arm64. No Intel Mac build, and it
+  does not build on Windows. Linux is experimental and its defaults are not calibrated: there most
+  labels never measure a normal, so red rounds stop almost nothing and only the floor acts, which
+  needs swap. On Linux a run raises its own `oom_score_adj` to 500, so the kernel's out-of-memory
+  killer takes a coreslot command before your desktop.
 - **Not enforcement.** coreslot is cooperative admission control. It caps nothing: a command may use
-  more than its need, and a tool that never goes through `coreslot run` is neither queued nor
-  stopped. Work you run outside it is your own priority. A hostile process of the same user can
-  corrupt the state ([SECURITY.md](SECURITY.md)).
-- **Not a daemon.** Nothing runs between commands; there is no network and no distribution of work
-  across machines.
-- **Not multi-user.** One budget per user; never share the state directory across users or hosts.
-- **Not for Windows.** coreslot does not build there.
+  more than its need, and work you run outside it is neither queued nor stopped. A hostile process
+  of the same user can corrupt the state ([SECURITY.md](SECURITY.md)).
+- **Not a daemon, not multi-user.** Nothing runs between commands; one budget per user and host.
+  A `coreslot run` inside a container sees the container's own budget.
+- **Nothing leaves the machine.** coreslot sends nothing anywhere and opens no network connection
+  itself; `status --docker` reads the local Docker socket when asked.
 
-A `coreslot run` inside a container sees the container's filesystem and therefore its own budget.
-Containers take part through a client on the host, as container work
-([how it decides](#how-it-decides)). The memory a run measures is its process tree's, so a command
-whose work happens in a container or on another host looks small to it.
+## Contributing
 
-## More
+Issues and pull requests are welcome: [CONTRIBUTING.md](CONTRIBUTING.md) says how to build and test,
+how to pick a first issue, and what an AI-assisted pull request must say. The normative definition
+of the state directory is [`PROTOCOL.md`](PROTOCOL.md), format 8; a client written from it shares
+the same budget. Security problems go through [SECURITY.md](SECURITY.md).
 
-- [Protocol](PROTOCOL.md), the normative definition of format 8
-- [Changelog](CHANGELOG.md)
-- [Calibration](calibration/README.md), the harness, the records and what each default rests on
-- [Contributing](CONTRIBUTING.md), [security](SECURITY.md), [code of conduct](CODE_OF_CONDUCT.md)
-- [Third-party licenses](THIRD_PARTY_LICENSES.md)
+If coreslot kept your laptop out of swap, a star helps others find it.
 
-coreslot sends nothing anywhere and opens no network connection itself; its optional local record is off
-by default ([Configuration](#configuration)). MIT licensed ([LICENSE](LICENSE)).
+Related: [local-ci-pool](https://github.com/Nezhinskiy/local-ci-pool) runs self-hosted GitHub
+Actions runners on your own Macs; `coreslot status --docker` shows which pool each container belongs
+to.
+
+MIT licensed ([LICENSE](LICENSE)). [Changelog](CHANGELOG.md) ·
+[calibration](calibration/README.md) · [code of conduct](CODE_OF_CONDUCT.md) ·
+[third-party licenses](THIRD_PARTY_LICENSES.md)
