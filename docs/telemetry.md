@@ -135,7 +135,7 @@ Written once the ticket is published; an enqueue that fails writes nothing.
 | `mem_mib` | the machine's memory |
 | `mode` | the watchdog's mode on this machine, `enforce` or `observe`: `[watch] mode`, or the override `coreslot watch` sets; absent when the configuration cannot be read |
 | `reserve_mib` | the reserve; absent likewise |
-| `nested_miss` | why an inherited `CORESLOT_HOLD` did not count: `malformed`, `not_ancestor`, `dead`, `unresolved`; absent without one |
+| `watch_config` | the watchdog's thresholds and waits, which are fixed ([`PROTOCOL.md` section 22](../PROTOCOL.md#22-timing-constants)): `yellow_points`, `red_points`, `red_samples`, `gate_pages_s`, `floor_mib`, `calm_s`, `post_kill_s`, `spacing_s`; absent likewise |
 
 ### `waiting`
 
@@ -148,8 +148,6 @@ snapshot that line reads. A failed snapshot leaves out the keys from `headroom_m
 | `reason_s` | seconds waited on each reason since the last line; `enqueue` is the attempt's time from its start to the end of its first step: reading the configuration, publishing the ticket, which waits for the admission section while that is held, and that step |
 | `evals` | admission attempts so far |
 | `max_gap_ms` | the longest time between two steps since the last line |
-| `ahead` | the ticket examined ahead of it; absent for the head |
-| `no_pass` | why it may not pass the head: `no_typical`, `headroom_unknown`, `no_holds`, `wait_unknown`, `watch_unreadable`, `too_long`, and for going out of turn `head_fits`, `pressure_not_normal` (the kernel's memory pressure level is not normal, or unknown), `hold_unreadable`, `out_of_turn_live`; absent otherwise. `wait_unknown` and `too_long` also mean it has not yet watched the head for its typical run time |
 | `w_s` | the expected wait a pass was judged on, when computed |
 | `calm_left_s` | with `restart_calm`: seconds of calm still needed |
 | `headroom_mib`, `headroom_ok`, `reserve_mib` | as on a sample |
@@ -166,7 +164,7 @@ snapshot that line reads. A failed snapshot leaves out the keys from `headroom_m
 | `waited_s` | the attempt's wait, the run log's `waited_s` |
 | `reason_s` | seconds per reason since the last `waiting` |
 | `last_reason` | the reason of the last step before the admission; empty when the first step admitted the run, which says nothing of how long that took: see `reason_s` |
-| `headroom_mib`, `headroom_ok`, `reserve_mib`, `room_mib` | what the decision read; beside a live hold, except for a container request, the confirmation's headroom (the lower of its two readings) and room ([`PROTOCOL.md` section 12.1](../PROTOCOL.md#121-steps)) |
+| `headroom_mib`, `headroom_ok`, `reserve_mib`, `room_mib` | as on `waiting`, from a snapshot read just after the admission, the process table listed |
 | `watch_gate` | what the watch state could tell: `checked`, `stale`, `unknown`, `no_holds` |
 | `w_s` | the expected wait, when computed |
 | `pass` | how a run started ahead of the head: `duration` (it ends within the head's expected wait), `turn` (out of turn) or `forced` (on a `coreslot start` request, whatever the room); absent for the head |
