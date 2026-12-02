@@ -2,33 +2,39 @@
 //! election once per second, its admission attempts inside the section, and its cancellation or
 //! withdrawal. The decision itself is `decide`'s: a step reads what it needs and acts on it.
 
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
+use std::io::ErrorKind::NotFound;
 use std::io::Read;
 use std::os::fd::AsFd;
+use std::os::unix::ffi::OsStrExt;
 use std::time::Duration;
 
-use coreslot_sys::fs::{OpenHow, touch};
+use coreslot_sys::fs::touch;
 
 use crate::config;
 use crate::engine::Engine;
 use crate::engine::confirm::{Confirm, confirm_room};
-use crate::engine::decide::{Clock, Decision, History, How, Observer, STALL_AFTER_NS, decide};
+use crate::engine::decide::{
+    Clock, Decision, History, How, Observer, STALL_AFTER_NS, decide, reads,
+};
 use crate::engine::errors::Refusal;
 use crate::engine::gate::{AdmissionPath, Gate, calm_left, machine_gate};
 use crate::engine::grant::Grant;
-use crate::engine::report::{Snapshot, WaitReason, hold_view, mem_view};
+use crate::engine::report::{
+    READ, Snapshot, TicketView, WaitReason, hold_view, mem_view, read_entry,
+};
 use crate::errors::{Op, StateError};
 use crate::hooks::{self, point};
 use crate::memsample::Sampler;
-use crate::spec::{Mib, MonoNs, Ns, Pid, Request, TicketId, WallNs};
-use crate::store::Store;
-use crate::store::holds::LiveHold;
+use crate::spec::{Mib, MonoNs, Ns, Pid, Request, TicketId, Untrusted, WallNs};
+use crate::store::holds::{LiveHold, probe};
 use crate::store::layout::Entry;
-use crate::store::policy::{FILE_MODE, Stray};
+use crate::store::policy::Stray;
 use crate::store::publish::TicketLock;
 use crate::store::section::{Busy, Section};
 use crate::store::side::{Job, hold_id};
 use crate::store::watch::WatchState;
+use crate::store::{Count, Store, count};
 use crate::wire::bodies::{Hold, Ticket as Body};
 use crate::wire::files::Cancel;
 use crate::wire::names::{TicketName, order_key};
@@ -67,6 +73,38 @@ pub struct Ticket<'e> {
     /// Why the last attempt, or the election that made none, left the ticket waiting, and the
     /// head's expected wait when the passing rule knew it.
     last: (WaitReason, Option<Duration>),
+    /// The queue as its last listing found it, in queue order, and the `gen` read before the
+    /// election that listed it.
+    queue: Vec<Listed>,
+    listed: Option<u64>,
+}
+
+/// A ticket of the waiter's last listing: its name, its body, read once, since a body never
+/// changes once published, and its effective order key.
+struct Listed {
+    name: TicketName,
+    body: Body,
+    order_key: u64,
+}
+
+impl Listed {
+    /// The ticket as the decision sees it before it is read: unrefreshed, and live.
+    fn view(&self) -> TicketView {
+        let b = &self.body;
+        TicketView {
+            name: self.name.clone(),
+            label: Untrusted::new(b.label.as_bytes().to_vec()),
+            need: b.need,
+            created_ns: b.created_ns,
+            order_key: self.order_key,
+            refreshed_ns: 0,
+            position: 1,
+            restart: b.restart,
+            quiet: false,
+            no_stop: false,
+            expected_wait: None,
+        }
+    }
 }
 
 /// A ticket still waiting: its position by its last election, why its last step did not admit
@@ -122,6 +160,8 @@ impl Engine {
             backoff: Duration::ZERO,
             stepped: clock.mono,
             last: (WaitReason::BehindTicket, None),
+            queue: Vec::new(),
+            listed: None,
         })
     }
 }
@@ -152,11 +192,14 @@ impl<'e> Ticket<'e> {
                 self.bump()?;
             }
         }
-        let (snap, forced) = self.queue(now)?;
-        let cancelled = snap.cancel_requests.contains(&self.name.id);
+        let (st, id) = (self.engine.store(), self.name.id);
+        let cancelled = requested(st, Entry::Cancel, &id).map_err(Refusal::Strict)?;
+        let forced = requested(st, Entry::Start, &id).map_err(Refusal::Strict)?;
         if !forced && !cancelled && now.mono < self.next_election {
             return Ok(Step::Waiting(self.waiting()));
         }
+        let snap = self.queue(now, false, (cancelled, forced));
+        let snap = snap.map_err(Refusal::Strict)?;
         let obs = observer(&snap, self.name.id, &self.request, forced, None);
         let (d, history) = decide(&snap, &obs, std::mem::take(&mut self.history));
         self.history = history;
@@ -238,7 +281,11 @@ impl<'e> Ticket<'e> {
         clock: Clock,
         sampler: &mut Sampler,
     ) -> Result<Option<Grant<'e>>, Refusal> {
-        let (mut snap, _) = self.queue(clock)?;
+        let id = self.name.id;
+        let cancelled = requested(self.engine.store(), Entry::Cancel, &id);
+        let cancelled = cancelled.map_err(Refusal::Strict)?;
+        let snap = self.queue(clock, true, (cancelled, forced));
+        let mut snap = snap.map_err(Refusal::Strict)?;
         if !forced {
             // An invalid configuration or an unknown memory is the attempt's state error.
             let reading = self
@@ -273,16 +320,103 @@ impl<'e> Ticket<'e> {
         }
     }
 
-    /// The queue as a waiter reads it at `clock`, with only a well-formed cancel request for
-    /// this ticket kept, and whether a well-formed start request names it: a malformed one is
-    /// never trusted (PROTOCOL.md section 7.2).
-    fn queue(&self, clock: Clock) -> Result<(Snapshot, bool), Refusal> {
-        let (st, id) = (self.engine.store(), self.name.id);
-        let mut snap = (self.engine.snapshot(None, clock)).map_err(Refusal::Strict)?;
-        let cancelled = requested(st, Entry::Cancel, &id).map_err(Refusal::Strict)?;
-        snap.cancel_requests.retain(|c| *c != id || cancelled);
-        let forced = requested(st, Entry::Start, &id).map_err(Refusal::Strict)?;
-        Ok((snap, forced))
+    /// The queue as this waiter decides on it at `clock`, with its own well-formed cancel request
+    /// when one was found; a cancelled or started ticket reads no ticket, for neither decision
+    /// reads one. Outside the section `queue/` is listed again only once `gen` changed since the
+    /// last listing, as the reference client rescans; inside, always, as its re-election lists
+    /// the tickets ahead. Then what the decision reads of the tickets is read afresh.
+    fn queue(
+        &mut self,
+        clock: Clock,
+        in_section: bool,
+        (cancelled, forced): (bool, bool),
+    ) -> Result<Snapshot, StateError> {
+        let mine = cancelled.then_some(self.name.id);
+        let mut snap = Snapshot::queue_only(mine.into_iter().collect(), clock);
+        if cancelled || forced {
+            return Ok(snap);
+        }
+        if in_section {
+            self.list()?;
+        } else {
+            let n = self.engine.store().r#gen()?.n;
+            if self.listed != Some(n) {
+                self.list()?;
+                self.listed = Some(n);
+            }
+        }
+        snap.tickets = self.queue.iter().map(Listed::view).collect();
+        self.read_ahead(&mut snap, in_section)?;
+        Ok(snap)
+    }
+
+    /// Lists `queue/` and the order overrides, in queue order: a ticket listed before keeps its
+    /// body, a new one's is read once, and a malformed one or a stray takes no place (PROTOCOL.md
+    /// section 7.2). Its mtime and liveness are read only where the decision reads them.
+    fn list(&mut self) -> Result<(), StateError> {
+        count(Count::Listing);
+        let st = self.engine.store();
+        let (orders, _) = st.orders()?;
+        let mut queue = Vec::new();
+        for file in st.names(Entry::Queue)? {
+            let Some(name) = TicketName::parse(file.as_bytes()) else {
+                continue;
+            };
+            let body = match self.queue.iter().find(|l| l.name == name) {
+                Some(l) => l.body.clone(),
+                None => {
+                    let Some((bytes, _, _)) = read_entry(st, Entry::Queue, &file, false)? else {
+                        continue;
+                    };
+                    count(Count::Decode);
+                    let Ok(body) = Body::decode(&bytes) else {
+                        continue;
+                    };
+                    body
+                }
+            };
+            let order = orders.iter().find(|o| o.0 == name.id);
+            let order_key = order.map_or(name.id.order_key, |o| o.1);
+            queue.push(Listed {
+                name,
+                body,
+                order_key,
+            });
+        }
+        queue.sort_by_key(|l| (l.order_key, l.name.id.pid, l.name.id.seq));
+        self.queue = queue;
+        Ok(())
+    }
+
+    /// Reads afresh, one ticket at a time, what the decision on `snap` reads of the tickets it
+    /// reads, until it reads none that was not read in this call: each one's mtime and, where the
+    /// decision reads it, its liveness. A ticket gone or replaced by a stray leaves the snapshot,
+    /// as it would a listing.
+    fn read_ahead(&self, snap: &mut Snapshot, in_section: bool) -> Result<(), StateError> {
+        let (st, mut read) = (self.engine.store(), Vec::new());
+        loop {
+            let unread = |&(i, live): &(usize, bool)| {
+                let id = snap.tickets.get(i).map(|t| t.name.id);
+                id.is_some_and(|id| !read.contains(&(id, true)) && !read.contains(&(id, live)))
+            };
+            let next = reads(snap, self.name.id, &self.history, in_section);
+            let Some((i, live)) = next.into_iter().find(unread) else {
+                return Ok(());
+            };
+            let Some(t) = snap.tickets.get_mut(i) else {
+                return Ok(());
+            };
+            match look(st, &OsString::from(t.name.format()), live)? {
+                Some((mtime, dead)) => {
+                    t.refreshed_ns = mtime;
+                    if live {
+                        t.position = u32::from(!dead);
+                    }
+                    read.push((t.name.id, live));
+                }
+                None => _ = snap.tickets.remove(i),
+            }
+        }
     }
 
     /// Step 7 (PROTOCOL.md section 12.1): the start recorded for spacing when the gate asks it,
@@ -435,13 +569,7 @@ fn leave(sec: &Section<'_>, name: &TicketName, job: Job<'_>) -> Result<(), State
 /// missing, stray or malformed one does not.
 fn requested(st: &Store, e: Entry, id: &TicketId) -> Result<bool, StateError> {
     let name = OsString::from(id.format());
-    let how = OpenHow {
-        write: false,
-        create_excl: false,
-        append: false,
-        mode: FILE_MODE,
-    };
-    let mut f = match st.open_entry(e, &name, how) {
+    let mut f = match st.open_entry(e, &name, READ) {
         Ok(o) => o.file,
         Err(Stray::State(err)) => return Err(err),
         Err(_) => return Ok(false),
@@ -453,6 +581,28 @@ fn requested(st: &Store, e: Entry, id: &TicketId) -> Result<bool, StateError> {
     let read = (&mut f).take(limit).read_to_end(&mut body);
     read.map_err(|err| Op::Read.at(&st.path().join(e.row().name).join(&name), err))?;
     Ok(Cancel::decode(&body).is_ok())
+}
+
+/// The ticket `file`'s mtime and, with `live`, whether it is dead, its lock probed and released
+/// at once; without, its mtime alone, through `lstat`, as the reference client watches the front
+/// of the queue. `None` when it is gone, or with `live` a stray.
+fn look(st: &Store, file: &OsStr, live: bool) -> Result<Option<(i64, bool)>, StateError> {
+    let path = st.path().join(Entry::Queue.row().name).join(file);
+    if !live {
+        let Some(dir) = st.existing_dir(Entry::Queue)? else {
+            return Ok(None);
+        };
+        return match dir.stat_at(file) {
+            Ok(s) => Ok(Some((s.mtime_ns, false))),
+            Err(e) if e.kind() == NotFound => Ok(None),
+            Err(e) => Err(Op::Lstat.at(&path, e)),
+        };
+    }
+    match st.open_entry(Entry::Queue, file, READ) {
+        Ok(o) => Ok(Some((o.stat.mtime_ns, probe(&o.file, &path)?))),
+        Err(Stray::State(e)) => Err(e),
+        Err(_) => Ok(None),
+    }
 }
 
 fn after(t: MonoNs, d: Duration) -> MonoNs {
@@ -859,6 +1009,12 @@ pub(crate) mod tests {
     /// waiter waits behind the head.
     #[test]
     fn known_defect_a_stop_between_the_election_and_the_section_counts_as_watched() {
+        // Its waiter enters the section with a zero bound: alone, so that no concurrent spawn
+        // still holds the description of a section it just left.
+        let name = "engine::ticket::tests::known_defect_a_stop_between_the_election_and_the_section_counts_as_watched";
+        if !alone(name) {
+            return;
+        }
         let s = Scratch::new();
         let e = engine(&s, "");
         let _ahead = enqueue(&e, 128, 0);
@@ -986,5 +1142,87 @@ pub(crate) mod tests {
         assert_eq!(generation(&e), g0, "a gap of 9 s");
         assert_eq!(waiting(step(&mut t, 20_000)), (1, WaitReason::Quiet));
         assert_eq!(generation(&e), g0 + 1, "a gap of 11 s");
+    }
+
+    /// A ticket ahead that died, or left `queue/`, with no `gen` bump is passed over at the
+    /// waiter's next election, which reads it afresh: dead by its probe, gone by its open.
+    /// Mutations: never apply the probe's liveness, and the waiter waits behind the dead ticket;
+    /// keep a gone ticket, and it waits behind the removed one.
+    #[test]
+    fn a_ticket_ahead_dead_or_gone_without_a_gen_bump_is_passed_at_the_next_election() {
+        for gone in [false, true] {
+            let s = Scratch::new();
+            let e = engine(&s, "");
+            let mut w = enqueue(&e, 128, 0);
+            let body = crate::store::publish::tests::ticket(1);
+            let (name, lock) = ok(e.store().publish_ticket(&body, 1));
+            assert_eq!(waiting(step(&mut w, 0)), (2, WaitReason::BehindTicket));
+            let path = s.state().join("queue").join(name.format());
+            // Gone: its file is removed and its lock kept; dead: its lock is dropped.
+            let kept = if gone {
+                std::fs::remove_file(path).unwrap();
+                Some(lock)
+            } else {
+                drop(lock);
+                None
+            };
+            assert_eq!(admitted(step(&mut w, 1_000)).how, How::Idle, "gone {gone}");
+            drop(kept);
+        }
+    }
+
+    /// A stopped ticket at the front, watched through the front window while a live ticket
+    /// nearer the waiter ends each election, is STALLED once that one leaves: the window read its
+    /// unchanged mtime all along. Mutation: skip the window's `lstat`, and the window watches
+    /// mtime 0, so the stopped ticket's first examination restarts its timer.
+    #[test]
+    fn the_front_window_watches_the_real_mtime() {
+        let s = Scratch::new();
+        let e = engine(&s, "");
+        let near = enqueue(&e, 128, 0);
+        let mut w = enqueue(&e, 128, 0);
+        let body = crate::store::publish::tests::ticket(1);
+        let (_stopped, _lock) = ok(e.store().publish_ticket(&body, 1));
+        let path = s.state().join("queue").join(near.name.format());
+        for ms in (0..=10).map(|s| s * 1_000) {
+            let at = std::time::UNIX_EPOCH + Duration::from_millis(1_000_000 + ms);
+            let f = std::fs::File::options().write(true).open(&path).unwrap();
+            f.set_modified(at).unwrap();
+            assert_eq!(
+                waiting(step(&mut w, ms)),
+                (3, WaitReason::BehindTicket),
+                "{ms}"
+            );
+        }
+        ok(near.withdraw());
+        assert_eq!(admitted(step(&mut w, 11_000)).how, How::Idle);
+    }
+
+    /// A waiter third in the queue whose election comes round with `gen` unchanged opens `gen`
+    /// and the ticket just ahead of it and nothing else, decoding no ticket; the head held back
+    /// by a quiet job lists the queue once per step, inside the section, and reads the
+    /// configuration once, as every attempt reads it afresh: it opens `gen`, `admit.lock`,
+    /// `FORMAT` and the live hold. Counts are entries opened, tickets decoded, listings of the
+    /// queue and configuration reads. Mutations: list the queue on every step, and the waiter's
+    /// row reddens; build the step's own snapshot besides the attempt's, and the head's does.
+    #[test]
+    fn a_step_reads_gen_and_the_ticket_ahead_and_the_head_lists_once() {
+        use crate::store::counted;
+        let s = Scratch::new();
+        let e = engine(&s, "");
+        let _quiet = other_hold(&e, 128, true);
+        let mut head = enqueue(&e, 128, 0);
+        let _second = enqueue(&e, 128, 0);
+        let mut third = enqueue(&e, 128, 0);
+        assert_eq!(waiting(step(&mut third, 0)), (3, WaitReason::BehindTicket));
+        assert_eq!(waiting(step(&mut head, 0)), (1, WaitReason::Quiet));
+        counted();
+        assert_eq!(
+            waiting(step(&mut third, 1_000)),
+            (3, WaitReason::BehindTicket)
+        );
+        assert_eq!(counted(), [2, 0, 0, 0], "the waiter's step");
+        assert_eq!(waiting(step(&mut head, 250)), (1, WaitReason::Quiet));
+        assert_eq!(counted(), [4, 0, 1, 1], "the head's step");
     }
 }

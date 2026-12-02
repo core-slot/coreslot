@@ -74,6 +74,7 @@ impl Engine {
     /// of the watchdog's mode applied (PROTOCOL.md section 7.15): every reader of the mode reads
     /// it here. An invalid configuration is a state error.
     pub fn config(&self) -> Result<Config, StateError> {
+        crate::store::count(crate::store::Count::Config);
         let mut c = config::read(&self.paths)?;
         if let Some(mode) = self.store.watch_mode() {
             c.mode = mode;

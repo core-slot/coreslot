@@ -175,6 +175,7 @@ impl Store {
         })?;
         let stat = stat_of_file(&file).map_err(|err| Stray::State(Op::Fstat.at(&path, err)))?;
         check(&path, &stat, false, ENTRY_CLOSED).map_err(failed)?;
+        count(Count::Open);
         Ok(Opened { file, stat })
     }
 
@@ -197,6 +198,40 @@ impl Store {
         }
         ignored
     }
+}
+
+/// What a test counts of a client's reads: entries opened, ticket bodies decoded, listings of
+/// the queue, and reads of the configuration.
+#[derive(Clone, Copy)]
+pub(crate) enum Count {
+    Open,
+    Decode,
+    Listing,
+    Config,
+}
+
+#[cfg(test)]
+thread_local! {
+    static COUNTS: std::cell::Cell<[u32; 4]> = const { std::cell::Cell::new([0; 4]) };
+}
+
+/// Counts `c` for this thread in a test build; elsewhere it does nothing.
+pub(crate) fn count(c: Count) {
+    #[cfg(test)]
+    COUNTS.with(|n| {
+        let mut v = n.get();
+        if let Some(x) = v.get_mut(c as usize) {
+            *x += 1;
+        }
+        n.set(v);
+    });
+    let _ = c;
+}
+
+/// This thread's counts since the last call, in `Count`'s order.
+#[cfg(test)]
+pub(crate) fn counted() -> [u32; 4] {
+    COUNTS.with(|n| n.replace([0; 4]))
 }
 
 fn local_filesystem(d: &Dir, path: &Path) -> Result<(), StateError> {
