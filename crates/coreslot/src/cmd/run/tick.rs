@@ -15,7 +15,7 @@ use coreslot_core::engine::holder::{TickInput, next_body};
 use coreslot_core::engine::reserve::room;
 use coreslot_core::engine::tunables::{post_kill_s, trim_window_s};
 use coreslot_core::hooks;
-use coreslot_core::memsample::{self, HostSample, PERIOD_NS, Reading, Sampler, TreeTimes};
+use coreslot_core::memsample::{self, HostSample, PERIOD_NS, Reading, Sampler, Tree, TreeTimes};
 use coreslot_core::runstats;
 use coreslot_core::spec::{HoldName, Label, Mib, Ns, Pid, ProcRoot, Untrusted, WallNs, format_mib};
 use coreslot_core::state::tail::{TAIL_DEFAULT_S, TAIL_FLOOR_S};
@@ -213,10 +213,7 @@ impl<'a> Tick<'a> {
             return;
         }
         self.m.peak.tick(read);
-        let (d, fresh) = match &tree {
-            Reading::Measured(t) => deltas(&mut self.prev, &t.times),
-            Reading::Failed | Reading::Exited => (NO_TIME, true),
-        };
+        let (d, fresh) = deltas(&mut self.prev, &tree);
         let cpu = self.m.cpu_ns.get_or_insert(0);
         *cpu = cpu.saturating_add(d.user_ns).saturating_add(d.sys_ns);
         // A child born and reaped between two ticks leaves no time a tick sees: a tree that keeps
@@ -466,11 +463,15 @@ fn running(h: &LiveHold, now: WallNs) -> Option<RunningHold> {
     })
 }
 
-/// The time the processes of `cur` spent since `prev`, which becomes `cur`, and whether `cur`
-/// holds a process new to the tree. A new process, or one whose pid was reused, counts its whole
-/// time. Only a listing that was read moves `prev`: the first good one after a failed one counts
-/// the time since the last good one, never a process's whole time again.
-fn deltas(prev: &mut Vec<(Pid, TreeTimes)>, cur: &[(Pid, TreeTimes)]) -> (TreeTimes, bool) {
+/// The time the processes of the listing `tree` spent since `prev`, which becomes its processes,
+/// and whether it holds a process new to the tree. A new process, or one whose pid was reused,
+/// counts its whole time. A listing that was not read has no time, counts as new and empties
+/// `prev`, as the reference client does: the next good one counts each process's whole time.
+fn deltas(prev: &mut Vec<(Pid, TreeTimes)>, tree: &Reading<Tree>) -> (TreeTimes, bool) {
+    let Reading::Measured(Tree { times: cur, .. }) = tree else {
+        prev.clear();
+        return (NO_TIME, true);
+    };
     let (mut d, mut fresh) = (NO_TIME, false);
     for (pid, t) in cur {
         let was = prev.binary_search_by_key(pid, |p| p.0).ok();
@@ -624,21 +625,36 @@ mod tests {
     }
 
     /// A tick's deltas count a new process and a reused pid whole and say so, and a known one
-    /// since the last listing read. Mutation: count every process whole (the third row's user
-    /// time is 10 s).
+    /// since the last listing; a listing not read has none and empties the previous one, so the
+    /// next counts its processes whole, as the reference client does. Mutations: count every
+    /// process whole (the third row's user time is 10 s); keep the previous listing through a
+    /// failed one (the last row's user time is 1 s).
     #[test]
-    fn deltas_since_the_last_listing_read() {
+    fn deltas_since_the_last_listing() {
         let p = |n| Pid::new(n).unwrap();
+        let read = |times: &[(Pid, TreeTimes)]| {
+            let times = times.to_vec();
+            Reading::Measured(Tree {
+                footprint: Mib(1),
+                times,
+            })
+        };
         let mut prev = Vec::new();
         assert_eq!(
-            deltas(&mut prev, &[(p(7), t(5 * S, S, None))]),
+            deltas(&mut prev, &read(&[(p(7), t(5 * S, S, None))])),
             (t(5 * S, S, None), true)
         );
         let cur = [(p(7), t(7 * S, S, None)), (p(9), t(S, 0, Some(S)))];
-        assert_eq!(deltas(&mut prev, &cur), (t(3 * S, 0, Some(S)), true));
+        assert_eq!(deltas(&mut prev, &read(&cur)), (t(3 * S, 0, Some(S)), true));
         let cur = [(p(7), t(9 * S, 2 * S, None)), (p(9), t(S, 0, Some(3 * S)))];
-        assert_eq!(deltas(&mut prev, &cur), (t(2 * S, S, Some(2 * S)), false));
+        assert_eq!(
+            deltas(&mut prev, &read(&cur)),
+            (t(2 * S, S, Some(2 * S)), false)
+        );
         let reused = [(p(7), t(S, 0, None))];
-        assert_eq!(deltas(&mut prev, &reused), (t(S, 0, None), true));
+        assert_eq!(deltas(&mut prev, &read(&reused)), (t(S, 0, None), true));
+        assert_eq!(deltas(&mut prev, &Reading::Failed), (NO_TIME, true));
+        let after = [(p(7), t(2 * S, 0, None))];
+        assert_eq!(deltas(&mut prev, &read(&after)), (t(2 * S, 0, None), true));
     }
 }
