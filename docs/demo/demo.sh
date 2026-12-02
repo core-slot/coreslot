@@ -9,7 +9,7 @@ set -eu
 
 CORESLOT_STATE_DIR="$(mktemp -d)/state"
 export CORESLOT_STATE_DIR
-mkdir -p "$CORESLOT_STATE_DIR"
+mkdir -m 700 "$CORESLOT_STATE_DIR"   # coreslot refuses one with any group or other permission bit
 trap 'rm -rf "$(dirname "$CORESLOT_STATE_DIR")"' EXIT
 
 if [ "$(uname)" = Darwin ]; then
