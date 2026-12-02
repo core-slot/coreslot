@@ -2,9 +2,9 @@
 //! state directory with the machine readings stepped through the readings hook: a run stopped once
 //! comes back at its first arrival and finishes, with a run-log line per attempt and its events in
 //! order; one stopped three times gives up; one stopped under `--no-wait` is refused; a fail-open
-//! run leaves its line; an admitted line gives the budget and the gate. Every command ends by
-//! itself within 60 s, every run is killed when its test lets go of it, and the tests signal only
-//! the runs they started.
+//! run leaves its line; an admitted line gives the budget and the gate; a waiting run's record
+//! reads the holds only for its line. Every command ends by itself within 60 s, every run is
+//! killed when its test lets go of it, and the tests signal only the runs they started.
 #![cfg(feature = "testhooks")]
 
 #[path = "support/run.rs"]
@@ -79,14 +79,17 @@ impl Scratch {
         }
     }
 
-    /// Waits until the run of `label` has ticked and a stored sample lists its hold as running.
-    fn ticked(&self, label: &str) -> Hold {
+    /// Waits until the run of `label` has ticked in its attempt after `stops` stops: a stored
+    /// sample lists as running the hold whose body counts that many. A stopped attempt's hold can
+    /// stay in `holds/`, and in the last sample, until reconciliation and the next tick.
+    fn ticked(&self, label: &str, stops: u64) -> Hold {
         let mut found = None;
-        until(&format!("{label} in a sample"), || {
+        until(&format!("{label} after {stops} stops in a sample"), || {
             let running = self.store().read_watch().holds;
             found = self
-                .hold_of(label)
-                .filter(|h| running.iter().any(|r| r.name == h.0));
+                .holds_of(label)
+                .into_iter()
+                .find(|h| h.1.stops == stops && running.iter().any(|r| r.name == h.0));
             found.is_some()
         });
         found.unwrap().1
@@ -191,9 +194,9 @@ fn a_run_stopped_once_returns_at_its_first_arrival_and_finishes() {
     let s = scratch("once");
     s.readings(&calm(0));
     let a = s.start("A", "300M", &[]);
-    s.ticked("A");
+    s.ticked("A", 0);
     let b = s.start("B", "300M", &[]);
-    let first = s.ticked("B").arrival_ns;
+    let first = s.ticked("B", 0).arrival_ns;
     let c = s.start("C", "500M", &[]);
     until("C's ticket", || s.queue() == ["C"]);
     s.readings(&floor(1024));
@@ -206,13 +209,8 @@ fn a_run_stopped_once_returns_at_its_first_arrival_and_finishes() {
     );
     a.signal("STOP");
     s.readings(&calm(2048));
-    let again = s.ticked("B");
-    assert_eq!(
-        (again.arrival_ns, again.stops),
-        (first, 1),
-        "{}",
-        b.stderr()
-    );
+    let again = s.ticked("B", 1);
+    assert_eq!(again.arrival_ns, first, "{}", b.stderr());
     assert_eq!(s.queue(), ["C"], "C still waits");
     assert_eq!(b.finish(), 0, "{}", b.stderr());
     a.signal("CONT");
@@ -257,10 +255,10 @@ fn a_run_stopped_three_times_gives_up() {
     let s = scratch("thrice");
     s.readings(&calm(0));
     let a = s.start("A", "100M", &[]);
-    s.ticked("A");
+    s.ticked("A", 0);
     let b = s.start("B", "100M", &[]);
     for k in 1..=3u64 {
-        assert_eq!(s.ticked("B").stops, k - 1);
+        s.ticked("B", k - 1);
         s.readings(&floor(2048 * (k - 1) + 1024));
         if k < 3 {
             until("B's stop", || {
@@ -297,9 +295,9 @@ fn a_run_stopped_under_no_wait_is_refused() {
     let s = scratch("nowait");
     s.readings(&calm(0));
     let a = s.start("A", "100M", &[]);
-    s.ticked("A");
+    s.ticked("A", 0);
     let b = s.start("B", "100M", &["--no-wait"]);
-    s.ticked("B");
+    s.ticked("B", 0);
     s.readings(&floor(1024));
     assert_eq!(b.exited(BOUND), Some(75), "{}", b.stderr());
     let err = b.stderr();
@@ -387,6 +385,48 @@ fn the_admitted_line_gives_the_budget_and_the_gate() {
     let got = line.map(|l| keys.map(|k| l[k].to_string()));
     let want = ["4096", "true", "3096", "699", "\"checked\""].map(String::from);
     assert_eq!(got, Some(want), "{events:#?}");
+}
+
+/// A waiting run's record reads nothing at its steps, and its `waiting` line nothing beyond the
+/// snapshot of the line a person reads; with telemetry off, the record reads nothing. Each read of
+/// the holds probes a dead one, where B's test build pauses: B waits behind C, paused before its
+/// section entry, so B never enters, and probes once, for its first line, over three refreshes of
+/// its ticket. Every pause of B's is released at once. Mutations: read the budget in the step's
+/// record (a probe per step); read it for the `waiting` line, with telemetry on or off (2).
+#[test]
+fn a_waiting_run_reads_the_holds_only_for_its_line() {
+    for on in [true, false] {
+        let s = scratch(if on { "steps-on" } else { "steps-off" });
+        if !on {
+            let cfg = "[memory]\nreserve = \"3096M\"\n";
+            std::fs::write(s.state().join("config.toml"), cfg).unwrap();
+        }
+        let st = s.store();
+        st.enter(BOUND).ok().unwrap().reconcile().ok().unwrap(); // not due again for 30 s
+        let _a = s.publish_hold(&st, b"A");
+        drop(s.publish_hold(&st, b"D"));
+        let point = |pid: u32, p: &str, end: &str| s.0.join(format!("hooks/{pid}.{p}.{end}"));
+        let pause = [("CORESLOT_TESTHOOK_PAUSE", "admit.before-enter")];
+        let c = s.start_with("C", "1000M", &[], &pause);
+        let c_pid = c.child.borrow().id();
+        until("C's pause", || {
+            point(c_pid, "admit.before-enter", "reached").exists()
+        });
+        let pause = [("CORESLOT_TESTHOOK_PAUSE", "probe.locked,ticket.refreshed")];
+        let b = s.start_with("B", "1000M", &[], &pause);
+        let pid = b.child.borrow().id();
+        let mut n = [0, 0];
+        until("B's third refresh", || {
+            for (i, p) in ["probe.locked", "ticket.refreshed"].into_iter().enumerate() {
+                if point(pid, p, "reached").exists() && !point(pid, p, "go").exists() {
+                    n[i] += 1;
+                    File::create(point(pid, p, "go")).unwrap();
+                }
+            }
+            n[1] >= 3
+        });
+        assert_eq!(n[0], 1, "B's probes, telemetry {on}: {}", b.stderr());
+    }
 }
 
 /// The `enqueue` line names the run's own ticket without reading the queue: beside a dead ticket,

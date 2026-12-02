@@ -67,12 +67,18 @@ impl Scratch {
 
     /// The live hold of `label`, its body as its run last wrote it; a torn read is none.
     pub fn hold_of(&self, label: &str) -> Option<(HoldName, Hold)> {
-        let dir = std::fs::read_dir(self.state().join("holds")).ok()?;
-        dir.flatten().find_map(|e| {
+        self.holds_of(label).into_iter().next()
+    }
+
+    /// Every hold of `label` in `holds/`, as [`Scratch::hold_of`] reads one.
+    pub fn holds_of(&self, label: &str) -> Vec<(HoldName, Hold)> {
+        let dir = std::fs::read_dir(self.state().join("holds"));
+        let of = |e: std::fs::DirEntry| {
             let name = HoldName::parse(e.file_name().as_bytes())?;
             let body = Hold::decode(&std::fs::read(e.path()).ok()?, &name).ok()?;
             (body.label.as_bytes() == label.as_bytes()).then_some((name, body))
-        })
+        };
+        dir.into_iter().flatten().flatten().filter_map(of).collect()
     }
 
     /// How many holds the state directory has.
