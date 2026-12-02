@@ -133,8 +133,8 @@ The watchdog is meant to cost under 1 % of one core per run. `cost.py` starts N
 divides the difference over a window in which all N tick by the window's wall time.
 
 ```bash
-go build -o /tmp/coreslot ./cmd/coreslot
-python3 calibration/cost.py /tmp/coreslot --seconds 120 --runs 1 4 8
+cargo build --release --locked
+python3 calibration/cost.py target/release/coreslot --seconds 120 --runs 1 4 8
 ```
 
 Measured on the Air (`Mac16,12`, 10 cores, not idle: its load average was about 3) on 2026-11-02, in
