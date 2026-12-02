@@ -58,6 +58,18 @@ impl Scratch {
         script: &str,
         env: &[(&str, &str)],
     ) -> Run {
+        self.start_with(label, flags, script, env, |_| {})
+    }
+
+    /// [`Scratch::start_learned`] with `cmd`, the run's command, set up by `set` before it starts.
+    fn start_with(
+        &self,
+        label: &str,
+        flags: &[&str],
+        script: &str,
+        env: &[(&str, &str)],
+        set: impl FnOnce(&mut Command),
+    ) -> Run {
         let mut cmd = Command::new(BIN);
         for (name, _) in std::env::vars_os().filter(|(n, _)| n.as_bytes().starts_with(b"CORESLOT_"))
         {
@@ -72,6 +84,7 @@ impl Scratch {
         cmd.stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(File::create(&err).unwrap());
+        set(&mut cmd);
         let child = RefCell::new(cmd.spawn().unwrap());
         Run {
             child,
@@ -228,6 +241,24 @@ fn restart_no_a_mark_and_observe_stop_nothing() {
         err.contains("coreslot: would stop B (swap room under the floor, at "),
         "{err}"
     );
+}
+
+/// A run started at a terminal, in its foreground group, starts its command in that group, which
+/// it never kills as a group: its hold is never a victim, whatever `--restart` says. Mutation: drop
+/// the own-group rule, and the hold is written a victim.
+#[test]
+fn a_run_at_a_terminal_is_never_a_victim() {
+    let s = Scratch::new("terminal");
+    s.readings(CALM);
+    let mut master = None;
+    let set =
+        |cmd: &mut Command| master = Some(coreslot_sys::testhook::on_new_terminal(cmd).unwrap());
+    let r = s.start_with("T", &["--mem", "1M", "--restart=yes"], WAIT, &[], set);
+    s.ticked("T");
+    let victim = s.hold("T").map(|h| h.1.victim);
+    assert_eq!(victim, Some(false), "{}", r.stderr());
+    assert_eq!(r.finish(), 0, "{}", r.stderr());
+    drop(master);
 }
 
 /// With every listing failing, the hold is written as the engine's holder writes a tree it could
