@@ -8,7 +8,7 @@ current and the CLI surface.
 
 ## Unreleased
 
-## v0.15.0
+## v0.15.0 (2026-12-02)
 
 This release is coreslot rewritten in Rust, and it writes format 8. It does not use a format-7
 directory: its runs start unbudgeted with a notice (`--strict` refuses) until `coreslot doctor --reset`, which
