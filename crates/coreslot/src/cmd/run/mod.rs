@@ -223,6 +223,8 @@ pub(super) fn start_ticking(
         None => second(&mut tick, c, io),
     };
     let status = child::supervise(&child, &mut launch.events, terminal, on_timer);
+    // A restart's wait steps when its ticket is due, not on the attempt's timer.
+    let _ = launch.events.disarm_timer();
     let usage = child.try_reap().ok().flatten().map(|(_, u)| u);
     Ended {
         status,
