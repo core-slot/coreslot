@@ -1,10 +1,15 @@
 //! A run's options made into its request: the label, the need and where it came from, and the
 //! `--restart` choice where a stop could reach the command.
 
+use std::path::Path;
+
+use coreslot_core::config::Paths;
 use coreslot_core::engine::Engine;
+use coreslot_core::memsample;
 use coreslot_core::needs::{self, Entry};
 use coreslot_core::runstats;
-use coreslot_core::spec::{Label, Mib, Request, Untrusted, cold_start_mib};
+use coreslot_core::spec::{Label, Mib, Request, Untrusted, cold_start_mib, format_mib};
+use coreslot_core::store::Store;
 use coreslot_core::wire::escape::escape_human;
 use coreslot_sys::spawn::stdin_is_foreground_terminal;
 
@@ -46,23 +51,23 @@ this command and run it again from scratch
                  migrations, deploys, pushes, sending messages, writing shared files)
 When unsure, --restart=no.";
 
-/// The request of the run `opts` on `engine`: its label (`--label`, else the automatic one), its
-/// need (`--mem`, else the needs file's `mem` for the label, else what the label's last counted
-/// runs needed, else 1 MiB for a container client, else the machine's cold start) and the
-/// label's typical run time. A needs file that cannot be read, or a label entry that does not
-/// parse, is one notice and no entry. A run that a stop round could reach and that does not say
-/// `--restart` is a usage error, before anything queues.
-pub fn request(opts: &RunOpts, engine: &Engine, io: &mut Io) -> Result<Asked, UsageError> {
+/// The request of the run `opts`: its label (`--label`, else the automatic one), its need
+/// (`--mem`, else the needs file's `mem` for the label, else what the label's last counted runs
+/// in `store` needed, else 1 MiB for a container client, else the machine's cold start) and the
+/// label's typical run time. It writes nothing: `paths` and `store` are `None` where the state
+/// directory cannot be located or read. A needs file that cannot be read, or a label entry that
+/// does not parse, is one notice and no entry.
+pub fn request(opts: &RunOpts, paths: Option<&Paths>, store: Option<&Store>, io: &mut Io) -> Asked {
     let label = opts
         .label
         .clone()
         .unwrap_or_else(|| label::auto(&opts.argv));
     let labelled = !label.as_bytes().is_empty();
-    let entry = match labelled {
-        true => entry_of(&label, engine, io),
-        false => Entry::default(),
+    let entry = match (labelled, paths) {
+        (true, Some(paths)) => entry_of(&label, &paths.needs_file, io),
+        _ => Entry::default(),
     };
-    let runs = labelled.then(|| engine.store().read_runs().ok()).flatten();
+    let runs = store.filter(|_| labelled).and_then(|s| s.read_runs().ok());
     let stats = runs.map(|(runs, _)| runstats::of(&label, &runs));
     let learned = stats.as_ref().and_then(runstats::need_of);
     let typical_s = stats.as_ref().and_then(runstats::typical_s).unwrap_or(0);
@@ -73,11 +78,6 @@ pub fn request(opts: &RunOpts, engine: &Engine, io: &mut Io) -> Result<Asked, Us
     let total = coreslot_core::config::machine().map_or(Mib(0), |m| m.total);
     let (need, source) = need(opts.mem, entry.mem, learned, container, total);
     let no_restart = entry.no_restart || container;
-    if opts.restart.is_none() && !no_restart && !stdin_is_foreground_terminal() {
-        let usage = RUN_HELP.split_once("\n\n").map_or(RUN_HELP, |(u, _)| u);
-        let msg = Some(RESTART_MISSING.to_owned());
-        return Err(UsageError { msg, usage });
-    }
     let request = Request {
         need,
         label,
@@ -85,17 +85,47 @@ pub fn request(opts: &RunOpts, engine: &Engine, io: &mut Io) -> Result<Asked, Us
         real_memory: container && !matches!(source, NeedSource::Flag | NeedSource::Pin),
         typical_s,
     };
-    Ok(Asked {
+    Asked {
         request,
         source,
         no_restart,
+    }
+}
+
+/// The usage error of a run `asked` that a stop round could reach and whose `opts` do not say
+/// `--restart`, checked before anything queues.
+pub fn restart_missing(opts: &RunOpts, asked: &Asked) -> Option<UsageError> {
+    if opts.restart.is_some() || asked.no_restart || stdin_is_foreground_terminal() {
+        return None;
+    }
+    let usage = RUN_HELP.split_once("\n\n").map_or(RUN_HELP, |(u, _)| u);
+    let msg = Some(RESTART_MISSING.to_owned());
+    Some(UsageError { msg, usage })
+}
+
+/// The notice of a run whose `need` is more than the machine of `total` has above its
+/// `reserve`: it is admitted only when no other job runs.
+pub fn over_text(need: Mib, total: Mib, reserve: Mib) -> Option<String> {
+    let bound = Mib(total.0.saturating_sub(reserve.0));
+    (need > bound).then(|| {
+        let (need, bound) = (format_mib(need), format_mib(bound));
+        format!(
+            "coreslot: needs {need}, more than the {bound} the machine has above its reserve; \
+             starts only when no other coreslot job runs"
+        )
     })
+}
+
+/// [`over_text`] for `req` on this machine and `engine`'s reserve; nothing when either cannot be
+/// read.
+pub fn over(req: &Request, engine: &Engine) -> Option<String> {
+    let total = memsample::mem_total()?;
+    over_text(req.need, total, engine.config().ok()?.reserve)
 }
 
 /// The needs file's entry for `label`; a file or entry that cannot be read is said once and is
 /// none.
-fn entry_of(label: &Label, engine: &Engine, io: &mut Io) -> Entry {
-    let path = &engine.paths().needs_file;
+fn entry_of(label: &Label, path: &Path, io: &mut Io) -> Entry {
     let found = needs::load(path).and_then(|n| n.lookup(label));
     found
         .unwrap_or_else(|e| {
@@ -177,6 +207,19 @@ mod tests {
                 "{mem:?} {pin:?} {learned:?} {container}"
             );
         }
+    }
+
+    /// Go's notice of a need above the machine less its reserve, none at that bound, and a
+    /// bound of 0 when the reserve is above the machine's size. Mutation: compare with `>=`, and the row at the bound gives the notice.
+    #[test]
+    fn a_need_above_the_machine() {
+        let rows = [(2048, 8192, 7168), (1024, 8192, 7168), (1, 4096, 8192)];
+        let got = rows.map(|(n, t, r)| over_text(Mib(n), Mib(t), Mib(r)));
+        let want = "coreslot: needs 2 GiB, more than the 1 GiB the machine has above its reserve; \
+                    starts only when no other coreslot job runs";
+        let zero = "coreslot: needs 1 MiB, more than the 0 MiB the machine has above its reserve; \
+                    starts only when no other coreslot job runs";
+        assert_eq!(got, [Some(want.into()), None, Some(zero.into())]);
     }
 
     /// The program rule reads `argv[0]`'s base name alone. Mutation: match the whole argument,

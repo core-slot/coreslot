@@ -130,6 +130,15 @@ impl Drop for Run {
     }
 }
 
+/// `err` after its first line, the notice that 999999 GiB is more than the machine has.
+fn past_over(err: &str) -> &str {
+    let (over, rest) = err.split_once('\n').unwrap();
+    let starts = "coreslot: needs 999999 GiB, more than the ";
+    let ends = " the machine has above its reserve; starts only when no other coreslot job runs";
+    assert!(over.starts_with(starts) && over.ends_with(ends), "{err}");
+    rest
+}
+
 /// Polls `cond` every 20 ms until it holds; the test fails after 5 s.
 fn until(what: &str, mut cond: impl FnMut() -> bool) {
     let deadline = Instant::now() + BOUND;
@@ -182,7 +191,8 @@ fn one_that_does_not_fit_waits_for_the_holder() {
     until("waiting line", || run.stderr().contains(ADVICE));
     let ticket = std::fs::read_to_string(s.state().join("queue").join(&s.queue()[0])).unwrap();
     assert!(ticket.contains("\"label\":\"true\""), "{ticket}");
-    let line = run.stderr();
+    let err = run.stderr();
+    let line = past_over(&err);
     let (head, tail) = line.split_once("; holders: ").unwrap();
     let want = "coreslot: waiting for mem 999999 GiB: position 1 (0s); needs 999999 GiB, ";
     assert!(head.starts_with(want), "{line}");
@@ -192,7 +202,7 @@ fn one_that_does_not_fit_waits_for_the_holder() {
     assert!(tail.ends_with(&format!("{ADVICE}\n")), "{line}");
     holder.release();
     let (code, err) = run.finish();
-    assert_eq!((code, err.lines().count()), (0, 1), "{err}");
+    assert_eq!((code, err.lines().count()), (0, 2), "{err}");
     assert!(!s.0.join("ran").exists() && s.queue().is_empty());
 }
 
@@ -204,7 +214,10 @@ fn no_wait_refuses() {
     let (code, err) = s.run("--restart=yes --no-wait --mem 999999G -- true");
     let refusal = "coreslot: not admitted at once (--no-wait); holders:";
     let want = format!("{refusal} {HOLDER} {} mem 1 MiB (0s)\n", std::process::id());
-    assert_eq!((code, err.as_str(), s.queue()), (75, want.as_str(), vec![]));
+    assert_eq!(
+        (code, past_over(&err), s.queue()),
+        (75, want.as_str(), vec![])
+    );
     holder.release();
 }
 

@@ -1,1 +1,150 @@
+//! A run outside the budget (PROTOCOL.md section 14): after a state error or another format
+//! without `--strict`, or once `--timeout` passed with `--on-timeout run`.
 
+use std::ffi::OsString;
+use std::os::fd::AsFd;
+use std::time::Duration;
+
+use coreslot_core::engine::Engine;
+use coreslot_core::engine::env::child_env;
+use coreslot_core::engine::errors::{Open, Refusal};
+use coreslot_core::engine::failopen::fail_open_for;
+use coreslot_core::spec::{HoldName, Mib, Ns, Pid, Request, WallNs, format_mib};
+use coreslot_core::store::Store;
+use coreslot_core::store::publish::HoldLock;
+use coreslot_core::store::section::Busy;
+use coreslot_core::wire::bodies::Hold;
+
+use crate::exit::{ExitStatus, Io};
+
+/// How long the unbudgeted hold's publication and removal wait to enter the section.
+const SECTION_WAIT: Duration = Duration::from_secs(2);
+
+/// What a fail-open run says when it has no usable state directory to write into.
+const NOTHING_WRITTEN: &str =
+    "nothing was written (hold, degraded record, run log): the state directory cannot be used";
+
+/// Why a run runs outside the budget.
+pub enum Outside {
+    /// The state directory could not be opened or used, or has another format.
+    Failed(Open),
+    /// `--timeout` passed with `--on-timeout run`.
+    TimedOut(Duration),
+}
+
+/// Runs the command of `req` outside the budget, for `why`, saying so at once. Where `engine`'s
+/// directory is usable and its format understood, it publishes an unbudgeted hold that reserves
+/// nothing, so that `status` shows the run, and after a state error records the reason in
+/// `degraded`; it says what it could not write. The command gets `CORESLOT_UNBUDGETED` with the
+/// reason, and the hold at 3 when there is one. The hold is removed after the command.
+pub fn run_outside(
+    io: &mut Io,
+    why: Outside,
+    engine: Option<&Engine>,
+    req: &Request,
+    inherited: &[(OsString, OsString)],
+) -> ExitStatus {
+    let mem = format_mib(req.need);
+    let (line, reason, writes, degraded) = match &why {
+        Outside::Failed(e) => {
+            let f = fail_open_for(e);
+            let reason = String::from_utf8_lossy(&f.reason).into_owned();
+            let line = match e {
+                Open::OtherFormat(_) => format!("{reason}; running unbudgeted with mem={mem}"),
+                Open::State(_) => {
+                    format!("state error: {reason}; running unbudgeted with mem={mem} (fail-open)")
+                }
+            };
+            (line, f.reason, f.publish_hold, f.record_degraded)
+        }
+        Outside::TimedOut(d) => {
+            let text = Refusal::Timeout(*d).text();
+            let not_admitted = text.strip_suffix("; refusing").unwrap_or(&text);
+            let line = format!(
+                "{not_admitted}; running without the budget with mem={mem} (--on-timeout run)"
+            );
+            (line, b"timeout".to_vec(), true, false)
+        }
+    };
+    if let Err(status) = io.err(&format!("coreslot: {line}")) {
+        return status;
+    }
+    let store = engine.map(Engine::store).filter(|_| writes);
+    let written = store.map(|s| publish(s, req, &reason, degraded));
+    let unwritten = match (&why, &written) {
+        (Outside::Failed(Open::OtherFormat(_)), _) | (_, Some(Ok((_, None)))) => None,
+        (Outside::Failed(_), None) => Some(NOTHING_WRITTEN.to_owned()),
+        (Outside::Failed(_), Some(Err(e))) => Some(format!(
+            "the unbudgeted hold, the degraded record and the run log were not written: {e}"
+        )),
+        (Outside::Failed(_), Some(Ok((_, Some(e))))) => {
+            Some(format!("the degraded record was not written: {e}"))
+        }
+        (Outside::TimedOut(_), Some(Err(e))) => {
+            Some(format!("the unbudgeted hold was not published: {e}"))
+        }
+        (Outside::TimedOut(_), _) => None,
+    };
+    if let Some(Err(status)) = unwritten.map(|u| io.err(&format!("coreslot: {u}"))) {
+        return status;
+    }
+    let hold = written.and_then(|w| w.ok()).map(|(hold, _)| hold);
+    let env = child_env(hold.as_ref().map(|h| &h.0), Some(&reason), false, inherited);
+    let status = super::start_command(&env, hold.as_ref().map(|h| h.1.as_fd()));
+    if let (Some(store), Some((_, lock))) = (store, hold) {
+        // A hold this cannot remove is left to reconciliation.
+        if let Ok(sec) = store.enter(SECTION_WAIT) {
+            let _ = lock.release(&sec).and_then(|()| sec.bump_gen());
+        }
+    }
+    status
+}
+
+/// Publishes the unbudgeted hold of `req`, with a need of 0, and bumps `gen`, then records
+/// `reason` in `degraded` when `degraded`, in one section entered within 2 s. The hold, and why
+/// `degraded` was not written; or why nothing was.
+fn publish(
+    store: &Store,
+    req: &Request,
+    reason: &[u8],
+    degraded: bool,
+) -> Result<((HoldName, HoldLock), Option<String>), String> {
+    let sec = store.enter(SECTION_WAIT).map_err(|b| match b {
+        Busy::Held => Refusal::SectionHeld.text(),
+        Busy::OtherFormat(n) => Refusal::OtherFormat(n).text(),
+        Busy::State(e) => e.text(),
+    })?;
+    let pid = Pid::new(std::process::id().into()).ok_or("the process id is out of range")?;
+    let now = WallNs(store.now_ns().0.max(0));
+    let body = Hold {
+        label: req.label.clone(),
+        pid,
+        start_ns: now,
+        arrival_ns: now,
+        need: Mib(0),
+        typical_s: req.typical_s,
+        stops: 0,
+        footprint: Mib(0),
+        d_user_ns: Ns(0),
+        d_sys_ns: Ns(0),
+        d_page_wait_ns: Ns(0),
+        normal_share: 0.0,
+        sampled_ns: WallNs(0),
+        victim: false,
+        learned: false,
+        child_exited: false,
+        cpu_ns: Ns(0),
+        typical_cpu_s: 0.0,
+        stall_ewma: 0.0,
+        container: false,
+        no_cpu_s: 0,
+        asked: Mib(0),
+        trimmed: false,
+        target: None,
+        forced: false,
+    };
+    let hold = sec.publish_hold(&body).map_err(|e| e.text())?;
+    let _ = sec.bump_gen();
+    let recorded = degraded.then(|| sec.write_degraded(reason).err()).flatten();
+    Ok((hold, recorded.map(|e| e.text())))
+}
