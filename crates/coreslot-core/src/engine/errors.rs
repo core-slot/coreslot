@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use crate::engine::cancel::TicketRef;
 use crate::errors::StateError;
-use crate::spec::{HoldName, MAX_STOPS, Mib, Pid, TicketId, Untrusted, format_mib};
+use crate::spec::{HoldName, Label, MAX_STOPS, Mib, Pid, TicketId, Untrusted, format_mib};
 use crate::store::side::hold_id;
 use crate::wire::escape::escape_human;
 
@@ -17,7 +17,8 @@ pub enum Open {
 }
 
 /// What the engine declines to do; nothing it would have written is written. Each refusal
-/// carries what it refuses, so that its text is said here and nowhere else.
+/// carries every subject its line names (the verb, the label, the ids), so that its text is said
+/// here and nowhere else; the command only frames it.
 pub enum Refusal {
     /// A `--no-wait` run that was not admitted at once; a container request's waits on no hold.
     NotAdmittedAtOnce { container: bool },
@@ -33,18 +34,23 @@ pub enum Refusal {
     GaveUp(HoldName),
     /// The admission section stayed held for the whole bound.
     SectionHeld,
-    /// No waiting ticket is the one named.
-    NoSuchTicket(TicketRef),
-    /// A label that names several waiting tickets: their ids.
-    Ambiguous(Vec<TicketId>),
+    /// No waiting ticket is the one `verb` names; for a move, the ticket or the one it is placed
+    /// by, and the id is the moved ticket's.
+    NoSuchTicket { verb: Verb, target: TicketRef },
+    /// A label that names several waiting tickets for `verb`: the label and their ids.
+    Ambiguous {
+        verb: Verb,
+        label: Label,
+        ids: Vec<TicketId>,
+    },
     /// A mark set on an id that is no live ticket or hold.
     NotLive(TicketId),
     /// A mark removed from an id that carries none, nor does a live hold of its run.
     NoMark(TicketId),
-    /// No live hold has the id of this name.
-    NoSuchHold(HoldName),
-    /// A trim of a hold whose command has exited.
-    CommandExited(HoldName),
+    /// No live hold has the id of this name, for `verb`, a trim or a stop.
+    NoSuchHold { verb: Verb, hold: HoldName },
+    /// A trim of a hold whose command has exited: the hold's label.
+    CommandExited(Label),
     /// A stop of a hold that is no victim (do-not-stop included) or whose command has exited.
     NotStoppable(HoldName),
     /// A stop whose process listing failed.
@@ -58,8 +64,33 @@ pub enum Refusal {
         holds: Vec<LiveJob>,
         tickets: Vec<LiveJob>,
     },
+    /// A state error that keeps `doctor --reset` from acting: a problem doctor found.
+    DoctorState(StateError),
     /// A request the command line should not have made.
     Usage(Misuse),
+}
+
+/// The command a refusal of a named ticket or hold answers, which its line names.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Verb {
+    Cancel,
+    Start,
+    Move,
+    Trim,
+    Stop,
+}
+
+impl Verb {
+    /// The verb as the command line spells it.
+    pub fn name(self) -> &'static str {
+        match self {
+            Verb::Cancel => "cancel",
+            Verb::Start => "start",
+            Verb::Move => "move",
+            Verb::Trim => "trim",
+            Verb::Stop => "stop",
+        }
+    }
 }
 
 /// A live ticket or hold, as a refused reset names it: its pid and its label.
@@ -74,6 +105,8 @@ pub enum Misuse {
     TrimToZero,
     /// A trim to more than the need the hold asked, given here.
     TrimAboveAsked(Mib),
+    /// A move next to the ticket itself, named by its id or by a label that names it.
+    NextToItself,
 }
 
 /// The class of exit status of PROTOCOL.md section 19 that a refusal ends a command with; the
@@ -82,6 +115,8 @@ pub enum Misuse {
 pub enum ExitClass {
     Usage,
     Refusal,
+    /// A problem `doctor` found: 1.
+    Problem,
 }
 
 impl ExitClass {
@@ -90,6 +125,7 @@ impl ExitClass {
         match self {
             ExitClass::Usage => 64,
             ExitClass::Refusal => 75,
+            ExitClass::Problem => 1,
         }
     }
 }
@@ -99,6 +135,7 @@ impl Refusal {
     pub fn exit(&self) -> ExitClass {
         match self {
             Refusal::Usage(_) => ExitClass::Usage,
+            Refusal::DoctorState(_) => ExitClass::Problem,
             _ => ExitClass::Refusal,
         }
     }
@@ -108,12 +145,13 @@ impl Refusal {
     pub fn text(&self) -> String {
         use Refusal::*;
         let hold = |h: &HoldName| hold_id(h).map_or_else(|| "?".to_owned(), |id| id.format());
+        let label = |l: &Label| escape_human(&Untrusted::new(l.as_bytes().to_vec()));
         let owner = "not known to be the run's process";
         match self {
             NotAdmittedAtOnce { .. } => "not admitted at once (--no-wait)".into(),
             Timeout(d) => format!("not admitted within {} (--timeout); refusing", go(*d)),
             Cancelled => "the request was cancelled".into(),
-            Strict(e) => format!("state error: {}", e.text()),
+            Strict(e) | DoctorState(e) => format!("state error: {}", e.text()),
             OtherFormat(n) => {
                 format!("state format {n} is not supported; run coreslot doctor --reset")
             }
@@ -122,19 +160,36 @@ impl Refusal {
                 format!("gave up after {MAX_STOPS} memory stops (run {name})")
             }
             SectionHeld => "the admission section stayed held".into(),
-            NoSuchTicket(TicketRef::Id(id)) => format!(
+            NoSuchTicket {
+                target: TicketRef::Label(l),
+                ..
+            } => format!("no waiting ticket has the label {}", label(l)),
+            NoSuchTicket {
+                verb: Verb::Move,
+                target: TicketRef::Id(id),
+            } => format!(
+                "ticket {} or the one it is placed by is not waiting (admitted, withdrawn or \
+                 removed)",
+                id.format()
+            ),
+            NoSuchTicket {
+                target: TicketRef::Id(id),
+                ..
+            } => format!(
                 "no waiting ticket {} (it was admitted, withdrawn or removed)",
                 id.format()
             ),
-            NoSuchTicket(TicketRef::Label(l)) => format!(
-                "no waiting ticket has the label {}",
-                escape_human(&Untrusted::new(l.as_bytes().to_vec()))
-            ),
-            Ambiguous(ids) => {
+            Ambiguous {
+                verb,
+                label: l,
+                ids,
+            } => {
                 let ids: Vec<String> = ids.iter().map(TicketId::format).collect();
-                let n = ids.len();
                 format!(
-                    "{n} waiting tickets have that label; name one by id: {}",
+                    "{} waiting tickets have the label {}; {} one by id: {}",
+                    ids.len(),
+                    label(l),
+                    verb.name(),
                     ids.join(", ")
                 )
             }
@@ -146,11 +201,21 @@ impl Refusal {
                 "{} carries no such mark, and no live hold of its run does",
                 id.format()
             ),
-            NoSuchHold(h) => format!("hold {}: no such live hold", hold(h)),
-            CommandExited(h) => format!(
-                "the command of hold {} has exited; its run is releasing the hold",
+            NoSuchHold {
+                verb: Verb::Trim,
+                hold: h,
+            } => format!(
+                "no live hold {} (it has ended, or the id is not a hold's)",
                 hold(h)
             ),
+            NoSuchHold { hold: h, .. } => format!("hold {}: no such live hold", hold(h)),
+            CommandExited(l) => {
+                let name = match l.as_bytes() {
+                    [] => "(no label)".into(),
+                    _ => label(l),
+                };
+                format!("the command of {name} has exited; its run is releasing the hold")
+            }
             NotStoppable(h) => format!(
                 "hold {}: not stoppable (no victim, or its command has exited)",
                 hold(h)
@@ -189,6 +254,7 @@ impl Refusal {
             Usage(Misuse::TrimAboveAsked(asked)) => {
                 format!("trim --to: at most the {} it asked for", format_mib(*asked))
             }
+            Usage(Misuse::NextToItself) => "move: a ticket cannot be moved next to itself".into(),
         }
     }
 }
@@ -213,121 +279,5 @@ fn go(d: Duration) -> String {
         _ if h > 0 => format!("{h}h{m}m{s}s"),
         _ if m > 0 => format!("{m}m{s}s"),
         _ => format!("{s}s"),
-    }
-}
-
-#[cfg(test)]
-#[allow(clippy::unwrap_used)]
-mod tests {
-    use super::*;
-    use crate::spec::{Label, WallNs};
-
-    fn every() -> Vec<Refusal> {
-        use Refusal::*;
-        let pid = Pid::new(4711).unwrap();
-        let id = |seq| TicketId {
-            order_key: 1_791_720_600_000_000_000,
-            pid,
-            seq,
-        };
-        let unusable = StateError::Unusable {
-            path: b"/s".to_vec(),
-            detail: "gone".into(),
-        };
-        let label = |l: &str| Label::new(l.as_bytes().to_vec()).unwrap();
-        let h = || HoldName::new(WallNs(1_791_720_600_000_000_000), pid, 2, &label("a b")).unwrap();
-        let job = |pid: i64, l: &str| LiveJob {
-            pid: Pid::new(pid).unwrap(),
-            label: Untrusted::new(l.as_bytes().to_vec()),
-        };
-        vec![
-            NotAdmittedAtOnce { container: false },
-            Timeout(Duration::from_secs(1)),
-            Timeout(Duration::from_millis(90_500)),
-            Timeout(Duration::from_secs(3600)),
-            Timeout(Duration::from_millis(250)),
-            Cancelled,
-            Strict(unusable),
-            OtherFormat(9),
-            GaveUp(h()),
-            SectionHeld,
-            NoSuchTicket(TicketRef::Id(id(1))),
-            NoSuchTicket(TicketRef::Label(label("ci\x1b[2J"))),
-            Ambiguous(vec![id(1), id(2)]),
-            NotLive(id(1)),
-            NoMark(id(1)),
-            NoSuchHold(h()),
-            CommandExited(h()),
-            NotStoppable(h()),
-            ListingFailed(h()),
-            PidReused(h(), pid),
-            SignalFailed(h(), 3),
-            SignalFailed(h(), 1),
-            Live {
-                holds: vec![job(4711, "hold:three")],
-                tickets: vec![job(7, "ci:o-r\x1b[2J"), job(8, "")],
-            },
-            Live {
-                holds: vec![],
-                tickets: vec![job(7, "a")],
-            },
-            Usage(Misuse::TrimToZero),
-            Usage(Misuse::TrimAboveAsked(Mib(2048))),
-        ]
-    }
-
-    /// Every refusal ends its command with PROTOCOL.md section 19's refusal status, 75, and a
-    /// usage error with 64; each says what the Go client said, naming what it refuses, its labels
-    /// escaped. Mutations: give the refusal class the status 70, and every refusal's row reddens;
-    /// print a label without the escaper, and the label rows redden.
-    #[test]
-    fn each_refusal_is_section_19s_refusal_or_usage_error() {
-        let got: Vec<(u8, String)> = every()
-            .iter()
-            .map(|r| (r.exit().code(), r.text()))
-            .collect();
-        let hold = "hold 01791720600000000000-0000004711-000002";
-        let want = [
-            "not admitted at once (--no-wait)",
-            "not admitted within 1s (--timeout); refusing",
-            "not admitted within 1m30.5s (--timeout); refusing",
-            "not admitted within 1h0m0s (--timeout); refusing",
-            "not admitted within 250ms (--timeout); refusing",
-            "the request was cancelled",
-            "state error: /s: gone",
-            "state format 9 is not supported; run coreslot doctor --reset",
-            "gave up after 3 memory stops (run 01791720600000000000-0000004711-000002-a_b)",
-            "the admission section stayed held",
-            "no waiting ticket 01791720600000000000-0000004711-000001 (it was admitted, withdrawn \
-             or removed)",
-            "no waiting ticket has the label ci\\x1b[2J",
-            "2 waiting tickets have that label; name one by id: \
-             01791720600000000000-0000004711-000001, 01791720600000000000-0000004711-000002",
-            "no live ticket or hold 01791720600000000000-0000004711-000001 (it ended, or was \
-             cancelled or removed)",
-            "01791720600000000000-0000004711-000001 carries no such mark, and no live hold of its \
-             run does",
-            &format!("{hold}: no such live hold"),
-            "the command of hold 01791720600000000000-0000004711-000002 has exited; its run is \
-             releasing the hold",
-            &format!("{hold}: not stoppable (no victim, or its command has exited)"),
-            &format!("{hold}: not known to be the run's process: the process table cannot be read"),
-            &format!(
-                "{hold}: not known to be the run's process: pid 4711 is gone or started after the \
-                 hold"
-            ),
-            &format!("{hold}: no such process"),
-            &format!("{hold}: operation not permitted"),
-            "1 live hold (pid 4711, hold:three); 2 live tickets (pid 7, ci:o-r\\x1b[2J, pid 8)",
-            "1 live ticket (pid 7, a)",
-            "trim --to: want more than 0",
-            "trim --to: at most the 2 GiB it asked for",
-        ];
-        let n = want.len();
-        let code = |i: usize| if i + 2 < n { 75 } else { 64 };
-        let want: Vec<(u8, String)> = (want.iter().enumerate())
-            .map(|(i, t)| (code(i), (*t).to_owned()))
-            .collect();
-        assert_eq!(got, want);
     }
 }

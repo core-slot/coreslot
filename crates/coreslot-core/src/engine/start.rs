@@ -33,6 +33,7 @@ mod tests {
     use super::*;
     use crate::engine::cancel::tests::{go, labelled, queue};
     use crate::engine::decide::How;
+    use crate::engine::errors::Verb;
     use crate::engine::ticket::Step;
     use crate::engine::ticket::tests::{admitted, at, engine, step};
     use crate::store::policy::tests::{Scratch, ok};
@@ -56,7 +57,7 @@ mod tests {
         };
         assert!(matches!(
             e.start_now(&gone, at(1000), WAIT),
-            Err(Refusal::NoSuchTicket(TicketRef::Id(g))) if g == gone
+            Err(Refusal::NoSuchTicket { verb: Verb::Start, target: TicketRef::Id(g) }) if g == gone
         ));
         assert_eq!(ok(e.store().names(Entry::Start)).len(), 0);
         go(e.start_now(&id, at(1000), WAIT));

@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use crate::engine::Engine;
 use crate::engine::decide::Clock;
-use crate::engine::errors::Refusal;
+use crate::engine::errors::{Refusal, Verb};
 use crate::engine::report::TicketView;
 use crate::spec::{Label, TicketId, WallNs};
 use crate::store::layout::Entry;
@@ -41,7 +41,7 @@ impl Engine {
     }
 
     /// Publishes the request `e` (a cancel or a start request) for the ticket `target`, as
-    /// `cancel` says, and returns the ticket's id.
+    /// `cancel` says, and returns the ticket's id. A refusal names the verb of `e`.
     pub(crate) fn request(
         &self,
         e: Entry,
@@ -50,7 +50,11 @@ impl Engine {
         bound: Duration,
     ) -> Result<TicketId, Refusal> {
         let (_sec, queue) = self.enter_verb(now, bound)?;
-        let id = matched(&queue, target)?;
+        let verb = match e {
+            Entry::Cancel => Verb::Cancel,
+            _ => Verb::Start,
+        };
+        let id = matched(&queue, target, verb)?;
         let body = Cancel {
             requested_ns: WallNs(now.wall.0.max(0)),
             requester_pid: i64::from(std::process::id()),
@@ -79,10 +83,14 @@ impl Engine {
     }
 }
 
-/// The id of the ticket of `queue` that `target` names: an id names the ticket with that very
-/// id, never one that shares its pid alone; a label names the one waiting ticket that carries
-/// it, and several are refused with their ids.
-pub(crate) fn matched(queue: &[TicketView], target: &TicketRef) -> Result<TicketId, Refusal> {
+/// The id of the ticket of `queue` that `target` names for `verb`: an id names the ticket with
+/// that very id, never one that shares its pid alone; a label names the one waiting ticket that
+/// carries it, and several are refused with the label and their ids.
+pub(crate) fn matched(
+    queue: &[TicketView],
+    target: &TicketRef,
+    verb: Verb,
+) -> Result<TicketId, Refusal> {
     let mut ids: Vec<TicketId> = match target {
         TicketRef::Id(id) => queue
             .iter()
@@ -96,10 +104,12 @@ pub(crate) fn matched(queue: &[TicketView], target: &TicketRef) -> Result<Ticket
             .collect(),
     };
     ids.sort_by_key(TicketId::format);
-    match ids.as_slice() {
-        [] => Err(Refusal::NoSuchTicket(target.clone())),
-        [id] => Ok(*id),
-        _ => Err(Refusal::Ambiguous(ids)),
+    match (ids.first(), target.clone()) {
+        (None, target) => Err(Refusal::NoSuchTicket { verb, target }),
+        // An id names one ticket, however many names list it.
+        (Some(id), TicketRef::Id(_)) => Ok(*id),
+        (Some(id), _) if ids.len() == 1 => Ok(*id),
+        (_, TicketRef::Label(label)) => Err(Refusal::Ambiguous { verb, label, ids }),
     }
 }
 
@@ -169,14 +179,20 @@ pub(crate) mod tests {
             },
         );
         let label = |l: &str| TicketRef::Label(Label::new(l.as_bytes().to_vec()).unwrap());
-        let ambiguous = Refusal::Ambiguous(vec![id(1), id(2)]).text();
-        let none = |r: &TicketRef| Refusal::NoSuchTicket(r.clone()).text();
+        let (verb, b, ids) = (Verb::Cancel, Label::new(b"b".to_vec()), vec![id(1), id(2)]);
+        let label_b = b.unwrap();
+        let ambiguous = Refusal::Ambiguous {
+            verb,
+            label: label_b,
+            ids,
+        };
+        let none = |target: TicketRef| Refusal::NoSuchTicket { verb, target }.text();
         let rows = [
             (TicketRef::Id(id(0)), Ok(id(0))),
             (TicketRef::Id(id(0)), Ok(id(0))),
-            (TicketRef::Id(other), Err(none(&TicketRef::Id(other)))),
-            (label("b"), Err(ambiguous)),
-            (label("c"), Err(none(&label("c")))),
+            (TicketRef::Id(other), Err(none(TicketRef::Id(other)))),
+            (label("b"), Err(ambiguous.text())),
+            (label("c"), Err(none(label("c")))),
             (label("a"), Ok(id(0))),
         ];
         for (n, (target, want)) in rows.into_iter().enumerate() {

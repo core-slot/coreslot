@@ -5,7 +5,7 @@ use std::time::Duration;
 use crate::engine::Engine;
 use crate::engine::cancel::{TicketRef, matched};
 use crate::engine::decide::Clock;
-use crate::engine::errors::Refusal;
+use crate::engine::errors::{Misuse, Refusal, Verb};
 use crate::spec::TicketId;
 
 /// Where a move puts its ticket.
@@ -34,7 +34,8 @@ impl Engine {
     /// section 13.3): from the effective order keys of the tickets in the queue, the ones the
     /// election reads, it computes the key that puts the ticket there, renames the override over
     /// any earlier one, and then bumps `gen`, in that order, as the reference client does. A
-    /// ticket or a reference that is not in the queue is refused, and nothing is written.
+    /// ticket or a reference that is not in the queue is refused, and a ticket placed next to
+    /// itself, by its id or once a label names it, is a usage error; nothing is written.
     pub fn move_ticket(
         &self,
         ticket: TicketRef,
@@ -42,23 +43,33 @@ impl Engine {
         now: Clock,
         bound: Duration,
     ) -> Result<Moved, Refusal> {
+        let next_to = |id| matches!(place, Place::Before(r) | Place::After(r) if r == id);
+        let itself = Refusal::Usage(Misuse::NextToItself);
+        if matches!(ticket, TicketRef::Id(id) if next_to(id)) {
+            return Err(itself);
+        }
         let (sec, queue) = self.enter_verb(now, bound)?;
-        let id = matched(&queue, &ticket)?;
+        let id = matched(&queue, &ticket, Verb::Move)?;
+        if next_to(id) {
+            return Err(itself);
+        }
         let key = |of: TicketId| queue.iter().find(|t| t.name.id == of).map(|t| t.order_key);
         let others = queue
             .iter()
             .filter(|t| t.name.id != id)
             .map(|t| t.order_key);
         let (first, last) = (others.clone().min(), others.max());
-        let none = |r| Refusal::NoSuchTicket(TicketRef::Id(r));
-        let own = key(id).ok_or(none(id))?;
+        let none = || Refusal::NoSuchTicket {
+            verb: Verb::Move,
+            target: TicketRef::Id(id),
+        };
+        let own = key(id).ok_or_else(none)?;
         let after = |k: u64| k.min(MAX_KEY - 1) + 1;
         let to = match place {
             Place::First => first.map_or(own, |k| k.saturating_sub(1)),
             Place::Last => last.map_or(own, after),
-            Place::Before(r) | Place::After(r) if r == id => return Err(none(r)),
-            Place::Before(r) => key(r).ok_or(none(r))?.saturating_sub(1),
-            Place::After(r) => after(key(r).ok_or(none(r))?),
+            Place::Before(r) => key(r).ok_or_else(none)?.saturating_sub(1),
+            Place::After(r) => after(key(r).ok_or_else(none)?),
         };
         let order_key = to.min(MAX_KEY);
         sec.write_order(&id, order_key).map_err(Refusal::Strict)?;
@@ -75,6 +86,7 @@ mod tests {
     use super::*;
     use crate::engine::cancel::tests::{go, labelled, queue};
     use crate::engine::ticket::tests::{at, engine};
+    use crate::spec::Label;
     use crate::store::layout::Entry;
     use crate::store::policy::tests::{Scratch, ok};
     use crate::store::section::tests::WAIT;
@@ -89,8 +101,10 @@ mod tests {
 
     /// The keys a move writes put the ticket where it says, in the queue the election reads, and
     /// each move bumps `gen`. A ticket or a reference that is not in the queue, one of its pid
-    /// included, and the ticket as its own reference are refused with nothing written. Mutation:
-    /// give `Before` the reference's own key, and C ties B and stays behind it by its seq.
+    /// included, is refused naming the moved ticket, and the ticket as its own reference, by its
+    /// id (waiting or not) or by its label, is a usage error, with nothing written. Mutations:
+    /// give `Before` the reference's own key, and C ties B and stays behind it by its seq; check
+    /// the reference only before a label names the ticket, and the label row is refused.
     #[test]
     fn a_move_puts_its_ticket_where_it_says() {
         let s = Scratch::new();
@@ -116,11 +130,21 @@ mod tests {
             seq: a.seq ^ 1,
             ..a
         };
-        for (t, place) in [(gone, First), (a, Before(gone)), (a, After(a))] {
-            let r = moved(&e, t, place);
-            assert!(
-                matches!(r, Err(Refusal::NoSuchTicket(TicketRef::Id(g))) if g == gone || g == a)
-            );
+        let (verb, id) = (Verb::Move, TicketRef::Id);
+        let none = |target| Refusal::NoSuchTicket { verb, target };
+        let itself = || Refusal::Usage(Misuse::NextToItself);
+        let by_label = TicketRef::Label(Label::new(b"a".to_vec()).unwrap());
+        let rows = [
+            (id(gone), First, none(id(gone))),
+            (id(a), Before(gone), none(id(a))),
+            (id(a), After(a), itself()),
+            (id(gone), Before(gone), itself()),
+            (by_label, After(a), itself()),
+        ];
+        for (n, (t, place, want)) in rows.into_iter().enumerate() {
+            let got = e.move_ticket(t, place, at(0), WAIT).map(drop);
+            let got = got.map_err(|r| (r.exit(), r.text()));
+            assert_eq!(got, Err((want.exit(), want.text())), "row {n}");
         }
         assert_eq!(order(&e), "bac");
         assert_eq!(

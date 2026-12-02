@@ -4,7 +4,7 @@
 use std::time::Duration;
 
 use crate::engine::Engine;
-use crate::engine::errors::{Misuse, Refusal};
+use crate::engine::errors::{Misuse, Refusal, Verb};
 use crate::spec::{HoldName, Mib};
 use crate::store::side::hold_id;
 
@@ -37,15 +37,19 @@ impl Engine {
         let sec = self.store().enter(bound)?;
         sec.reconcile()?;
         let (live, _) = sec.live_holds()?;
-        let id = hold_id(hold).ok_or_else(|| Refusal::NoSuchHold(hold.clone()))?;
+        let none = || Refusal::NoSuchHold {
+            verb: Verb::Trim,
+            hold: hold.clone(),
+        };
+        let id = hold_id(hold).ok_or_else(none)?;
         let h = live.iter().find(|h| hold_id(&h.name) == Some(id));
-        let h = h.ok_or_else(|| Refusal::NoSuchHold(hold.clone()))?;
+        let h = h.ok_or_else(none)?;
         if let Some(b) = &h.body {
             let asked = if b.asked > Mib(0) { b.asked } else { b.need };
             if b.need == Mib(0) {
                 return Ok(TrimRequested::ReservesNothing);
             } else if b.child_exited {
-                return Err(Refusal::CommandExited(h.name.clone()));
+                return Err(Refusal::CommandExited(b.label.clone()));
             } else if to.is_some_and(|to| to > asked) {
                 return Err(Refusal::Usage(Misuse::TrimAboveAsked(asked)));
             }
@@ -62,6 +66,7 @@ pub(crate) mod tests {
 
     use super::*;
     use crate::engine::ticket::tests::engine;
+    use crate::spec::Label;
     use crate::store::policy::tests::{Scratch, ok};
     use crate::store::publish::HoldLock;
     use crate::store::section::tests::{WAIT, alone, entered, hold};
@@ -102,7 +107,9 @@ pub(crate) mod tests {
         let e = engine(&s, "");
         let (live, _l) = held(&e, &with(0, |b| b.asked = Mib(1024)));
         let (nothing, _n) = held(&e, &with(1, |b| b.need = Mib(0)));
-        let (exited, _x) = held(&e, &with(2, |b| b.child_exited = true));
+        let exited_label = Label::new(b"exited".to_vec()).unwrap();
+        let exit = |b: &mut Hold| (b.child_exited, b.label) = (true, exited_label.clone());
+        let (exited, _x) = held(&e, &with(2, exit));
         let (dead, lock) = held(&e, &with(3, |_| {}));
         drop(lock);
         let gone = HoldName {
@@ -110,14 +117,18 @@ pub(crate) mod tests {
             ..live.clone()
         };
         let said = |r: Refusal| Err((r.exit().code(), r.text()));
+        let none = |h: &HoldName| {
+            let (verb, hold) = (Verb::Trim, h.clone());
+            said(Refusal::NoSuchHold { verb, hold })
+        };
         let trim = |h: &HoldName, to: Option<u64>, bound| {
             let r = e.trim(h, to.map(Mib), bound);
             r.map_err(|r| (r.exit().code(), r.text()))
         };
         let rows = [
-            (&gone, None, said(Refusal::NoSuchHold(gone.clone()))),
-            (&dead, None, said(Refusal::NoSuchHold(dead.clone()))),
-            (&exited, None, said(Refusal::CommandExited(exited.clone()))),
+            (&gone, None, none(&gone)),
+            (&dead, None, none(&dead)),
+            (&exited, None, said(Refusal::CommandExited(exited_label))),
             (&live, Some(0), said(Refusal::Usage(Misuse::TrimToZero))),
             (
                 &live,
