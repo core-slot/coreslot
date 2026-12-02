@@ -38,7 +38,7 @@ pub fn run(target: TicketRef, io: &mut Io) -> ExitStatus {
         );
     }
     // The run publishes its hold before its ticket goes, so a snapshot read now shows it.
-    let snap = engine.snapshot(Some(&mut Sampler::new()), RealClock.now());
+    let snap = engine.snapshot(Some(&mut Sampler::new()), || RealClock.now());
     let mut holds = snap.map(|s| s.holds).unwrap_or_default().into_iter();
     let line = match holds.find(|h| h.forced && h.pid == id.pid) {
         Some(h) => format!(

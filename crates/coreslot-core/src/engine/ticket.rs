@@ -1120,7 +1120,7 @@ pub(crate) mod tests {
             &mut || at(9_000),
             WAIT,
         );
-        let queue = ok(e.snapshot(None, at(9_000))).tickets;
+        let queue = ok(e.snapshot(None, || at(9_000))).tickets;
         let labels: Vec<&[u8]> = queue.iter().map(|t| t.label.as_bytes()).collect();
         assert_eq!(
             labels,

@@ -10,7 +10,7 @@ use std::time::Duration;
 use coreslot_core::engine::Engine;
 use coreslot_core::engine::ticket::Waiting;
 use coreslot_core::memsample::Sampler;
-use coreslot_core::spec::{Request, format_mib};
+use coreslot_core::spec::{Request, WallNs, format_mib};
 
 use crate::exit::Io;
 use crate::support::{RealClock, holders_text, reason_text};
@@ -56,10 +56,10 @@ impl WaitingLine {
         waited: Duration,
         sampler: &mut Sampler,
     ) -> String {
-        let now = RealClock.now();
-        let snap = engine.snapshot(Some(sampler), now).ok();
+        let snap = engine.snapshot(Some(sampler), || RealClock.now()).ok();
         let why = snap.as_ref().map(|s| reason_text(&w.reason, s, req));
         let why = why.filter(|t| !t.is_empty()).map(|t| format!("; {t}"));
+        let now = snap.as_ref().map_or(WallNs(0), |s| s.now.wall);
         let mut holds = snap.map(|s| s.holds).unwrap_or_default();
         let mut place = format!(": position {}", w.position);
         if req.real_memory && !holds.is_empty() {
@@ -72,7 +72,7 @@ impl WaitingLine {
             format_mib(req.need),
             duration_text(waited),
             why.unwrap_or_default(),
-            holders_text(&holds, now.wall),
+            holders_text(&holds, now),
             if first { ADVICE } else { "" },
         )
     }

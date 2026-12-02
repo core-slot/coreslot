@@ -139,7 +139,7 @@ impl<'s> Record<'s> {
         if !self.on {
             return;
         }
-        let snap = engine.snapshot(None, RealClock.now()).ok();
+        let snap = engine.snapshot(None, || RealClock.now()).ok();
         let pid = i32::try_from(std::process::id()).unwrap_or(0);
         let own = snap.and_then(|s| s.tickets.into_iter().find(|t| t.name.id.pid.get() == pid));
         let total = config::machine().map_or(Mib(0), |m| m.total);
@@ -225,8 +225,8 @@ impl<'s> Record<'s> {
         if let WaitReason::RestartCalm { left } = w.reason {
             f = f.with("calm_left_s", left.as_secs_f64());
         }
-        let now = RealClock.now();
-        if let Some(s) = listed(engine, now) {
+        if let Some(s) = listed(engine) {
+            let now = s.now;
             f = memory(f, &s, req.real_memory).with("holders", holders(&s.holds, now.wall.0));
             if s.watch.sampled_ns.0 != 0 {
                 let age = now.wall.0.saturating_sub(s.watch.sampled_ns.0).max(0) / 1_000_000;
@@ -250,7 +250,7 @@ impl<'s> Record<'s> {
             .with("reason_s", self.take())
             .with("last_reason", self.t.reason)
             .with("w_s", g.expected.map(|w| w.as_secs()));
-        let snap = listed(engine, RealClock.now());
+        let snap = listed(engine);
         let gate = match (g.how, &snap) {
             (How::Idle, _) => "no_holds",
             (_, Some(s)) if !s.watch.fresh => "stale",
@@ -429,12 +429,14 @@ fn holders(holds: &[HoldView], now_ns: i64) -> Vec<serde_json::Value> {
     by.iter().take(MAX_HOLDERS).map(line).collect()
 }
 
-/// The state directory at `now` with its memory and its holds, which lists the process table: a
+/// The state directory now with its memory and its holds, which lists the process table: a
 /// call site reaches it only with telemetry on, and only for a line, never for a step. A test build
 /// can pause at `run.record-snapshot` to count it.
-fn listed(engine: &Engine, now: Clock) -> Option<Snapshot> {
+fn listed(engine: &Engine) -> Option<Snapshot> {
     hooks::point("run.record-snapshot");
-    engine.snapshot(Some(&mut Sampler::new()), now).ok()
+    engine
+        .snapshot(Some(&mut Sampler::new()), || RealClock.now())
+        .ok()
 }
 
 /// The headroom, reserve and room keys of `s`, a container waiter's room the real free memory.

@@ -251,7 +251,7 @@ pub fn refusal(io: &mut Io, command: &str, r: &Refusal, engine: Option<&Engine>)
     let text = r.text();
     let refused = |t: &str| format!("coreslot: {command} refused: {t}");
     let now = RealClock.now();
-    let read = |sampler: Option<&mut Sampler>| engine?.snapshot(sampler, now).ok();
+    let read = |sampler: Option<&mut Sampler>| engine?.snapshot(sampler, || RealClock.now()).ok();
     let line = match r {
         Usage(Misuse::NextToItself) => format!("coreslot: {text}\n{MOVE_USAGE}"),
         Usage(_) | Timeout(..) | Cancelled | GaveUp(_) => format!("coreslot: {text}"),
@@ -265,7 +265,7 @@ pub fn refusal(io: &mut Io, command: &str, r: &Refusal, engine: Option<&Engine>)
                 let pid = s.section.recorded.map(|a| a.pid).filter(|&p| p != 0);
                 let by = pid.map_or_else(String::new, |p| format!(" by pid {p}"));
                 let held = format!("; the admission section is held{by}");
-                holders_text(&s.holds, now.wall) + if s.section.held { &held } else { "" }
+                holders_text(&s.holds, s.now.wall) + if s.section.held { &held } else { "" }
             });
             format!("coreslot: {text}{tail}")
         }
@@ -337,8 +337,10 @@ pub fn await_hold(
     done: impl Fn(&HoldView) -> bool,
 ) -> Awaited {
     let (mut sampler, id) = (Sampler::new(), hold_id(hold));
-    let seen = poll(bound, |now| {
-        let snap = engine.snapshot(Some(&mut sampler), now).ok()?;
+    let seen = poll(bound, |_| {
+        let snap = engine
+            .snapshot(Some(&mut sampler), || RealClock.now())
+            .ok()?;
         let mut holds = snap.holds.into_iter();
         match holds.find(|h| id.is_some() && hold_id(&h.name) == id) {
             None => Some(Awaited::Gone),
@@ -354,7 +356,7 @@ pub fn await_hold(
 #[allow(dead_code)]
 pub fn await_ticket_gone(engine: &Engine, id: &TicketId, bound: Duration) -> bool {
     let gone = poll(bound, |now| {
-        let snap = engine.snapshot(None, now).ok()?;
+        let snap = engine.snapshot(None, || now).ok()?;
         (!waiting_tickets(&snap).contains(id)).then_some(())
     });
     gone.is_some()
@@ -860,7 +862,7 @@ MOVE_USAGE
         let ticket = e.enqueue(&request(1, false, false), &mut || clock.now(), CANCEL_WAIT);
         let (_ticket, snap) = (
             ticket.ok().unwrap(),
-            e.snapshot(Some(&mut sampler), clock.now()),
+            e.snapshot(Some(&mut sampler), || clock.now()),
         );
         let (snap, watch) = (snap.ok().unwrap(), e.store().read_watch());
         let (obs, d) = observer_for(&snap, &watch, &snap.tickets[0], &mut sampler);
