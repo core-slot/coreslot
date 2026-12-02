@@ -397,13 +397,31 @@ struct VmProc {
     unread: bool,
 }
 
-/// Finds Docker Desktop's VM: the one process of this user running `com.docker.sailor` in the
-/// resource coalition of a process running `com.docker.backend`, from one listing. `None` when
-/// there is none, more than one, a process that may be one of those could not be read, the table
-/// could not be listed, or off macOS. In a test build the readings hook replaces its state
-/// (`DockerVMState` 1 identified, else none), footprint and pid, the pid standing for the start
-/// time too.
+/// What `docker_vm_state` found of Docker Desktop's VM.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DockerVmState {
+    /// No VM process: none in Docker's coalition, the one found gone since the listing, or off
+    /// macOS.
+    NotRunning,
+    Identified(DockerVm),
+    /// A VM may run but cannot be told: more than one candidate, a process that may be one could
+    /// not be read, or the table could not be listed.
+    NotIdentified,
+}
+
+/// Docker Desktop's VM when `docker_vm_state` identifies it, else `None`.
 pub fn docker_vm(s: &mut Sampler) -> Option<DockerVm> {
+    match docker_vm_state(s) {
+        DockerVmState::Identified(vm) => Some(vm),
+        _ => None,
+    }
+}
+
+/// Finds Docker Desktop's VM: the one process of this user running `com.docker.sailor` in the
+/// resource coalition of a process running `com.docker.backend`, from one listing. In a test build
+/// the readings hook replaces its state (`DockerVMState` 1 identified, 2 not identified, any other
+/// not running), footprint and pid, the pid standing for the start time too.
+pub fn docker_vm_state(s: &mut Sampler) -> DockerVmState {
     let found = if cfg!(target_os = "macos") {
         let footprint = |pid| {
             proc::proc_usage(pid)
@@ -412,7 +430,7 @@ pub fn docker_vm(s: &mut Sampler) -> Option<DockerVm> {
         };
         vm_in(vm_procs(s), footprint)
     } else {
-        None
+        DockerVmState::NotRunning
     };
     vm_overlay(found, hooks::reading)
 }
@@ -455,11 +473,10 @@ fn vm_procs(s: &mut Sampler) -> Option<Vec<VmProc>> {
     Some(out)
 }
 
-fn vm_in(procs: Option<Vec<VmProc>>, footprint: impl Fn(i32) -> Option<Mib>) -> Option<DockerVm> {
-    let procs = procs?;
-    if procs.iter().any(|p| p.unread) {
-        return None;
-    }
+fn vm_in(procs: Option<Vec<VmProc>>, footprint: impl Fn(i32) -> Option<Mib>) -> DockerVmState {
+    let Some(procs) = procs.filter(|p| !p.iter().any(|p| p.unread)) else {
+        return DockerVmState::NotIdentified;
+    };
     let docker: HashSet<u64> = procs
         .iter()
         .filter(|p| exe_is(&p.exe, DOCKER_BACKEND))
@@ -468,39 +485,50 @@ fn vm_in(procs: Option<Vec<VmProc>>, footprint: impl Fn(i32) -> Option<Mib>) -> 
     let mut found = procs
         .iter()
         .filter(|p| exe_is(&p.exe, DOCKER_VM) && docker.contains(&p.coalition));
-    let (Some(vm), None) = (found.next(), found.next()) else {
-        return None;
+    let vm = match (found.next(), found.next()) {
+        (None, _) => return DockerVmState::NotRunning,
+        (Some(_), Some(_)) => return DockerVmState::NotIdentified,
+        (Some(vm), None) => vm,
     };
-    Some(DockerVm {
-        pid: Pid::new(vm.pid.into())?,
+    // A footprint that cannot be read is a VM gone since the listing.
+    let pid = Pid::new(vm.pid.into()).zip(footprint(vm.pid));
+    let vm = pid.map(|(pid, footprint)| DockerVm {
+        pid,
         start_ns: vm.start_ns,
-        footprint: footprint(vm.pid)?,
-    })
+        footprint,
+    });
+    vm.map_or(DockerVmState::NotRunning, DockerVmState::Identified)
 }
 
 /// `found` as the readings hook says: `DockerVMState` 1 is a VM (pid 1 when neither the hook nor
-/// the machine names one), any other state none; `DockerVMFootprintMiB` its footprint and
-/// `DockerVMPID` its pid and start.
-fn vm_overlay(found: Option<DockerVm>, reading: impl Fn(&str) -> Option<i64>) -> Option<DockerVm> {
-    let mut vm = match reading("DockerVMState") {
-        None => found?,
-        Some(1) => match found {
-            Some(vm) => vm,
-            None => DockerVm {
-                pid: Pid::new(1)?,
-                start_ns: 0,
-                footprint: Mib(0),
-            },
-        },
-        Some(_) => return None,
+/// the machine names one), 2 one not identified, any other none; `DockerVMFootprintMiB` its
+/// footprint and `DockerVMPID` its pid and start.
+fn vm_overlay(found: DockerVmState, reading: impl Fn(&str) -> Option<i64>) -> DockerVmState {
+    let one = Pid::new(1).map(|pid| DockerVm {
+        pid,
+        start_ns: 0,
+        footprint: Mib(0),
+    });
+    let vm = match (reading("DockerVMState"), found) {
+        (None | Some(1), DockerVmState::Identified(vm)) => Some(vm),
+        (None, found) => return found,
+        (Some(1), _) => one,
+        (Some(2), _) => return DockerVmState::NotIdentified,
+        (Some(_), _) => None,
+    };
+    let Some(mut vm) = vm else {
+        return DockerVmState::NotRunning;
     };
     if let Some(mib) = reading("DockerVMFootprintMiB").and_then(|n| u64::try_from(n).ok()) {
         vm.footprint = Mib(mib);
     }
     if let Some(pid) = reading("DockerVMPID") {
-        (vm.pid, vm.start_ns) = (Pid::new(pid)?, pid);
+        let Some(p) = Pid::new(pid) else {
+            return DockerVmState::NotRunning;
+        };
+        (vm.pid, vm.start_ns) = (p, pid);
     }
-    Some(vm)
+    DockerVmState::Identified(vm)
 }
 
 /// Whether `comm`, the kernel's cut name of a process, may be the start of either program: what a
@@ -903,20 +931,22 @@ mod tests {
         }
     }
 
+    const NOT_RUNNING: DockerVmState = DockerVmState::NotRunning;
+
     fn lost(mut p: VmProc) -> VmProc {
         p.unread = true;
         p
     }
 
     // footprints are 100 MiB times the pid, so a footprint read from the wrong process shows.
-    fn vm(procs: Vec<VmProc>) -> Option<DockerVm> {
+    fn vm(procs: Vec<VmProc>) -> DockerVmState {
         vm_in(Some(procs), |pid| {
             Some(Mib(u64::try_from(pid).unwrap() * 100))
         })
     }
 
-    fn found(pid: i32) -> Option<DockerVm> {
-        Some(DockerVm {
+    fn found(pid: i32) -> DockerVmState {
+        DockerVmState::Identified(DockerVm {
             pid: Pid::new(pid.into()).unwrap(),
             start_ns: i64::from(pid) * 10,
             footprint: Mib(u64::try_from(pid).unwrap() * 100),
@@ -924,9 +954,10 @@ mod tests {
     }
 
     // The sailor in the coalition of Docker's backend is the VM, with its pid, start and footprint;
-    // one outside it is not Docker's; two inside cannot be told apart; without the backend there is
-    // no Docker coalition; krun is no VM. Mutations: match the sailor by name alone (rows 2 and 5),
-    // take the first candidate (row 3), read the backend's footprint (row 1).
+    // one outside it is not Docker's; two inside cannot be told apart (not identified); without the
+    // backend there is no Docker coalition; krun is no VM. Mutations: match the sailor by name alone
+    // (rows 2 and 5), take the first candidate (row 3), read the backend's footprint (row 1), answer
+    // two candidates as not running (row 3).
     #[test]
     fn docker_vm_is_the_one_sailor_in_dockers_coalition() {
         let rows = [
@@ -953,22 +984,27 @@ mod tests {
                     vp(8, SAILOR, 1147),
                     vp(9, SAILOR, 1147),
                 ],
-                None,
+                DockerVmState::NotIdentified,
             ),
-            (vec![vp(8, SAILOR, 2000), vp(9, "/bin/zsh", 2000)], None),
-            (vec![vp(6, BACKEND, 1147), vp(9, SAILOR, 2000)], None),
-            (vec![vp(6, BACKEND, 1147), vp(8, KRUN, 1147)], None),
-            (vec![], None),
+            (
+                vec![vp(8, SAILOR, 2000), vp(9, "/bin/zsh", 2000)],
+                NOT_RUNNING,
+            ),
+            (vec![vp(6, BACKEND, 1147), vp(9, SAILOR, 2000)], NOT_RUNNING),
+            (vec![vp(6, BACKEND, 1147), vp(8, KRUN, 1147)], NOT_RUNNING),
+            (vec![], NOT_RUNNING),
         ];
         for (i, (procs, want)) in rows.into_iter().enumerate() {
             assert_eq!(vm(procs), want, "row {}", i + 1);
         }
     }
 
-    // A process of interest that could not be read leaves the answer open, and a table that
-    // cannot be listed is no answer. Mutation: skip an unread process, and the first row finds 8.
+    // A process of interest that could not be read leaves the answer open, and so does a table that
+    // cannot be listed: not identified, never not running; a VM gone since the listing is not
+    // running. Mutations: skip an unread process, and the first row finds 8; answer an unlisted
+    // table as not running.
     #[test]
-    fn docker_vm_unread_or_unlisted_is_none() {
+    fn docker_vm_unread_or_unlisted_is_not_identified() {
         let rows = [
             vec![
                 vp(6, BACKEND, 1147),
@@ -979,9 +1015,14 @@ mod tests {
             vec![lost(vp(6, "", 0))],
         ];
         for procs in rows {
-            assert_eq!(vm(procs), None);
+            assert_eq!(vm(procs), DockerVmState::NotIdentified);
         }
-        assert_eq!(vm_in(None, |_| Some(Mib(1))), None);
+        assert_eq!(vm_in(None, |_| Some(Mib(1))), DockerVmState::NotIdentified);
+        let gone = vm_in(
+            Some(vec![vp(6, BACKEND, 1147), vp(8, SAILOR, 1147)]),
+            |_| None,
+        );
+        assert_eq!(gone, NOT_RUNNING);
     }
 
     // The path's last element decides, not the kernel's cut name nor a directory. Mutation: match
@@ -1000,7 +1041,7 @@ mod tests {
                 vp(6, "/x/com.docker.backend2", 1147),
                 vp(8, SAILOR, 1147)
             ]),
-            None
+            NOT_RUNNING
         );
     }
 
@@ -1027,8 +1068,9 @@ mod tests {
         }
     }
 
-    // The readings hook replaces the VM's state, footprint and pid, the pid standing for the start
-    // too. Mutations: ignore the state, and rows 2 and 3 keep the machine's VM; ignore the
+    // The readings hook replaces the VM's state (1 identified, 2 not identified, any other not
+    // running), footprint and pid, the pid standing for the start too. Mutations: ignore the state,
+    // and rows 2 and 3 keep the machine's VM; map 2 to not running, and row 3 says so; ignore the
     // footprint, and row 1 keeps 800.
     #[test]
     fn docker_vm_readings_hook() {
@@ -1045,12 +1087,21 @@ mod tests {
             start_ns,
             footprint: Mib(4096),
         };
-        assert_eq!(vm_overlay(found(8), hook(Some(1), None)), Some(at(8, 80)));
-        assert_eq!(vm_overlay(found(8), hook(Some(0), None)), None);
-        assert_eq!(vm_overlay(found(8), hook(Some(2), None)), None);
-        assert_eq!(vm_overlay(None, hook(Some(1), Some(77))), Some(at(77, 77)));
+        let id = DockerVmState::Identified;
+        assert_eq!(vm_overlay(found(8), hook(Some(1), None)), id(at(8, 80)));
+        assert_eq!(vm_overlay(found(8), hook(Some(0), None)), NOT_RUNNING);
+        assert_eq!(
+            vm_overlay(found(8), hook(Some(2), None)),
+            DockerVmState::NotIdentified
+        );
+        assert_eq!(
+            vm_overlay(NOT_RUNNING, hook(Some(1), Some(77))),
+            id(at(77, 77))
+        );
         assert_eq!(vm_overlay(found(8), |_| None), found(8));
-        assert_eq!(vm_overlay(None, |_| None), None);
+        assert_eq!(vm_overlay(NOT_RUNNING, |_| None), NOT_RUNNING);
+        let open = DockerVmState::NotIdentified;
+        assert_eq!(vm_overlay(open, |_| None), open);
     }
 
     fn listed(pid: u32) -> ProcRoot {
