@@ -31,9 +31,10 @@ env:
 
 jobs:
   # The Go product is the tag v0.14.0; what stays of the Go tree is the conformance suite, which
-  # runs against the Rust binary built with its test hooks.
-  conformance:
-    name: conformance / ${{ matrix.os }}
+  # runs against the Rust binary built with its test hooks. The job keeps the name and matrix of the
+  # Go test jobs it replaced, which branch protection requires by name.
+  test:
+    name: ${{ matrix.os }} / go ${{ matrix.go }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 40
     permissions:
@@ -41,14 +42,16 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-latest, ubuntu-24.04]
+        os: [macos-latest, ubuntu-24.04, ubuntu-24.04-arm]
+        # "1.26" is go.mod's minimum; "stable" is the latest release.
+        go: ["1.26", stable]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
-          go-version: stable
+          go-version: ${{ matrix.go }}
           check-latest: true
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
