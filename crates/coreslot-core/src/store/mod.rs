@@ -201,18 +201,19 @@ impl Store {
 }
 
 /// What a test counts of a client's reads: entries opened, ticket bodies decoded, listings of
-/// the queue, and reads of the configuration.
+/// the queue, reads of the configuration, and listings of the process table.
 #[derive(Clone, Copy)]
 pub(crate) enum Count {
     Open,
     Decode,
     Listing,
     Config,
+    ProcTable,
 }
 
 #[cfg(test)]
 thread_local! {
-    static COUNTS: std::cell::Cell<[u32; 4]> = const { std::cell::Cell::new([0; 4]) };
+    static COUNTS: std::cell::Cell<[u32; 5]> = const { std::cell::Cell::new([0; 5]) };
 }
 
 /// Counts `c` for this thread in a test build; elsewhere it does nothing.
@@ -230,8 +231,8 @@ pub(crate) fn count(c: Count) {
 
 /// This thread's counts since the last call, in `Count`'s order.
 #[cfg(test)]
-pub(crate) fn counted() -> [u32; 4] {
-    COUNTS.with(|n| n.replace([0; 4]))
+pub(crate) fn counted() -> [u32; 5] {
+    COUNTS.with(|n| n.replace([0; 5]))
 }
 
 fn local_filesystem(d: &Dir, path: &Path) -> Result<(), StateError> {
