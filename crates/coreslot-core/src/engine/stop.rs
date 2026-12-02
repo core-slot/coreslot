@@ -145,8 +145,9 @@ mod tests {
         let (reused, _d) = held(&e, &run(-3_600_000_000_000, |_| {}));
         let (init, _f) = held(&e, &run(3, |b| b.pid = Pid::new(1).unwrap()));
         ok(entered(e.store().enter(WAIT)).mark(Entry::NoStop, &hold_id(&no_stop).unwrap()));
+        // The seq counter is the test process's, so a fixed seq could be the one `ok_` drew.
         let gone = HoldName {
-            seq: 99,
+            seq: crate::wire::names::next_seq(ok_.seq),
             ..ok_.clone()
         };
         let stop = |h: &HoldName| {
