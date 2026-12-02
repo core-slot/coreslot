@@ -22,6 +22,7 @@ use coreslot_core::store::runlog::RunRecord;
 use coreslot_core::telemetry::{Event, Fields, Recorder};
 use coreslot_core::watch::{self, Level, Thresholds};
 use coreslot_core::wire::escape::escape_human;
+use coreslot_core::wire::names::TicketName;
 use coreslot_sys::spawn::Usage;
 use serde_json::json;
 
@@ -131,12 +132,13 @@ impl<'s> Record<'s> {
         (self.start, self.t, self.queued) = (RealClock.now(), Trace::default(), false);
     }
 
-    /// The attempt's ticket for `req`, whose need came from `source`, was published by the run
-    /// of `opts` on `engine`; `miss` says why an inherited `CORESLOT_HOLD` did not make the run a
-    /// pass-through.
+    /// The attempt's ticket `name` for `req`, whose need came from `source`, was published by the
+    /// run of `opts` on `engine`; `miss` says why an inherited `CORESLOT_HOLD` did not make the
+    /// run a pass-through.
     pub fn enqueued(
         &mut self,
         engine: &Engine,
+        name: &TicketName,
         req: &Request,
         (source, miss): (&str, Option<NestedMiss>),
         opts: &RunOpts,
@@ -145,14 +147,11 @@ impl<'s> Record<'s> {
         if !self.on {
             return;
         }
-        let snap = engine.snapshot(None, || RealClock.now()).ok();
-        let pid = i32::try_from(std::process::id()).unwrap_or(0);
-        let own = snap.and_then(|s| s.tickets.into_iter().find(|t| t.name.id.pid.get() == pid));
         let total = config::machine().map_or(Mib(0), |m| m.total);
         let cfg = engine.config().ok();
         let bound = total.saturating_sub(cfg.as_ref().map_or(Mib(0), |c| c.reserve));
         let mut f = Fields::default()
-            .with("ticket", own.map(|t| t.name.format()).unwrap_or_default())
+            .with("ticket", name.format())
             .with("need_mib", req.need.0)
             .with("need_source", source)
             .with("real_memory", req.real_memory)

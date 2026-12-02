@@ -17,8 +17,9 @@ use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
+use coreslot_core::spec::{Label, Mib};
 use coreslot_core::store::watch::WatchState;
-use coreslot_core::wire::bodies::Hold;
+use coreslot_core::wire::bodies::{Hold, Ticket};
 use serde_json::Value;
 use support::{BOUND, Run, Scratch, until};
 
@@ -386,6 +387,56 @@ fn the_admitted_line_gives_the_budget_and_the_gate() {
     let got = line.map(|l| keys.map(|k| l[k].to_string()));
     let want = ["4096", "true", "3096", "699", "\"checked\""].map(String::from);
     assert_eq!(got, Some(want), "{events:#?}");
+}
+
+/// The `enqueue` line names the run's own ticket without reading the queue: beside a dead ticket,
+/// the run takes its first probe of a queue entry, where a test build pauses, only once the line
+/// is written. Every pause is released at once. Mutation: find the name in a snapshot of the
+/// queue (1 probe before the line).
+#[test]
+fn the_enqueue_line_reads_no_queue() {
+    let s = scratch("enqueue");
+    let st = s.store();
+    let sec = st.enter(BOUND).ok().unwrap();
+    sec.reconcile().ok().unwrap();
+    let label = Label::new(b"D".to_vec()).unwrap();
+    let (need, created_ns) = (Mib(1), st.now_ns());
+    let dead = Ticket {
+        label,
+        need,
+        created_ns,
+        restart: false,
+    };
+    let (dead, _) = st.publish_ticket(&dead, 1).ok().unwrap();
+    drop(sec);
+    let pause = [("CORESLOT_TESTHOOK_PAUSE", "probe.locked")];
+    let b = s.start_with("B", "100M", &[], &pause);
+    let pid = b.child.borrow().id();
+    let point = |end: &str| s.0.join(format!("hooks/{pid}.probe.locked.{end}"));
+    let enqueue = || s.events("B").into_iter().find(|e| e["e"] == "enqueue");
+    let (mut before, mut probes) = (0, 0);
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while s.events("B").iter().all(|e| e["e"] != "admitted") {
+        assert!(Instant::now() < deadline, "B was not admitted");
+        if point("reached").exists() && !point("go").exists() {
+            (before, probes) = (before + u32::from(enqueue().is_none()), probes + 1);
+            File::create(point("go")).unwrap();
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(
+        (before, probes > 0),
+        (0, true),
+        "probes before the line, and any"
+    );
+    let ticket = enqueue().map(|e| e["ticket"].as_str().unwrap_or_default().to_owned());
+    assert!(
+        ticket.is_some_and(|t| t.ends_with("-B")),
+        "{:?}",
+        s.events("B")
+    );
+    std::fs::remove_file(s.0.join("state/queue").join(dead.format())).unwrap();
+    assert_eq!(b.finish(), 0, "{}", b.stderr());
 }
 
 /// An ordinary run's `enqueue` says why an inherited `CORESLOT_HOLD` did not make it a

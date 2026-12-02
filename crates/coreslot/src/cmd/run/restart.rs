@@ -12,6 +12,7 @@ use coreslot_core::engine::ticket::Waiting;
 use coreslot_core::runstats;
 use coreslot_core::spec::{Kib, MAX_NEED_MIB, MAX_STOPS, Mib, Request};
 use coreslot_core::telemetry::{Event, Fields};
+use coreslot_core::wire::names::TicketName;
 
 use super::child::Launch;
 use super::failopen::{self, Outside};
@@ -199,9 +200,9 @@ struct Steps<'r, 'e> {
 }
 
 impl Around for Steps<'_, '_> {
-    fn enqueued(&mut self) {
-        self.rec
-            .enqueued(self.engine, self.req, (self.source, self.miss), self.opts);
+    fn enqueued(&mut self, name: &TicketName) {
+        let (engine, why) = (self.engine, (self.source, self.miss));
+        self.rec.enqueued(engine, name, self.req, why, self.opts);
     }
 
     /// A restart takes its part in the tick in a section entry of its own just before each step,
