@@ -98,21 +98,18 @@ pub fn follows_use(stats: &LabelStats) -> bool {
 }
 
 /// The typical run time: the 90th percentile of the window's `ran_s`, rounded up to a whole
-/// second and at least 1; 0 for an empty window.
-pub fn typical_s(stats: &LabelStats) -> u64 {
+/// second and at least 1; `None` for an empty window.
+pub fn typical_s(stats: &LabelStats) -> Option<u64> {
     let ran = sorted(stats.window.iter().map(|r| r.ran_s));
-    p90(&ran).map_or(0, |s| whole_up(s).max(1))
+    p90(&ran).map(|s| whole_up(s).max(1))
 }
 
 /// The typical CPU time: the median of `user_s + sys_s` over the window's runs that report both;
-/// 0 when fewer than `MIN_CPU_RUNS` do.
-pub fn typical_cpu_s(stats: &LabelStats) -> f64 {
+/// `None` when fewer than `MIN_CPU_RUNS` do.
+pub fn typical_cpu_s(stats: &LabelStats) -> Option<f64> {
     let both = |r: &RunRecord| Some(r.user_s? + r.sys_s?);
     let cpu = sorted(stats.window.iter().filter_map(both));
-    match cpu.len() < MIN_CPU_RUNS {
-        true => 0.0,
-        false => median(&cpu).unwrap_or(0.0),
-    }
+    median(&cpu).filter(|_| cpu.len() >= MIN_CPU_RUNS)
 }
 
 /// The median of the window's tick shares, the live measure's own definition; `None` when no run
@@ -362,7 +359,7 @@ mod tests {
 
     /// The typical run time is the 90th percentile of ran_s rounded up, at least 1 s; an empty
     /// window has none. The typical CPU time is the median of user_s + sys_s over the runs that
-    /// report both, and 0 below 10 of them. Mutations: the largest run time gives 20, rounding
+    /// report both, and unknown below 10 of them. Mutations: the largest run time gives 20, rounding
     /// down 18, no floor 0; counting a run with one key reaches 10 CPU times with 9; the mean
     /// gives 12.
     #[test]
@@ -370,13 +367,13 @@ mod tests {
         let window = (0..20).map(|i| at(i, |r| r.ran_s = i as f64 + 0.2));
         let instant = at(0, |r| r.ran_s = 0.0);
         let got = [window.collect(), vec![instant], vec![]].map(|w| typical_s(&win(w)));
-        assert_eq!(got, [19, 1, 0]);
+        assert_eq!(got, [Some(19), Some(1), None]);
         let both = |i, u, s| at(i, |r| (r.user_s, r.sys_s) = (Some(u), s));
         let mut cpu: Vec<_> = (0..9).map(|i| both(i, i as f64 + 1.0, Some(1.0))).collect();
         cpu.push(both(9, 100.0, None));
-        assert_eq!(typical_cpu_s(&win(cpu.clone())), 0.0);
+        assert_eq!(typical_cpu_s(&win(cpu.clone())), None);
         cpu.push(both(10, 60.0, Some(4.0)));
-        assert_eq!(typical_cpu_s(&win(cpu)), 6.5);
+        assert_eq!(typical_cpu_s(&win(cpu)), Some(6.5));
     }
 
     /// The learned window is 1.5 times the largest key in range, rounded up, between the floor
