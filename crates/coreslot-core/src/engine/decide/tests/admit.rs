@@ -7,9 +7,10 @@ use crate::engine::gate::GateReason;
 const SHORT: Decision = Decision::Wait(WaitReason::RoomShort, None);
 const BEHIND: Decision = Decision::Wait(WaitReason::BehindHead, None);
 const OUTSIDE: Decision = Decision::Wait(WaitReason::BehindTicket, None);
+const GO: Gate = Gate::Go { record_admit: None };
 
 fn admit(how: How) -> Decision {
-    Decision::Admit(how)
+    Decision::Admit(how, None)
 }
 
 fn real(mut me: Observer) -> Observer {
@@ -137,7 +138,7 @@ fn backfill(a_typical: u64, b_need: u64, c_typical: u64, restart: bool) -> Strin
             me.request.restart = true;
             me.gate = Gate::Hold(GateReason::RestartCalm { left: calm_left });
         }
-        if let Decision::Admit(_) = step(&at(&started), &mut me, History::default()).0 {
+        if let Decision::Admit(..) = step(&at(&started), &mut me, History::default()).0 {
             got.push(who);
             started.push((n, need, typical));
         }
@@ -200,8 +201,8 @@ fn passer(footprint: u64, b_need: u64, c_typical: u64) -> Decision {
 // told the wait: A ends in 80 s and frees B's 2048. Mutation: `<=` to `<`, and 80 waits.
 #[test]
 fn a_waiter_passes_at_exactly_the_heads_wait() {
-    assert_eq!(passer(0, 2048, 80), admit(How::Duration));
     let w = Some(Duration::from_secs(80));
+    assert_eq!(passer(0, 2048, 80), Decision::Admit(How::Duration, w));
     assert_eq!(
         passer(0, 2048, 81),
         Decision::Wait(WaitReason::BehindHead, w)
@@ -218,7 +219,7 @@ fn the_heads_wait_counts_a_job_at_its_footprint() {
         passer(3072, 2816, 300),
         Decision::Wait(WaitReason::BehindHead, w)
     );
-    assert_eq!(passer(3072, 2816, 60), admit(How::Duration));
+    assert_eq!(passer(3072, 2816, 60), Decision::Admit(How::Duration, w));
 }
 
 // With no hold live the head starts by the idle rule, so it expects no wait and nothing passes
@@ -415,5 +416,31 @@ fn the_head_with_no_hold_live_starts_whatever_the_headroom_did() {
         }
         let s = snap(Some(headroom), vec![ticket(1, need, 1)], Vec::new(), 45);
         assert_eq!(step(&s, me, h).0, admit(How::Idle), "need {need}");
+    }
+}
+
+// The head's expected wait W, once the passing rule computed it, stays on the decision that
+// follows: C passing B by duration (W 480 s) waits with it when the level gate or the
+// confirmation holds it back, and is admitted with it. Mutation: drop W once a pass is found,
+// and every row reads no W.
+#[test]
+fn the_heads_wait_stays_on_the_decision_after_a_pass() {
+    let live = vec![holding(6144, 600, 120), holding(512, 600, 120)];
+    let tickets = vec![ticket(1, 5120, 1), ticket(2, 400, 1)];
+    let s = snap(capped(9728), tickets, live, 0);
+    let (w, go) = (Some(Duration::from_secs(480)), GO);
+    let (held, wait) = (Gate::Hold(GateReason::WatchLevel), |r| Decision::Wait(r, w));
+    let short = Confirm::Short { room: 0 };
+    for (gate, confirm, want) in [
+        (held, Confirm::NotChecked, wait(WaitReason::WatchLevel)),
+        (go, short, wait(WaitReason::RoomShort)),
+        (go, Confirm::NotChecked, Decision::Admit(How::Duration, w)),
+    ] {
+        let me = &mut Observer {
+            gate,
+            confirm,
+            ..observer(2, 400, 40)
+        };
+        assert_eq!(step(&s, me, History::default()).0, want);
     }
 }

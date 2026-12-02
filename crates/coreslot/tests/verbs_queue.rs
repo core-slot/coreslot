@@ -147,7 +147,7 @@ fn a_cancel_names_one_waiting_ticket() {
     let (gone, sole) = (other_seq(solo).format(), solo.format());
     let rows = [
         (vec!["cancel", "--label", "twin"], format!(
-            "75 |  | coreslot: cancel: 2 waiting tickets have that label; name one by id: {}, {}",
+            "75 |  | coreslot: cancel: 2 waiting tickets have the label twin; cancel one by id: {}, {}",
             twin1.format(),
             twin2.format()
         )),
@@ -211,12 +211,13 @@ fn a_move_puts_a_waiting_ticket_where_it_says() {
     }
     let none = |id: &str| {
         format!(
-            "75 |  | coreslot: move: no waiting ticket {id} (it was admitted, withdrawn or removed)"
+            "75 |  | coreslot: move: ticket {id} or the one it is placed by is not waiting \
+             (admitted, withdrawn or removed)"
         )
     };
     for (args, want) in [
         (vec!["move", &gone, "--first"], none(&gone)),
-        (vec!["move", &a, "--before", &gone], none(&gone)),
+        (vec!["move", &a, "--before", &gone], none(&a)),
         (
             vec!["move", "--label", "nobody", "--last"],
             "75 |  | coreslot: move: no waiting ticket has the label nobody".into(),
@@ -324,8 +325,9 @@ fn helper() {
         restart: false,
         real_memory: false,
         typical_s: 0,
+        arrival: None,
     };
-    let mut t = e.enqueue(&req, clock(), SECOND).ok().unwrap();
+    let mut t = e.enqueue(&req, &mut clock, SECOND).ok().unwrap();
     let mut sampler = Sampler::new();
     let mut grant = None;
     while Instant::now() < deadline {

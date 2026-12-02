@@ -199,7 +199,7 @@ Starts a waiting job now, ahead of the queue, whatever memory is free. Its full
 need still counts, so other jobs wait until memory frees up; if memory runs out,
 the watchdog may stop it as it would any job that queued when it did.";
 
-const MOVE_USAGE: &str =
+pub const MOVE_USAGE: &str =
     "usage: coreslot move <ticket-id> --first | --last | --before <ticket-id> | --after <ticket-id>
        coreslot move --label LABEL --first | --last | --before <ticket-id> | --after <ticket-id>
 

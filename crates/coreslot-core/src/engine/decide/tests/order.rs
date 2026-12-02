@@ -17,7 +17,7 @@ fn moved(n: u32, need: u64, key: u64, mtime: i64) -> TicketView {
 #[test]
 fn a_ticket_moved_first_is_the_head() {
     let short = Decision::Wait(WaitReason::RoomShort, None);
-    for (need, want) in [(2048, short), (512, Decision::Admit(How::Turn))] {
+    for (need, want) in [(2048, short), (512, Decision::Admit(How::Turn, None))] {
         let tickets = vec![moved(3, need, 1, 1), ticket(2, 2048, 1)];
         let s = snap(capped(2048), tickets, vec![holding(1024, 0, 0)], 0);
         let (d, h) = step(&s, &mut observer(3, need, 0), History::default());

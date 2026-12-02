@@ -37,7 +37,7 @@ fn a_quiet_hold_holds_back_every_path() {
     assert_eq!(step(&s, &mut u, History::default()).0, QUIET);
     let s = scene(11, false, false);
     let (d, _) = step(&s, &mut u, History::default());
-    assert_eq!(d, Decision::Admit(How::Container));
+    assert_eq!(d, Decision::Admit(How::Container, None));
 }
 
 // A quiet mark on a waiting ticket holds nothing back: C goes out of turn past the marked head B
@@ -63,14 +63,18 @@ fn several_quiet_jobs_run_one_at_a_time() {
     };
     let first = snap(capped(2048), vec![quiet(1), quiet(2)], Vec::new(), 0);
     let (d, _) = step(&first, &mut observer(1, 256, 0), History::default());
-    assert_eq!(d, Decision::Admit(How::Idle));
+    assert_eq!(d, Decision::Admit(How::Idle, None));
     let mut s = snap(capped(2048), vec![quiet(2)], vec![hold_of(1, 256, 0)], 1);
     s.holds[0].quiet = true;
     assert_eq!(
         step(&s, &mut observer(2, 256, 0), History::default()).0,
         QUIET
     );
-    for (runs, want) in [(2, QUIET), (1, QUIET), (0, Decision::Admit(How::Idle))] {
+    for (runs, want) in [
+        (2, QUIET),
+        (1, QUIET),
+        (0, Decision::Admit(How::Idle, None)),
+    ] {
         let live = (0..runs).map(|i| hold_of(10 + i, 256, 0)).collect();
         let mut s = snap(capped(2048), vec![ticket(3, 256, 1)], live, 2);
         s.holds.iter_mut().for_each(|h| h.quiet = true);

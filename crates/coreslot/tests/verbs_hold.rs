@@ -399,10 +399,8 @@ fn a_trim_writes_its_request_and_says_how_the_run_answered() {
         ),
         (
             vec!["trim", &exited],
-            format!(
-                "75 |  | coreslot: trim: the command of hold {exited} has exited; its run is \
-                 releasing the hold"
-            ),
+            "75 |  | coreslot: trim: the command of done has exited; its run is releasing the hold"
+                .into(),
         ),
         (
             vec!["trim", &gone],
