@@ -761,9 +761,10 @@ mod tests {
 
     /// A store's snapshot lists the holds in name order and the tickets in queue order, an
     /// override ahead of the names and a dead ticket at position 0; a victim of this process is
-    /// stoppable, one at pid 1 is not; the process table is listed once for the three holds.
-    /// Mutations: leave the overrides out of the queue order, and the first ticket is the wrong
-    /// one; list the process table for each hold (3 listings).
+    /// stoppable, one at pid 1 is not; the process table is listed once for the three holds, and
+    /// not at all with none. Mutations: leave the overrides out of the queue order, and the first
+    /// ticket is the wrong one; list the process table for each hold (3 listings), or with no
+    /// hold (1).
     #[test]
     fn a_snapshot_orders_holds_by_name_and_tickets_by_queue() {
         if !alone("engine::report::tests::a_snapshot_orders_holds_by_name_and_tickets_by_queue") {
@@ -775,6 +776,14 @@ mod tests {
         };
         let st = e.store();
         let (own, now) = (i64::from(std::process::id()), st.now_ns());
+        let empty = Clock {
+            wall: now,
+            mono: crate::spec::MonoNs(0),
+            host: HostNs(0),
+        };
+        crate::store::counted();
+        ok(e.snapshot(Some(&mut Sampler::new()), || empty));
+        assert_eq!(crate::store::counted()[4], 0, "listings with no hold");
         let sec = entered(st.enter(WAIT));
         let mut locks = Vec::new();
         for (dt, pid, victim) in [(2, own, false), (0, own, true), (1, 1, true)] {

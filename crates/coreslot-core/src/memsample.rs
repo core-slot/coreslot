@@ -123,8 +123,12 @@ impl Sampler {
         Ok(alive_in(self.list()?, &root))
     }
 
-    /// For each root, from one listing, whether it is still listed, as [`Sampler::alive`] says.
+    /// For each root, from one listing, whether it is still listed, as [`Sampler::alive`] says;
+    /// with no root, nothing is listed.
     pub fn alive_each(&mut self, roots: &[ProcRoot]) -> Result<Vec<bool>, ListingFailed> {
+        if roots.is_empty() {
+            return Ok(Vec::new());
+        }
         let procs = self.list()?;
         Ok(roots.iter().map(|r| alive_in(procs, r)).collect())
     }
