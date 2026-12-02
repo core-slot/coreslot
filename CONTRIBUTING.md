@@ -9,6 +9,23 @@ coreslot is MIT licensed ([LICENSE](LICENSE)), and contributions are taken under
 by opening a pull request you agree that your change is licensed under the MIT license, as the rest
 of the repository is. No contributor agreement or sign-off line is needed.
 
+## Where to start
+
+- **A question** goes in an issue with the `question` label.
+- **A first issue** is one labelled `good first issue`: a small change with a test that shows it.
+  Each names the file, the behavior it wants and the command that checks it. If none is open, or you
+  want to work on something else, say so in an issue first.
+- **A bug report** gives `coreslot version`, the system and the smallest sequence of commands that
+  shows it; the issue form asks for each.
+
+## AI-assisted contributions
+
+You may use a coding assistant. In the pull request, say which parts a tool wrote, and confirm that
+you ran the checks under [Test](#test) and read every changed line. Its tests follow the mutation
+rule below like any others. A pull request whose author cannot explain its own code when asked is
+closed. Write issues and review comments yourself, or check them before you post; do not paste a
+model's output unread.
+
 ## Ground rules
 
 - **The protocol comes first.** [`PROTOCOL.md`](PROTOCOL.md) is normative. A change to on-disk
