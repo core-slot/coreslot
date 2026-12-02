@@ -48,6 +48,8 @@ pub struct Snapshot {
     pub watch: WatchView,
     /// The live holds, in name order.
     pub holds: Vec<HoldView>,
+    /// The same holds as listed, each with its body when it parses: what admission reads.
+    pub live: Vec<LiveHold>,
     /// The queue in queue order: by the order key an override gives, else the name's.
     pub tickets: Vec<TicketView>,
     pub cancel_requests: Vec<TicketId>,
@@ -143,6 +145,8 @@ pub struct TicketView {
     pub label: Untrusted,
     pub need: Mib,
     pub created_ns: WallNs,
+    /// Its effective order key: its override's, else its name's (PROTOCOL.md section 9).
+    pub order_key: u64,
     /// The entry's last refresh, as a token: never compare it with a clock.
     pub refreshed_ns: i64,
     /// 1 for the first live ticket; 0 for a dead one, whose lock nobody holds.
@@ -243,7 +247,7 @@ pub fn stoppable(b: &Hold, owner_exited: Option<bool>) -> bool {
 
 /// The hold `h` as shown at `now` on a machine of `total`, with its owner's state and its marks
 /// (quiet, do not stop).
-fn hold_view(
+pub(crate) fn hold_view(
     h: &LiveHold,
     now: WallNs,
     total: Mib,
@@ -312,10 +316,13 @@ impl Engine {
         let (orders, bad_orders) = st.orders()?;
         ignored.order = bad_orders;
         let mut queue = queue(st, &mut ignored.queue)?;
-        queue.sort_by_key(|q| {
-            let (id, over) = (q.name.id, orders.iter().find(|o| o.0 == q.name.id));
-            (over.map_or(id.order_key, |o| o.1), id.pid, id.seq)
-        });
+        let order_key = |id: TicketId| {
+            orders
+                .iter()
+                .find(|o| o.0 == id)
+                .map_or(id.order_key, |o| o.1)
+        };
+        queue.sort_by_key(|q| (order_key(q.name.id), q.name.id.pid, q.name.id.seq));
         let live = st.live_holds_unlocked()?;
         let watch = st.read_watch();
         let (quiet, no_stop) = (st.marks(Entry::Quiet)?, st.marks(Entry::NoStop)?);
@@ -387,6 +394,7 @@ impl Engine {
                 label: Untrusted::new(q.body.label.as_bytes().to_vec()),
                 need: q.body.need,
                 created_ns: q.body.created_ns,
+                order_key: order_key(q.name.id),
                 refreshed_ns: q.refreshed_ns,
                 position: if q.dead { 0 } else { position },
                 restart: q.body.restart,
@@ -433,6 +441,7 @@ impl Engine {
             section,
             holds: holds.collect(),
             tickets: tickets.collect(),
+            live,
             mem,
             watch: watch_view,
             cancel_requests: cancel_requests.collect(),
@@ -734,6 +743,7 @@ mod tests {
             .map(|t| (t.need.0, t.position))
             .collect();
         assert_eq!(queue, [(30, 1), (10, 2), (15, 0), (20, 3)]);
+        assert_eq!((snap.tickets[0].order_key, snap.live.len()), (5, 3));
         assert!(snap.tickets[1..].iter().all(|t| t.expected_wait.is_none()));
         assert!(!snap.section.held && snap.section.recorded.is_some_and(|a| a.pid == own));
     }
