@@ -4,7 +4,7 @@
 #   run.sh [--dry] ramp    [--threads N] [--step-mib N] [--hold-s N] [--max-gib N] [--slow-s N] [--slow-pct N] [--after-s N] [--out DIR]
 #   run.sh [--dry] control [--procs N] [--seconds N] [--out DIR]
 #
-# The branch's own coreslot is built into a temporary directory and run against a temporary state
+# The branch's own coreslot is built with cargo and run from a temporary directory against a temporary state
 # directory (CORESLOT_STATE_DIR) whose config.toml puts the watchdog in observe mode with the sample
 # log on: it measures and logs, it never stops anything. `ramp` runs the hog under `coreslot run`;
 # `control` runs the busy loops. The record (watch.jsonl, work.jsonl, meta.json) lands in --out,
@@ -112,7 +112,7 @@ else
 	need=64M
 	max_s=$((${seconds%.*} + 60))
 fi
-build_cmd=(go build -o "$tmp/coreslot" ./cmd/coreslot)
+build_cmd=(cargo build --release --locked -p coreslot --target-dir "$repo/target")
 coreslot_run=(env "CORESLOT_STATE_DIR=$tmp/state" "$tmp/coreslot" run --restart=yes)
 run_cmd=("${coreslot_run[@]}" --label "calibration-$kind" --mem "$need" -- "$py" -I "$here/$work" "${work_args[@]}")
 # The warm-up gives the label one counted run, so the pass is scored against the label's own normal
@@ -165,7 +165,7 @@ trap 'exit 129' HUP
 mkdir -p "$out" "$tmp/state" || exit 1
 chmod 700 "$tmp/state"
 printf '[watch]\nmode = "observe"\n\n[telemetry]\nenabled = true\n' >"$tmp/state/config.toml"
-(cd "$repo" && "${build_cmd[@]}") || exit 1
+(cd "$repo" && "${build_cmd[@]}") && cp "$repo/target/release/coreslot" "$tmp/coreslot" || exit 1
 
 echo "warm-up: $warm_s s"
 "${warm_cmd[@]}" &
