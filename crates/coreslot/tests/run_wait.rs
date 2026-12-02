@@ -36,8 +36,8 @@ impl Scratch {
     }
 
     /// `coreslot run LINE` on this state directory, in this directory, with no coreslot context
-    /// inherited, `path` as its `PATH` when given, and its stderr in a file.
-    fn start(&self, line: &str, path: Option<&str>, stdin: Stdio) -> Run {
+    /// inherited but `env`, `path` as its `PATH` when given, and its stderr in a file.
+    fn start(&self, line: &str, path: Option<&str>, stdin: Stdio, env: &[(&str, &Path)]) -> Run {
         static RUNS: AtomicU32 = AtomicU32::new(0);
         let err = format!("stderr-{}", RUNS.fetch_add(1, Ordering::Relaxed));
         let err = self.0.join(err);
@@ -51,7 +51,8 @@ impl Scratch {
         }
         cmd.arg("run")
             .args(line.split(' '))
-            .env("CORESLOT_STATE_DIR", self.state());
+            .env("CORESLOT_STATE_DIR", self.state())
+            .envs(env.iter().copied());
         cmd.current_dir(&self.0).stdin(stdin);
         let child = cmd.stderr(File::create(&err).unwrap()).spawn().unwrap();
         Run { child, err }
@@ -59,7 +60,7 @@ impl Scratch {
 
     /// `coreslot run LINE` to its end: its exit code and stderr.
     fn run(&self, line: &str) -> (i32, String) {
-        self.start(line, None, Stdio::null()).finish()
+        self.start(line, None, Stdio::null(), &[]).finish()
     }
 
     /// The tickets in `queue/`.
@@ -187,6 +188,7 @@ fn one_that_does_not_fit_waits_for_the_holder() {
         "--restart=yes --mem 999999G -- true",
         Some(&path),
         Stdio::piped(),
+        &[],
     );
     until("waiting line", || run.stderr().contains(ADVICE));
     let ticket = std::fs::read_to_string(s.state().join("queue").join(&s.queue()[0])).unwrap();
@@ -241,7 +243,8 @@ fn a_timeout_refuses() {
 fn sigint_while_waiting_withdraws() {
     let s = Scratch::new("sigint");
     let holder = s.hold();
-    let run = s.start("--restart=yes --mem 999999G -- true", None, Stdio::null());
+    let line = "--restart=yes --mem 999999G -- true";
+    let run = s.start(line, None, Stdio::null(), &[]);
     until("ticket", || s.queue().len() == 1);
     sh(&s.0, &format!("kill -INT {}", run.child.id()));
     let (code, err) = run.finish();
@@ -277,4 +280,52 @@ fn restart_is_required_where_a_stop_could_reach() {
     assert_eq!((code, err.lines().count()), (0, 1), "{err}");
     let notice = err.starts_with("coreslot: needs file ") && err.ends_with("; ignoring it\n");
     assert!(notice, "{err}");
+}
+
+/// A waiting head paused just after a refresh while its cancel request is published and the
+/// section is then held finds the request at its next step, before it refreshes again, and leaves
+/// its ticket dead for reconciliation, as the reference client does. Its next step is due counted
+/// from the clock that step read, not from when it returned after the section's wait. Mutation:
+/// sleep `due` from the step's return, and the next step comes a second after the refresh, which
+/// it repeats first and pauses at again.
+#[cfg(feature = "testhooks")]
+#[test]
+fn a_cancel_found_after_a_busy_section_leaves_the_ticket_dead() {
+    use coreslot_core::store::Store;
+    use coreslot_core::wire::names::TicketName;
+    use coreslot_sys::fs::try_lock_exclusive;
+    use std::os::fd::AsFd;
+
+    let s = Scratch::new("cancel-busy");
+    let hooks = s.0.join("hooks");
+    std::fs::create_dir(&hooks).unwrap();
+    let holder = s.hold();
+    let pause = Path::new("ticket.refreshed");
+    let env = [
+        ("CORESLOT_TESTHOOK_DIR", &*hooks),
+        ("CORESLOT_TESTHOOK_PAUSE", pause),
+    ];
+    let line = "--restart=yes --mem 999999G -- true";
+    let run = s.start(line, None, Stdio::null(), &env);
+    let point = |end: &str| hooks.join(format!("{}.ticket.refreshed.{end}", run.child.id()));
+    until("the refresh", || point("reached").exists());
+    let file = s.queue().pop().unwrap();
+    let id = TicketName::parse(file.as_bytes()).unwrap().id.format();
+    let cancel = Command::new(BIN)
+        .args(["cancel", &id])
+        .env("CORESLOT_STATE_DIR", s.state())
+        .output()
+        .unwrap();
+    assert!(cancel.status.success(), "{cancel:?}");
+    let store = Store::open(&s.state()).ok().unwrap();
+    let sec = store.enter(BOUND).ok().unwrap();
+    std::fs::write(point("go"), "").unwrap();
+    let ticket = File::open(s.state().join("queue").join(&file)).unwrap();
+    until("the dead ticket", || {
+        try_lock_exclusive(ticket.as_fd()).unwrap()
+    });
+    drop(sec);
+    let (code, err) = run.finish();
+    assert_eq!(code, 75, "{err}");
+    holder.release();
 }

@@ -89,7 +89,7 @@ pub fn wait<'e>(
     around.enqueued();
     let mut sampler = Sampler::new();
     if opts.no_wait {
-        return match step(&mut ticket, around, &mut sampler) {
+        return match step(&mut ticket, around, &mut sampler).0 {
             Ok(Step::Admitted(g)) => Waited::Granted(g),
             Ok(Step::Waiting(_)) => leave(ticket, not_at_once),
             Err(r) => leave(ticket, Waited::Refused(r)),
@@ -103,10 +103,10 @@ pub fn wait<'e>(
         if left == Some(Duration::ZERO) {
             return leave(ticket, Waited::TimedOut);
         }
-        let w = match step(&mut ticket, around, &mut sampler) {
-            Ok(Step::Admitted(g)) => return Waited::Granted(g),
-            Ok(Step::Waiting(w)) => w,
-            Err(r) => return leave(ticket, Waited::Refused(r)),
+        let (w, read) = match step(&mut ticket, around, &mut sampler) {
+            (Ok(Step::Admitted(g)), _) => return Waited::Granted(g),
+            (Ok(Step::Waiting(w)), read) => (w, read),
+            (Err(r), _) => return leave(ticket, Waited::Refused(r)),
         };
         let now = RealClock.now().mono;
         if now >= next_line {
@@ -115,26 +115,34 @@ pub fn wait<'e>(
             around.line(&w);
             next_line = after(now, LINE_EVERY);
         }
-        let pause = left.map_or(ticket.due(), |l| l.min(ticket.due()));
+        // `due` counts from the clock the step last read, before it waited for the section.
+        let due = ticket.due().saturating_sub(gap(RealClock.now().mono, read));
+        let pause = left.map_or(due, |l| l.min(due));
         if let Some(sig) = signal(events, pause) {
             return leave(ticket, Waited::Interrupted(sig));
         }
     }
 }
 
-/// One step of `ticket`, `around` told before and after.
+/// One step of `ticket`, `around` told before and after, and the monotonic clock it last read.
 fn step<'e>(
     ticket: &mut Ticket<'e>,
     around: &mut dyn Around,
     sampler: &mut Sampler,
-) -> Result<Step<'e>, Refusal> {
+) -> (Result<Step<'e>, Refusal>, MonoNs) {
     around.before_step();
-    let step = ticket.step(&mut || RealClock.now(), sampler);
+    let mut read = MonoNs(0);
+    let clock = &mut || {
+        let now = RealClock.now();
+        read = now.mono;
+        now
+    };
+    let step = ticket.step(clock, sampler);
     around.stepped(match &step {
         Ok(Step::Waiting(w)) => Some(w),
         _ => None,
     });
-    step
+    (step, read)
 }
 
 /// Withdraws `ticket`, which leaves the wait as `how`.
