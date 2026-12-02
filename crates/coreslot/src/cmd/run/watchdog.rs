@@ -6,6 +6,7 @@
 use coreslot_core::spec::{HostNs, Mib, Ns, format_mib};
 use coreslot_core::telemetry::{Event, Fields};
 use coreslot_core::watch::{Detector, Kept, share};
+use coreslot_sys::host::local_time_of_day;
 
 /// A run's do-not-stop state: the mark held it out at its last write; the round it refused while
 /// marked; the round its last tick read.
@@ -155,21 +156,18 @@ fn round_fields(det: &Detector, floor: bool, hold: &str) -> Fields {
 }
 
 /// The line of a red round that kept the command as nearly finished: its progress, the round's
-/// estimate and the time of the deadline its first keep set, in UTC; in observe mode that it would
-/// have.
+/// estimate and the local time of the deadline its first keep set, with no zone, as the reference
+/// client gives it; in observe mode that it would have.
 fn kept_text(observed: bool, k: &Kept, seen: &Seen<'_>) -> String {
     let left_ns = i64::try_from(k.deadline_ns.0.saturating_sub(k.round_ns.0)).unwrap_or(i64::MAX);
-    let day_s = seen
+    let at_s = seen
         .now_ns
         .saturating_add(left_ns)
-        .div_euclid(1_000_000_000)
-        .rem_euclid(86_400);
-    let until = format!(
-        "{:02}:{:02}:{:02} UTC",
-        day_s / 3600,
-        day_s / 60 % 60,
-        day_s % 60
-    );
+        .div_euclid(1_000_000_000);
+    // A time the system cannot convert, far outside any calendar, is given in UTC.
+    let utc = at_s.rem_euclid(86_400);
+    let (h, m, s) = local_time_of_day(at_s).unwrap_or((utc / 3600, utc / 60 % 60, utc % 60));
+    let until = format!("{h:02}:{m:02}:{s:02}");
     let why = format!(
         "memory red, about {:.0} s left, {} done, until {until}",
         k.left_s,
@@ -212,7 +210,9 @@ mod tests {
     use super::*;
 
     const S: u64 = 1_000_000_000;
-    const KEEP: &str = "(memory red, about 9 s left, 80% done, until 12:00:10 UTC)";
+    const KEEP: &str = "(memory red, about 9 s left, 80% done, until 12:00:10)";
+    /// The wall clock of the table's rows, in s, when the table runs in a zone of its own.
+    const NOON: &str = "CORESLOT_WATCHDOG_TEST_NOON";
 
     /// Go's tables, as rows acted on in turn by one run's watchdog: the flags (`n` a fresh
     /// watchdog; the round `f` a floor one, `o` observed, `l` listing the hold, `k` keeping it;
@@ -222,9 +222,31 @@ mod tests {
     /// once per round, in the round's mode, and its later stop says so. Mutations: key the reason
     /// to the level (the floor row); skip the mark read before the kill; drop the round check (the
     /// repeat stops again); forget the round said (the keep is said twice); drop the earlier keep
-    /// from the reason.
+    /// from the reason. The kept line gives local time with no zone, as the reference client's
+    /// does: the table runs in a process of its own under `TZ` set to UTC and to 5:30 east of it,
+    /// at 12:00 local in both. Mutation: print the time in UTC (the second zone reads 06:30:10).
     #[test]
     fn a_run_acts_on_the_round_as_written() {
+        let Some(noon) = std::env::var(NOON).ok().and_then(|n| n.parse::<i64>().ok()) else {
+            for (tz, noon) in [
+                ("UTC0", 12 * 3600),
+                ("XST-5:30", 12 * 3600 - 5 * 3600 - 1800),
+            ] {
+                let exe = std::env::current_exe().unwrap();
+                let mut cmd = std::process::Command::new(exe);
+                cmd.args([
+                    "--exact",
+                    "cmd::run::watchdog::tests::a_run_acts_on_the_round_as_written",
+                ]);
+                let out = cmd
+                    .env("TZ", tz)
+                    .env(NOON, noon.to_string())
+                    .output()
+                    .unwrap();
+                assert!(out.status.success(), "{tz}: {out:?}");
+            }
+            return;
+        };
         let red = "memory red, at 1 GiB";
         let floor = Some("swap room under the floor, at 1 GiB".to_string());
         let earlier =
@@ -267,7 +289,7 @@ mod tests {
             det.kept.extend(f('k').then(|| ("h".to_string(), k)));
             let (hold, label, command, footprint, d) =
                 ("h", "x", "`go test`", Mib(1024), [Ns(0); 3]);
-            let (container, now_ns) = (f('c'), 12 * 3600 * S as i64);
+            let (container, now_ns) = (f('c'), noon * S as i64);
             let seen = Seen {
                 hold,
                 label,
