@@ -91,7 +91,7 @@ pub fn run(TrimOpts { hold, to }: TrimOpts, io: &mut Io) -> ExitStatus {
 /// snapshot lists no hold.
 fn live(engine: &Engine, hold: &HoldName) -> Option<HoldView> {
     let snap = engine
-        .snapshot(Some(&mut Sampler::new()), RealClock.now())
+        .snapshot(Some(&mut Sampler::new()), || RealClock.now())
         .ok()?;
     let id = hold_id(hold)?;
     snap.holds

@@ -25,7 +25,7 @@ func TestTraceStartBehindTheHead(t *testing.T) {
 	behind := e.Run("behind", "--mem", "2G")
 	e.Eventually(startWait, "the ticket behind says it waits", func() bool { return strings.Contains(behind.Stderr(), "waiting for") })
 
-	st := e.Start("start", "--label", "behind")
+	st := e.Start("start", e.WaitTicket("behind").ID)
 	st.ExitCode(0)
 	e.WaitStarted("behind")
 	if out := st.Stdout(); out != "coreslot: behind started now, out of turn; its full need (2 GiB) still counts\n" {

@@ -4,7 +4,7 @@ package store
 // format the Unix layer acts on.
 
 // Format is the protocol format this client implements and writes (PROTOCOL.md section 15).
-const Format = 7
+const Format = 8
 
 // Upgraded reports whether a reset upgrades format n as a repair, keeping the run log and the
 // telemetry (PROTOCOL.md section 4.4).

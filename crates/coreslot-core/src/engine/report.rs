@@ -356,18 +356,19 @@ impl Snapshot {
 }
 
 impl Engine {
-    /// The state directory at `now`, read outside the admission section so that it works while
-    /// another client holds the section, and changing nothing: it creates no file and takes no
-    /// lock but a probe's, released at once. It reads no clock: a sample written after `now` reads
-    /// as not fresh. Only a directory that cannot be read is an error; a malformed `FORMAT`, an
-    /// invalid configuration and malformed or stray entries are reported in the snapshot.
+    /// The state directory, read outside the admission section so that it works while another
+    /// client holds the section, and changing nothing: it creates no file and takes no lock but a
+    /// probe's, released at once. It judges what it read at the time `clock` gives, called once
+    /// after the reads, so that a hold or sample written while it read counts as fresh. Only a
+    /// directory that cannot be read is an error; a malformed `FORMAT`, an invalid configuration
+    /// and malformed or stray entries are reported in the snapshot.
     ///
     /// Without a `sampler` it is a waiter's view of the queue: it lists no hold and no process,
     /// counts no ignored entry and reads no memory (`mem` is `None`).
     pub fn snapshot(
         &self,
         mut sampler: Option<&mut Sampler>,
-        now: Clock,
+        clock: impl FnOnce() -> Clock,
     ) -> Result<Snapshot, StateError> {
         count(Count::Listing);
         let (st, full) = (self.store(), sampler.is_some());
@@ -404,6 +405,7 @@ impl Engine {
         let section = section_info(st)?;
         let degraded = st.degraded()?;
         let over = st.watch_mode();
+        let now = clock();
 
         let reading = cfg.as_ref().ok().zip(
             machine
@@ -791,7 +793,7 @@ mod tests {
             mono: crate::spec::MonoNs(0),
             host: HostNs(0),
         };
-        let snap = ok(e.snapshot(Some(&mut Sampler::new()), clock));
+        let snap = ok(e.snapshot(Some(&mut Sampler::new()), || clock));
         let starts: Vec<i64> = snap.holds.iter().map(|h| h.start_ns.0 - now.0).collect();
         assert_eq!(starts, [0, 1, 2]);
         let stoppable: Vec<bool> = snap.holds.iter().map(|h| h.stoppable).collect();
@@ -805,5 +807,40 @@ mod tests {
         assert_eq!((snap.tickets[0].order_key, snap.live.len()), (5, 3));
         assert!(snap.tickets[1..].iter().all(|t| t.expected_wait.is_none()));
         assert!(!snap.section.held && snap.section.recorded.is_some_and(|a| a.pid == own));
+    }
+
+    /// A snapshot reads its clock once its reads are done: a hold its run rewrote while the
+    /// snapshot read is judged at a later clock, so it is measured. Mutation: read the clock
+    /// before the reads, and the body the clock source rewrites, sampled after that clock, is
+    /// read from the future: the hold reserves the need it asked.
+    #[test]
+    fn a_snapshot_reads_its_clock_after_the_holds() {
+        let s = Scratch::new();
+        let Ok(e) = Engine::with_paths(paths_in(&s)) else {
+            panic!("the engine did not open");
+        };
+        let (st, now) = (e.store(), e.store().now_ns());
+        let sampled = |at: i64| {
+            body(|b| {
+                (b.pid, b.start_ns) = (Pid::new(i64::from(std::process::id())).unwrap(), now);
+                (b.need, b.asked, b.trimmed, b.sampled_ns) =
+                    (Mib(4000), Mib(4001), true, WallNs(at));
+            })
+        };
+        let lock = ok(entered(st.enter(WAIT)).publish_hold(&sampled(now.0 - S))).1;
+        let clock = || {
+            ok(lock.rewrite(st, &sampled(now.0 + S)));
+            Clock {
+                wall: now,
+                mono: crate::spec::MonoNs(0),
+                host: HostNs(0),
+            }
+        };
+        let snap = ok(e.snapshot(Some(&mut Sampler::new()), clock));
+        let h = &snap.holds[0];
+        assert_eq!(
+            (h.measured, h.reserved, h.asked),
+            (true, Mib(4000), Mib(4001))
+        );
     }
 }

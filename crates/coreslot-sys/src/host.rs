@@ -3,6 +3,18 @@ pub use crate::host_darwin::*;
 #[cfg(target_os = "linux")]
 pub use crate::host_linux::*;
 
+/// The local time of day of the wall-clock second `s` since the epoch, as its hour, minute and
+/// second, in the zone `TZ` names or the system's own; `None` when the system cannot convert it.
+pub fn local_time_of_day(s: i64) -> Option<(i64, i64, i64)> {
+    let t: libc::time_t = s;
+    // SAFETY: a zeroed `tm` is a valid value: integers and a null zone name.
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    // SAFETY: both pointers are valid for the call; it writes only `tm`, and is thread-safe.
+    let got = unsafe { libc::localtime_r(&t, &mut tm) };
+    let hms = (tm.tm_hour.into(), tm.tm_min.into(), tm.tm_sec.into());
+    (!got.is_null()).then_some(hms)
+}
+
 pub struct HostCounters {
     pub decompressions: u64,
     pub swapins: u64,

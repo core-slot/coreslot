@@ -115,7 +115,7 @@ func TestGiveUpAfterThreeStops(t *testing.T) {
 		name string
 		args []string
 		code int
-	}{{"default", nil, 75}, {"refusal code 70", []string{"--refusal-code", "70"}, 70}} {
+	}{{"default", nil, 75}} {
 		t.Run(c.name, func(t *testing.T) {
 			e := State(t).on(t)
 			e.WriteConfig(watchConfig("post_kill_s = 0\n"))

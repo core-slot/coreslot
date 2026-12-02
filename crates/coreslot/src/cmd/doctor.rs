@@ -199,10 +199,10 @@ fn findings(f: &mut Findings) -> ExitStatus {
         Some(e) => f.problem(format!("filesystem: {}", escaped(&e.text()))),
         None => f.line("filesystem: host-local"),
     }
-    let (now, mut sampler) = (RealClock.now(), Sampler::new());
+    let (clock, mut sampler) = (|| RealClock.now(), Sampler::new());
     let read = Engine::open_read_only().and_then(|e| match e {
-        Some(e) => e.snapshot(Some(&mut sampler), now).map(|s| (s, true)),
-        None => Ok((unread(&paths, now), false)),
+        Some(e) => e.snapshot(Some(&mut sampler), clock).map(|s| (s, true)),
+        None => Ok((unread(&paths, clock()), false)),
     });
     let cfg_path = path_text(&paths.config_file);
     let (snap, exists) = match read {
@@ -279,7 +279,7 @@ fn findings(f: &mut Findings) -> ExitStatus {
     });
     readings(f, &snap, &mut sampler);
     if snap.section.held {
-        let holder = section_holder_text(&snap.section, now.wall);
+        let holder = section_holder_text(&snap.section, snap.now.wall);
         f.line(format!("admission section: {holder}"));
     }
     for h in snap.holds.iter().filter(|h| h.owner_exited == Some(true)) {

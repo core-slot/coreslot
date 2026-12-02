@@ -1,7 +1,8 @@
 //! The opt-in recorder of what a run waited for (docs/telemetry.md): one JSON line per event of a
-//! run in `telemetry/events.jsonl`, and there too the machine-wide `memory` line. It only
-//! observes: it never enters the admission section, and an error costs its line and is returned
-//! for the caller to drop, never to act on.
+//! run in `telemetry/events.jsonl`, and there too the machine-wide `memory` line; one line per
+//! machine sample in `telemetry/samples.jsonl`. It only observes: it never enters the admission
+//! section itself (a tick writes its sample line inside the one it holds), and an error costs its
+//! line and is returned for the caller to drop, never to act on.
 
 use std::ffi::OsStr;
 use std::io;
@@ -9,22 +10,30 @@ use std::os::fd::AsFd;
 use std::os::unix::fs::FileExt;
 
 use coreslot_sys::fs::{OpenHow, write_once};
-use coreslot_sys::host;
+use coreslot_sys::host::{self, LinuxParts, TelemetryReadings};
 use serde::Serialize;
+use serde_json::{Map, Value, json};
 
-use crate::memsample::{HostSample, Sampler};
-use crate::spec::Label;
+use crate::memsample::{HostSample, Sampler, gap};
+use crate::spec::{HoldName, Label, Mib, WallNs};
 use crate::store::Store;
 use crate::store::format::FormatState;
+use crate::store::holds::LiveHold;
 use crate::store::layout::Entry;
 use crate::store::policy::{FILE_MODE, Opened, Stray};
 use crate::store::runlog::MAX_RUN_LINE;
-use crate::watch::{Level, RunningHold};
+use crate::store::section::Section;
+use crate::watch::{self, Detector, Kept, NoRound, RunningHold, StopRound};
 use crate::wire::escape::escape_json_line;
 
 /// A line's `v`.
 const SCHEMA: u32 = 1;
 const EVENTS: &str = "events.jsonl";
+const SAMPLES: &str = "samples.jsonl";
+/// Each file's one older generation, and the size at which a file is rotated to it.
+const EVENTS_OLD: &str = "events.1.jsonl";
+const SAMPLES_OLD: &str = "samples.1.jsonl";
+const ROTATE_AT: u64 = 256 << 20;
 const MEMORY_STAMP: &str = "memory.stamp";
 /// How long a claimed stamp holds: under a run's 30 s cadence, so that a lone run whose ask comes
 /// a moment early does not miss a window and write every other time.
@@ -125,16 +134,28 @@ impl<'s> Recorder<'s> {
         self.write(event, fields, true)
     }
 
-    /// The per-tick line of `samples.jsonl`. Not written yet: it is filled by the run's tick, which
-    /// holds what the line needs (the detector after its step, the stop round, the room and the
-    /// admission section the rotation of both telemetry files runs under). Nothing calls it before.
-    pub fn sample(
-        &mut self,
-        _host: &HostSample,
-        _holds: &[RunningHold],
-        _level: Level,
-    ) -> io::Result<()> {
-        todo!()
+    /// Appends the line of the machine sample `i` to `samples.jsonl` in one write, inside the
+    /// section `sec` its caller holds, once `events.jsonl` and `samples.jsonl` are each rotated to
+    /// one older generation at 256 MiB. A failed rotation of `samples.jsonl` costs the line.
+    pub fn sample(&mut self, sec: &Section<'_>, i: &SampleInputs<'_>) -> io::Result<()> {
+        self.sample_at(sec, i, ROTATE_AT)
+    }
+
+    fn sample_at(&mut self, sec: &Section<'_>, i: &SampleInputs<'_>, bound: u64) -> io::Result<()> {
+        if !self.live() {
+            return Ok(());
+        }
+        let _ = sec.rotate(Entry::Telemetry, EVENTS, EVENTS_OLD, bound);
+        let rotated = sec.rotate(Entry::Telemetry, SAMPLES, SAMPLES_OLD, bound);
+        rotated.map_err(|e| io::Error::other(e.text()))?;
+        let mut line = serde_json::to_vec(&sample_line(i))?;
+        line.push(b'\n');
+        escape_json_line(&mut line);
+        let f = self.open(SAMPLES, true)?.file;
+        let whole = write_once(f.as_fd(), &line)?;
+        whole
+            .then_some(())
+            .ok_or_else(|| io::Error::other("a short write"))
     }
 
     /// Writes the machine-wide `memory` line, which names no run, at most once per window across
@@ -257,6 +278,127 @@ impl<'s> Recorder<'s> {
     }
 }
 
+/// What the line of `samples.jsonl` is made of, gathered inside the section by the tick that took
+/// the machine sample.
+#[derive(Clone, Copy)]
+pub struct SampleInputs<'a> {
+    pub time: WallNs,
+    /// The host reading; `None` when it or the listing of the live holds failed, which the line
+    /// writes as an empty sample.
+    pub host: Option<&'a HostSample>,
+    /// The detector after its step on this sample, and the stop round chosen on it.
+    pub detector: &'a Detector,
+    pub round: &'a Result<StopRound, NoRound>,
+    pub running: &'a [RunningHold],
+    /// Every live hold, which gives the running ones their label and need.
+    pub live: &'a [LiveHold],
+    /// The admission room, 0 when the headroom is not a reading.
+    pub room: i64,
+    pub headroom: Option<Mib>,
+    pub reserve: Mib,
+    pub short: Mib,
+    pub ncpu: u32,
+    /// The 1-minute load in thousandths, and the kernel's memory pressure level, 0 on Linux.
+    pub load1_milli: Option<u32>,
+    pub pressure_level: Option<u32>,
+    pub readings: &'a TelemetryReadings,
+    /// The previous sample and its readings, when the one the detector stepped from was this
+    /// process's: the CPU's rates are taken against it.
+    pub prev: Option<(&'a HostSample, &'a TelemetryReadings)>,
+}
+
+/// The line of the sample `i` (docs/telemetry.md, `samples.jsonl`), each key that was not read
+/// absent, never a 0 for unknown. A sample whose reading failed is an empty one: no holds, no
+/// headroom and zero readings; it keeps the memory parts, which are a read of their own.
+fn sample_line(i: &SampleInputs<'_>) -> Map<String, Value> {
+    let (h, t) = (i.host, i.readings);
+    let empty = SampleInputs {
+        running: &[],
+        live: &[],
+        room: 0,
+        headroom: None,
+        reserve: Mib(0),
+        ..*i
+    };
+    let i = if h.is_some() { i } else { &empty };
+    let (d, r) = (i.detector, &i.detector.rates);
+    let host = |f: fn(&HostSample) -> u64| h.map_or(0, f);
+    let job = |j: &RunningHold| {
+        let body = i.live.iter().find(|l| l.name == j.name);
+        let body = body.and_then(|l| l.body.as_ref());
+        json!({"hold": j.name.format(), "arrival_ns": j.arrival_ns.0,
+            "label": body.map(|b| String::from_utf8_lossy(b.label.as_bytes())),
+            "need_mib": body.map_or(0, |b| b.need.0), "footprint_mib": j.footprint.0,
+            "d_user_ns": j.d_user_ns.0, "d_sys_ns": j.d_sys_ns.0, "d_page_wait_ns": j.d_page_wait_ns.0,
+            "share": watch::share(j.d_user_ns, j.d_sys_ns, j.d_page_wait_ns),
+            "normal_share": j.normal_share, "learned": j.learned, "victim": j.victim,
+            "cpu_ns": j.cpu_ns.0, "typical_cpu_s": j.typical_cpu_s, "typical_s": j.typical_s,
+            "stall_ewma": j.stall_ewma})
+    };
+    let jobs: Vec<Value> = i.running.iter().map(job).collect();
+    let round = match i.round {
+        Ok(round) => {
+            let stop: Vec<_> = round.stop.iter().filter_map(HoldName::format).collect();
+            // An older round's record is not this round's.
+            let this = |k: &Kept| h.is_some_and(|h| k.round_ns == h.wall_ns);
+            let kept = d.kept.iter().filter(|(_, k)| this(k)).map(|(n, _)| n);
+            let kept: Vec<_> = kept.collect();
+            json!({"stop": (!stop.is_empty()).then_some(&stop), "short_mib": i.short.0,
+                "kept": (!kept.is_empty()).then_some(kept),
+                "no_round": stop.is_empty().then_some("nobody_stoppable")})
+        }
+        Err(NoRound::PostKill) => json!({"no_round": "post_kill"}),
+        Err(NoRound::ListedAlive) => json!({"no_round": "listed_alive"}),
+        Err(NoRound::Calm) => json!({}),
+    };
+    // The CPU's rates against the previous sample, on a pair the detector would rate.
+    let pair = h
+        .zip(i.prev)
+        .filter(|(c, (p, _))| !gap(p, c) && c.wall_ns > p.wall_ns);
+    let busy = pair.and_then(|(_, (_, was))| was.cpu_ticks.zip(t.cpu_ticks));
+    let busy = busy.filter(|(a, b)| a.total > 0 && b.total > a.total && b.busy >= a.busy);
+    let busy = busy.filter(|(a, b)| b.busy - a.busy <= b.total - a.total);
+    let busy = busy.map(|(a, b)| 100.0 * (b.busy - a.busy) as f64 / (b.total - a.total) as f64);
+    let psi_cpu = pair.and_then(|(c, (p, was))| {
+        let s = c.wall_ns.0.saturating_sub(p.wall_ns.0) as f64 / 1e9;
+        let us = was.psi_cpu_some_us.zip(t.psi_cpu_some_us);
+        us.filter(|(a, b)| b >= a).map(|(a, b)| (b - a) as f64 / s)
+    });
+    let (vm, lx) = (t.vm_parts.as_ref(), t.linux_parts.as_ref());
+    let mib = |k: u64| k >> 10;
+    let lx_mib = |f: fn(&LinuxParts) -> Option<u64>| lx.and_then(f).map(mib);
+    let load = |l: Option<u32>| l.filter(|_| h.is_some()).map(|l| f64::from(l) / 1000.0);
+    let more = json!({"load1": load(i.load1_milli), "load5": load(t.load5_milli),
+        "pressure_level": i.pressure_level.filter(|&p| p != 0),
+        "cpu_busy_pct": busy, "psi_cpu_some_us_s": psi_cpu,
+        "wired": vm.map(|v| mib(v.wired_kib)), "compressor": vm.map(|v| mib(v.compressor_kib)),
+        "internal": vm.map(|v| mib(v.internal_kib)), "free": vm.map(|v| mib(v.free_kib)),
+        "speculative": vm.map(|v| mib(v.speculative_kib)),
+        "purgeable": vm.map(|v| mib(v.purgeable_kib)), "external": vm.map(|v| mib(v.external_kib)),
+        "AnonPages": lx_mib(|p| p.anon_pages_kib), "Shmem": lx_mib(|p| p.shmem_kib),
+        "Slab": lx_mib(|p| p.slab_kib), "SReclaimable": lx_mib(|p| p.sreclaimable_kib),
+        "PageTables": lx_mib(|p| p.page_tables_kib), "Zswap": lx_mib(|p| p.zswap_kib),
+        "oom_kill": lx.and_then(|p| p.oom_kill), "psi_full_us": lx.and_then(|p| p.psi_full_us)});
+    let Value::Object(mut l) = json!({"v": SCHEMA, "time_ns": i.time.0, "t_ns": host(|h| h.wall_ns.0),
+        "awake_ns": host(|h| h.awake_ns.0), "level": d.level.name(), "excess": d.excess,
+        "bucket": d.bucket, "gate": d.gate, "decomp_s": r.decomp_s, "swapins_s": r.swapins_s,
+        "psi_some_us_s": r.has_psi.then_some(r.psi_some_us_s),
+        "swap_used_mib": host(|h| h.swap_used.0), "swap_free_mib": host(|h| h.swap_free.0),
+        "vm_free_mib": host(|h| h.vm_volume_free.map_or(0, |m| m.0)), "room_mib": i.room,
+        "live_holds": i.live.len(), "headroom_mib": i.headroom.map_or(0, |m| m.0),
+        "headroom_ok": i.headroom.is_some(), "reserve_mib": i.reserve.0, "jobs": jobs,
+        "ncpu": i.ncpu})
+    else {
+        return Map::new();
+    };
+    for v in [round, more] {
+        if let Value::Object(o) = v {
+            l.extend(o.into_iter().filter(|(_, v)| !v.is_null()));
+        }
+    }
+    l
+}
+
 /// What one process holds, as a `memory` line names it.
 #[derive(Serialize)]
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
@@ -335,7 +477,9 @@ mod tests {
     use serde_json::{Value, json};
 
     use super::*;
+    use crate::spec::{HostNs, MonoNs, Ns};
     use crate::store::policy::tests::{Scratch, ok, open};
+    use crate::store::section::tests::{WAIT, entered};
 
     fn label() -> Label {
         Label::new(b"go test".to_vec()).unwrap()
@@ -363,7 +507,11 @@ mod tests {
 
     /// Every line of `events.jsonl`, each whole and JSON.
     fn lines(s: &Scratch) -> Vec<Value> {
-        let data = std::fs::read(tdir(s).join(EVENTS)).unwrap_or_default();
+        lines_of(s, EVENTS)
+    }
+
+    fn lines_of(s: &Scratch, name: &str) -> Vec<Value> {
+        let data = std::fs::read(tdir(s).join(name)).unwrap_or_default();
         let line = |l: &[u8]| {
             assert!(l.ends_with(b"\n"), "a line without its LF: {l:?}");
             serde_json::from_slice(l).unwrap()
@@ -454,6 +602,264 @@ mod tests {
         r.emit(Event::Admitted, &none()).unwrap();
         assert!(!ask(&mut r, Some(none())), "a stopped recorder swept");
         assert_eq!(lines(&s).len(), 1);
+
+        let (s, store) = state();
+        let (mut r, sec) = (rec(&store), entered(store.enter(WAIT)));
+        let (d, round) = (Detector::default(), Err(NoRound::Calm));
+        r.sample(&sec, &bare(&d, &round)).unwrap();
+        std::fs::write(s.state().join("FORMAT"), "coreslot-protocol 99\n").unwrap();
+        r.sample(&sec, &bare(&d, &round)).unwrap();
+        ok(store.write_format());
+        r.sample(&sec, &bare(&d, &round)).unwrap();
+        assert_eq!(
+            lines_of(&s, SAMPLES).len(),
+            1,
+            "a line under another format"
+        );
+    }
+
+    const NO_READINGS: TelemetryReadings = TelemetryReadings {
+        load5_milli: None,
+        cpu_ticks: None,
+        psi_cpu_some_us: None,
+        vm_parts: None,
+        linux_parts: None,
+    };
+
+    /// A sample whose reading failed, with the detector `d` and the round `round`.
+    fn bare<'a>(d: &'a Detector, round: &'a Result<StopRound, NoRound>) -> SampleInputs<'a> {
+        SampleInputs {
+            time: WallNs(9),
+            host: None,
+            detector: d,
+            round,
+            running: &[],
+            live: &[],
+            room: 0,
+            headroom: None,
+            reserve: Mib(0),
+            short: Mib(0),
+            ncpu: 8,
+            load1_milli: None,
+            pressure_level: None,
+            readings: &NO_READINGS,
+            prev: None,
+        }
+    }
+
+    fn host(wall_s: u64, decomp: u64) -> HostSample {
+        HostSample {
+            decomp,
+            swap_ins: 9,
+            psi_some_us: None,
+            swap_used: Mib(300),
+            swap_free: Mib(100),
+            vm_volume_free: Some(Mib(7)),
+            mem_available: None,
+            wall_ns: HostNs(wall_s * S),
+            awake_ns: MonoNs(wall_s * S - S),
+        }
+    }
+
+    const S: u64 = 1_000_000_000;
+
+    /// The line of a red sample that started a round is docs/telemetry.md's: the detector and the
+    /// readings, the jobs with their label, need and share (null for one that reported no time),
+    /// the round's holds, shortage and the holds it kept (not an older round's), the CPU's rates
+    /// against this process's previous sample and the memory parts in MiB. A round not started
+    /// says why, without a shortage; a failed reading is an empty sample, which keeps the parts,
+    /// and a pressure level of 0 is no key. Mutations: a share of 0 for no time; write a pressure
+    /// level of 0; keep an older round's hold; write the shortage of a
+    /// round that did not start; rate the CPU against a sample after a gap.
+    #[test]
+    fn the_sample_line_is_the_documented_line() {
+        use crate::engine::reserve::tests::hold;
+        use NoRound::{Calm, ListedAlive, PostKill};
+        use coreslot_sys::host::{CpuTicks, LinuxParts, VmParts};
+        let live = [1, 2].map(|at| {
+            hold(|b| {
+                (b.start_ns, b.need, b.label) = (WallNs(at), Mib(at as u64 * 256), label());
+            })
+        });
+        let job = |l: &LiveHold, user_ns: u64| RunningHold {
+            name: l.name.clone(),
+            arrival_ns: WallNs(1),
+            footprint: Mib(512),
+            d_user_ns: Ns(user_ns),
+            d_sys_ns: Ns(user_ns * 3),
+            d_page_wait_ns: Ns(0),
+            normal_share: 0.05,
+            learned: true,
+            victim: true,
+            cpu_ns: Ns(8 * S),
+            typical_cpu_s: 10.5,
+            typical_s: 50,
+            stall_ewma: 0.25,
+        };
+        let running = [job(&live[0], S / 10), job(&live[1], 0)];
+        let names = live.each_ref().map(|l| l.name.format().unwrap());
+        let (cur, was) = (host(4, 6), host(2, 1));
+        let kept = |at| json!({"deadline_ns": 9 * S, "left_s": 3, "done": 0.5, "round_ns": at * S});
+        let d = json!({"level": 3, "excess": 12.5, "bucket": 3.0, "gate": true,
+            "rates": {"decomp_s": 2.5, "swapins_s": 4.0},
+            "kept": {names[0].clone(): kept(4), "older": kept(2)}});
+        let d: Detector = serde_json::from_value(d).unwrap();
+        let round = Ok(StopRound {
+            stop: vec![live[1].name.clone()],
+            floor: false,
+        });
+        let ticks = |busy, total| Some(CpuTicks { busy, total });
+        let parts = LinuxParts {
+            anon_pages_kib: Some(10 << 10),
+            shmem_kib: None,
+            slab_kib: Some(2047),
+            sreclaimable_kib: None,
+            page_tables_kib: None,
+            zswap_kib: None,
+            oom_kill: Some(3),
+            psi_full_us: None,
+        };
+        let vm = VmParts {
+            wired_kib: 2 << 10,
+            compressor_kib: 3 << 10,
+            internal_kib: 4 << 10,
+            free_kib: 5 << 10,
+            speculative_kib: 6 << 10,
+            purgeable_kib: 7 << 10,
+            external_kib: 8 << 10,
+        };
+        let readings = TelemetryReadings {
+            load5_milli: Some(2340),
+            cpu_ticks: ticks(150, 500),
+            psi_cpu_some_us: Some(3000),
+            vm_parts: Some(vm),
+            linux_parts: Some(parts),
+        };
+        let before = TelemetryReadings {
+            cpu_ticks: ticks(100, 400),
+            psi_cpu_some_us: Some(1000),
+            ..NO_READINGS
+        };
+        let i = SampleInputs {
+            host: Some(&cur),
+            running: &running,
+            live: &live,
+            room: -512,
+            headroom: Some(Mib(900)),
+            reserve: Mib(1000),
+            short: Mib(100),
+            readings: &readings,
+            prev: Some((&was, &before)),
+            load1_milli: Some(1500),
+            pressure_level: Some(2),
+            ..bare(&d, &round)
+        };
+        let mut want = json!({"v": 1, "time_ns": 9, "t_ns": 4 * S, "awake_ns": 3 * S,
+            "level": "red", "excess": 12.5, "bucket": 3.0, "gate": true, "decomp_s": 2.5,
+            "swapins_s": 4.0, "psi_some_us_s": null, "swap_used_mib": 300, "swap_free_mib": 100,
+            "vm_free_mib": 7, "room_mib": -512, "live_holds": 2, "headroom_mib": 900,
+            "headroom_ok": true, "reserve_mib": 1000, "stop": [names[1]], "short_mib": 100,
+            "kept": [names[0]], "ncpu": 8, "load5": 2.34, "cpu_busy_pct": 50.0, "load1": 1.5,
+            "pressure_level": 2});
+        let more = json!({"psi_cpu_some_us_s": 1000.0, "wired": 2, "compressor": 3,
+            "internal": 4, "free": 5, "speculative": 6, "purgeable": 7, "external": 8,
+            "AnonPages": 10, "Slab": 1, "oom_kill": 3, "jobs": [
+                {"hold": names[0], "label": "go test", "arrival_ns": 1, "need_mib": 256,
+                "footprint_mib": 512, "d_user_ns": S / 10, "d_sys_ns": 3 * S / 10,
+                "d_page_wait_ns": 0, "share": 0.75, "normal_share": 0.05, "learned": true,
+                "victim": true, "cpu_ns": 8 * S, "typical_cpu_s": 10.5, "typical_s": 50,
+                "stall_ewma": 0.25},
+                {"hold": names[1], "label": "go test", "arrival_ns": 1, "need_mib": 512,
+                "footprint_mib": 512, "d_user_ns": 0, "d_sys_ns": 0, "d_page_wait_ns": 0,
+                "share": null, "normal_share": 0.05, "learned": true, "victim": true,
+                "cpu_ns": 8 * S, "typical_cpu_s": 10.5, "typical_s": 50, "stall_ewma": 0.25}]});
+        want.as_object_mut()
+            .unwrap()
+            .extend(more.as_object().unwrap().clone());
+        assert_eq!(Value::Object(sample_line(&i)), want);
+
+        let keys = ["stop", "short_mib", "kept", "no_round"];
+        fn line(i: SampleInputs<'_>) -> Value {
+            Value::Object(sample_line(&i))
+        }
+        let rounds = [
+            (PostKill, Some("post_kill")),
+            (ListedAlive, Some("listed_alive")),
+            (Calm, None),
+        ];
+        for (no, why) in rounds {
+            let l = line(SampleInputs {
+                round: &Err(no),
+                ..i
+            });
+            assert_eq!(
+                json!(pick(&[l], &keys)[0]),
+                json!([null, null, null, why]),
+                "{why:?}"
+            );
+        }
+        let none = Ok(StopRound {
+            stop: vec![],
+            floor: true,
+        });
+        let l = line(SampleInputs { round: &none, ..i });
+        assert_eq!(
+            json!(pick(&[l], &keys)[0]),
+            json!([null, 100, [names[0]], "nobody_stoppable"])
+        );
+        let l = line(SampleInputs {
+            host: Some(&host(30, 6)),
+            ..i
+        });
+        assert!(
+            !has(&l, &["cpu_busy_pct"]) && !has(&l, &["psi_cpu_some_us_s"]),
+            "{l}"
+        );
+        let l = line(SampleInputs {
+            host: None,
+            pressure_level: Some(0),
+            ..i
+        });
+        let keys = "t_ns jobs live_holds room_mib headroom_mib headroom_ok reserve_mib load5 wired";
+        let keys: Vec<_> = keys.split(' ').chain(["load1", "pressure_level"]).collect();
+        assert_eq!(
+            json!(pick(&[l], &keys)[0]),
+            json!([0, [], 0, 0, 0, false, 0, null, 2, null, null])
+        );
+    }
+
+    /// At the bound, the tick's line goes into a new `samples.jsonl` once both files are rotated
+    /// to one older generation, which replaces the one before; under it, lines are appended. A
+    /// rotation that fails costs the line. Mutations: append the sample before rotating; rotate
+    /// only `samples.jsonl`; append when the rotation failed.
+    #[test]
+    fn the_telemetry_files_rotate_to_one_older_generation() {
+        let (s, store) = state();
+        let (mut r, sec) = (rec(&store), entered(store.enter(WAIT)));
+        let (d, round) = (Detector::default(), Err(NoRound::Calm));
+        DirBuilder::new().mode(0o700).create(tdir(&s)).unwrap();
+        let put = |name: &str, body: &str| std::fs::write(tdir(&s).join(name), body).unwrap();
+        let read = |name: &str| std::fs::read_to_string(tdir(&s).join(name)).unwrap_or_default();
+        for (name, body) in [
+            (EVENTS, "e1\ne2\n"),
+            (SAMPLES, "s1\ns2\n"),
+            (SAMPLES_OLD, "s0\n"),
+        ] {
+            put(name, body);
+        }
+        r.sample_at(&sec, &bare(&d, &round), 6).unwrap();
+        let got = [EVENTS, EVENTS_OLD, SAMPLES_OLD].map(read);
+        assert_eq!(got, ["", "e1\ne2\n", "s1\ns2\n"]);
+        r.sample_at(&sec, &bare(&d, &round), 1 << 20).unwrap();
+        assert_eq!(lines_of(&s, SAMPLES).len(), 2);
+        std::fs::remove_file(tdir(&s).join(SAMPLES_OLD)).unwrap();
+        std::fs::create_dir(tdir(&s).join(SAMPLES_OLD)).unwrap();
+        assert!(r.sample_at(&sec, &bare(&d, &round), 6).is_err());
+        assert_eq!(
+            lines_of(&s, SAMPLES).len(),
+            2,
+            "a line after a failed rotation"
+        );
     }
 
     /// Lines that cannot be written, into a directory that refuses them or over 4096 bytes, are

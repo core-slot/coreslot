@@ -12,7 +12,6 @@ import (
 	"path/filepath"
 	"regexp"
 	"slices"
-	"strconv"
 	"strings"
 	"syscall"
 	"testing"
@@ -153,7 +152,7 @@ func TestStateDirWithSpace(t *testing.T) {
 	r := e.WaitStarted("go")
 	h := e.WaitHold("go", startWait)
 	checkDescriptors(t, e, r, h.Name)
-	if r.Env["CORESLOT_GRANTED_MEM"] != "256" || r.Env["CORESLOT_STATE_DIR"] != e.Dir {
+	if r.Env["CORESLOT_STATE_DIR"] != e.Dir {
 		t.Errorf("environment %v", r.Env)
 	}
 
@@ -260,12 +259,8 @@ func TestFreshMachineRunsQuietly(t *testing.T) {
 	if got := p.Stderr() + p.Stdout(); got != "" {
 		t.Errorf("a run on a fresh machine printed %q", got)
 	}
-	m, err := config.ReadMachine()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if want := strconv.FormatInt(spec.ColdStartMiB(m.MemMiB), 10); r.Env["CORESLOT_GRANTED_MEM"] != want || r.Env["CORESLOT_UNBUDGETED"] != "" {
-		t.Errorf("environment %v, want a grant of the cold start, %s MiB", r.Env, want)
+	if r.Env["CORESLOT_HOLD"] == "" || r.Env["CORESLOT_UNBUDGETED"] != "" {
+		t.Errorf("environment %v, want a grant", r.Env)
 	}
 	rep := e.Status()
 	if want := int64(confHeadroomMiB - config.DefaultReserveMiB); rep.Mem.FreeMiB != want {
@@ -723,7 +718,7 @@ func publishHold(t *testing.T, e Env, point string, killed bool) {
 		t.Errorf("the reconciliation removed %d entries with nothing dead", n)
 	}
 	h, ok := e.Hold("W")
-	if !ok || h.NeedMiB != 128 || r.Env["CORESLOT_GRANTED_MEM"] != "128" {
+	if !ok || h.NeedMiB != 128 || r.Env["CORESLOT_HOLD"] != h.Name {
 		t.Fatalf("after the reconciliation W's hold is %+v (present %v), its command saw %v", h, ok, r.Env)
 	}
 	restored(t, e, nil, []string{"W"}, nil, 128)
@@ -803,8 +798,8 @@ func TestOversizeRunsAlone(t *testing.T) {
 	x.ExitCode(0)
 	r := e.WaitStarted("O")
 	h := e.WaitHold("O", startWait)
-	if r.Env["CORESLOT_GRANTED_MEM"] != "2048" || h.NeedMiB != 2048 {
-		t.Errorf("command environment %v; hold need %d MiB", r.Env, h.NeedMiB)
+	if h.NeedMiB != 2048 {
+		t.Errorf("hold need %d MiB", h.NeedMiB)
 	}
 	checkDescriptors(t, e, r, h.Name)
 	if got := e.Status().Mem.ReservedMiB; got != 2048 {
@@ -844,7 +839,7 @@ func TestFullDirectoryFailsOpen(t *testing.T) {
 	f := e.Run("F", "--mem", "256M")
 	r := e.WaitStarted("F")
 	h := e.WaitHold("F", startWait)
-	if r.Env["CORESLOT_GRANTED_MEM"] != "256" || r.Env["CORESLOT_UNBUDGETED"] == "" ||
+	if r.Env["CORESLOT_UNBUDGETED"] == "" ||
 		r.Env["CORESLOT_UNBUDGETED"] == "format" || r.Env["CORESLOT_HOLD"] == "" {
 		t.Errorf("command environment %v", r.Env)
 	}

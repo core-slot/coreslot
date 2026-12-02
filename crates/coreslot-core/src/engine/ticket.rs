@@ -515,13 +515,15 @@ impl<'e> Ticket<'e> {
         }
     }
 
-    /// Sets the ticket's mtime to now through its lock (PROTOCOL.md section 10.2), and notes a
-    /// gap since the last refresh above the stall time on either clock.
+    /// Sets the ticket's mtime through its lock to the wall clock `clock` read (PROTOCOL.md
+    /// section 10.2), as the reference client does, and notes a gap since the last refresh above
+    /// the stall time on either clock.
     fn refresh(&mut self, clock: Clock) -> Result<(), Refusal> {
         if let Some(lock) = &self.lock {
             let queue = self.engine.store().path().join(Entry::Queue.row().name);
             let path = queue.join(self.name.format());
-            touch(lock.as_fd()).map_err(|e| Refusal::Strict(Op::Chtimes.at(&path, e)))?;
+            let touched = touch(lock.as_fd(), clock.wall.0);
+            touched.map_err(|e| Refusal::Strict(Op::Chtimes.at(&path, e)))?;
         }
         point("ticket.refreshed");
         let (mono, wall) = self.refreshed;
@@ -1118,7 +1120,7 @@ pub(crate) mod tests {
             &mut || at(9_000),
             WAIT,
         );
-        let queue = ok(e.snapshot(None, at(9_000))).tickets;
+        let queue = ok(e.snapshot(None, || at(9_000))).tickets;
         let labels: Vec<&[u8]> = queue.iter().map(|t| t.label.as_bytes()).collect();
         assert_eq!(
             labels,
@@ -1142,6 +1144,22 @@ pub(crate) mod tests {
         assert_eq!(generation(&e), g0, "a gap of 9 s");
         assert_eq!(waiting(step(&mut t, 20_000)), (1, WaitReason::Quiet));
         assert_eq!(generation(&e), g0 + 1, "a gap of 11 s");
+    }
+
+    /// A refresh sets the ticket's mtime to the wall clock its step read, as the reference
+    /// client does, not to the kernel's: a test that steps the wall clock reads the refresh on
+    /// the stepped clock. Mutation: touch with the kernel's time (`UTIME_NOW`).
+    #[test]
+    fn a_refresh_sets_the_mtime_to_the_steps_wall_clock() {
+        let s = Scratch::new();
+        let e = engine(&s, "");
+        let _quiet = other_hold(&e, 128, true);
+        let mut t = enqueue(&e, 128, 0);
+        assert_eq!(waiting(step(&mut t, 1_000)), (1, WaitReason::Quiet));
+        let path = s.state().join("queue").join(t.name.format());
+        let mtime = std::fs::metadata(path).unwrap().modified().unwrap();
+        let since = mtime.duration_since(std::time::UNIX_EPOCH).unwrap();
+        assert_eq!(since.as_nanos(), u128::try_from(at(1_000).wall.0).unwrap());
     }
 
     /// A ticket ahead that died, or left `queue/`, with no `gen` bump is passed over at the

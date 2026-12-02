@@ -237,12 +237,13 @@ pub fn try_lock_exclusive(fd: BorrowedFd<'_>) -> io::Result<bool> {
     }
 }
 
-/// Sets the file's access and modification times to the current time through its descriptor
-/// (`futimens` with `UTIME_NOW`, as `futimens(fd, NULL)` does).
-pub fn touch(fd: BorrowedFd<'_>) -> io::Result<()> {
+/// Sets the file's access and modification times to `at_ns`, nanoseconds since the epoch,
+/// through its descriptor (`futimens`).
+pub fn touch(fd: BorrowedFd<'_>, at_ns: i64) -> io::Result<()> {
+    const NS: i64 = 1_000_000_000;
     let now = rfs::Timespec {
-        tv_sec: 0,
-        tv_nsec: rfs::UTIME_NOW,
+        tv_sec: at_ns.div_euclid(NS),
+        tv_nsec: at_ns.rem_euclid(NS),
     };
     let times = rfs::Timestamps {
         last_access: now,
@@ -479,15 +480,13 @@ mod tests {
     }
 
     #[test]
-    fn touch_moves_the_mtime_to_now() {
+    fn touch_sets_the_mtime_it_is_given() {
         let s = Scratch::new();
         let f = open(&s.dir(), "t", CREATE).unwrap();
-        let hour_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
-        f.set_modified(hour_ago).unwrap();
-        let before = s.dir().stat_at(OsStr::new("t")).unwrap().mtime_ns;
-        touch(f.as_fd()).unwrap();
-        let after = s.dir().stat_at(OsStr::new("t")).unwrap().mtime_ns;
-        assert!(after - before > 3_000_000_000_000, "{before} -> {after}");
+        for at in [1_791_720_600_123_456_789, 1_000_000_000] {
+            touch(f.as_fd(), at).unwrap();
+            assert_eq!(s.dir().stat_at(OsStr::new("t")).unwrap().mtime_ns, at);
+        }
     }
 
     #[test]

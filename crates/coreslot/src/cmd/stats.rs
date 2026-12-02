@@ -6,7 +6,7 @@ use coreslot_core::errors::StateError;
 use coreslot_core::needs::{self, Needs};
 use coreslot_core::runstats::{self, LabelStats};
 use coreslot_core::spec::{Label, Untrusted, WallNs, format_mib, need_text};
-use coreslot_core::state::tail::TAIL_DEFAULT_S;
+use coreslot_core::state::tail::{TAIL_DEFAULT_S, TAIL_FLOOR_S};
 use coreslot_core::store::Store;
 use coreslot_core::store::runlog::RunRecord;
 use coreslot_core::wire::escape::{escape_human, escape_json_line};
@@ -95,7 +95,7 @@ fn stats_text(stats: &[LabelStats], skipped: usize, needs: &Needs) -> String {
     }
     for s in stats {
         b.push_str(&format!("{}  {}\n", label(&s.label), count(s.runs, "run")));
-        let reserve = match runstats::window_s(s) {
+        let reserve = match runstats::window_s(s, TAIL_FLOOR_S) {
             Some(w) => format!("follows use over a {w} s window"),
             None => format!("follows use over a {TAIL_DEFAULT_S} s window (default)"),
         };

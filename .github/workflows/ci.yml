@@ -6,6 +6,15 @@ on:
     branches: [main]
   pull_request:
   workflow_dispatch:
+    inputs:
+      traces:
+        description: "The conformance traces to run, as go test's -run pattern; empty runs all"
+        required: false
+        default: ""
+      full:
+        description: "Run the conformance suite at full length, not shortened"
+        type: boolean
+        default: false
   # release.yml runs these checks on the tagged commit before it builds.
   workflow_call:
 
@@ -17,30 +26,24 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
-  # Pinned analysis tools. Bump deliberately, in a reviewed change.
-  # staticcheck is pinned to a commit, not a release: the newest release (v0.8.1, 2026-08-21)
-  # cannot read Go 1.27 export data ("export data version 5 is greater than maximum supported
-  # version 4") and fails on every package under the "stable" cell. This commit (2026-10-09,
-  # "Use latest Go 1.27 release in CI") is the first that works. Move back to a release tag
-  # once one newer than v0.8.1 exists.
-  STATICCHECK_VERSION: 452d5bb86b45416c35891262f6a11dbd6a970117 # honnef.co/go/tools
-  GOVULNCHECK_VERSION: v1.8.0 # golang.org/x/vuln, released 2026-09-08
+  # Pinned tools. Bump deliberately, in a reviewed change.
   GO_LICENSES_VERSION: v2.0.1 # github.com/google/go-licenses/v2, released 2025-09-08
 
 jobs:
+  # The Go product is the tag v0.14.0; what stays of the Go tree is the conformance suite, which
+  # runs against the Rust binary built with its test hooks. The job keeps the name and matrix of the
+  # Go test jobs it replaced, which branch protection requires by name.
   test:
     name: ${{ matrix.os }} / go ${{ matrix.go }}
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 30
+    timeout-minutes: 40
     permissions:
       contents: read
     strategy:
       fail-fast: false
       matrix:
         os: [macos-latest, ubuntu-24.04, ubuntu-24.04-arm]
-        # "1.26" is go.mod's minimum; "stable" is the latest release (1.27 as of
-        # 2026-10). With check-latest, setup-go resolves "1.26" to the newest 1.26
-        # patch release instead of whatever the runner image has cached.
+        # "1.26" is go.mod's minimum; "stable" is the latest release.
         go: ["1.26", stable]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -54,115 +57,29 @@ jobs:
         with:
           python-version: "3.11"
 
-      - name: Install analysis tools
+      - name: Toolchain from rust-toolchain.toml
         run: |
-          go install "honnef.co/go/tools/cmd/staticcheck@${STATICCHECK_VERSION}"
-          go install "golang.org/x/vuln/cmd/govulncheck@${GOVULNCHECK_VERSION}"
-
-      - name: gofmt
-        run: |
-          unformatted="$(gofmt -l .)"
-          if [ -n "$unformatted" ]; then
-            echo "::error::gofmt would change these files:"
-            echo "$unformatted"
-            exit 1
-          fi
-
-      - name: go mod tidy leaves no diff
-        run: |
-          go mod tidy
-          git diff --exit-code -- go.mod go.sum
+          rustup toolchain install
+          rustup show active-toolchain
 
       - name: go vet
+        run: go vet -tags coreslot_testhooks ./conformance/...
+
+      - name: The hook build of the Rust binary
+        run: cargo build --locked -p coreslot --features testhooks
+
+      - name: The conformance suite against it, shortened unless a manual run asks for full length
+        env:
+          # A manual run may name the traces to run, as go test's -run pattern; empty runs all.
+          TRACES: ${{ inputs.traces }}
+          SHORT: ${{ inputs.full && '-short=false' || '-short' }}
         run: |
-          go vet ./...
-          go vet -tags coreslot_testhooks ./...
-          go vet -tags coreslot_bench ./bench/...
-
-      - name: staticcheck
-        run: |
-          staticcheck ./...
-          staticcheck -tags coreslot_testhooks ./...
-          staticcheck -tags coreslot_bench ./bench/...
-
-      - name: govulncheck
-        run: govulncheck ./...
-
-      - name: go test -race
-        # cmd/coreslot and conformance each take close to ten minutes on a hosted macOS runner, go
-        # test's default per-package limit, so they get twenty.
-        run: go test -race -timeout 20m ./...
-
-      - name: Tests that need the test hooks (conformance and the rest)
-        # Only the tests that exist with the coreslot_testhooks tag alone: `go test -race ./...`
-        # above ran every other one, so they do not run twice. They are discovered, not listed,
-        # so a new one needs no workflow change; finding none fails the step. All of
-        # ./conformance/ is in that set.
-        shell: bash
-        run: |
-          plain_pkgs="$(go list ./...)"
-          found=0
-          for pkg in $(go list -tags coreslot_testhooks ./...); do
-            tagged="$(go test -tags coreslot_testhooks -list . "$pkg")"
-            plain=""
-            if grep -qx "$pkg" <<<"$plain_pkgs"; then
-              plain="$(go test -list . "$pkg")"
-            fi
-            only="$(comm -13 <(grep -E '^(Test|Fuzz|Example)' <<<"$plain" | sort || true) \
-              <(grep -E '^(Test|Fuzz|Example)' <<<"$tagged" | sort || true))"
-            [ -n "$only" ] || continue
-            found=$((found + $(wc -l <<<"$only")))
-            echo "::group::$pkg"
-            go test -tags coreslot_testhooks -race -short -timeout 20m -run "^($(paste -sd'|' - <<<"$only"))\$" "$pkg"
-            echo "::endgroup::"
-          done
-          if [ "$found" -eq 0 ]; then
-            echo "::error::no test needing the test hooks was discovered"
-            exit 1
-          fi
+          CORESLOT_BIN="$PWD/target/debug/coreslot" \
+            go test -tags coreslot_testhooks "$SHORT" -timeout 30m -run "$TRACES" ./conformance/
 
       - name: Claude Code hook
         working-directory: integrations/claude-code
         run: python3 -m unittest
-
-      - name: Fuzz targets (30 s each)
-        # Fuzzing runs once, on ubuntu-24.04 with the latest Go; the other cells only run the seed corpus via go test.
-        if: matrix.os == 'ubuntu-24.04' && matrix.go == 'stable'
-        run: |
-          # Every Fuzz function in every package, discovered rather than listed,
-          # so a new target is run without editing this file. -fuzz accepts one
-          # target per invocation. A failing `go test -list` (build error) fails the step;
-          # only grep's "no match" (status 1, a package without fuzz targets) is tolerated.
-          found=0
-          for pkg in $(go list ./...); do
-            listing="$(go test -list '^Fuzz' "$pkg")"
-            targets="$(printf '%s\n' "$listing" | grep '^Fuzz' || [ $? -eq 1 ])"
-            for target in $targets; do
-              found=$((found + 1))
-              echo "::group::fuzz $pkg $target"
-              go test -run '^$' -fuzz "^${target}\$" -fuzztime 30s "$pkg"
-              echo "::endgroup::"
-            done
-          done
-          if [ "$found" -eq 0 ]; then
-            echo "::error::no fuzz targets discovered"
-            exit 1
-          fi
-
-      - name: Upload fuzz failure inputs
-        if: failure() && matrix.os == 'ubuntu-24.04' && matrix.go == 'stable'
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: fuzz-failures
-          path: "**/testdata/fuzz/**"
-          if-no-files-found: ignore
-
-      - name: Windows cross-build
-        run: GOOS=windows go build ./...
-
-      - name: Home directory comes from the passwd database, not $HOME (cgo off)
-        if: runner.os == 'macOS'
-        run: CGO_ENABLED=0 go test ./internal/config/ -run TestHomeIgnoresHOME
 
   # The release archives build, and the Linux binary from them runs: the same GoReleaser
   # configuration and version the release workflow uses, without publishing anything.

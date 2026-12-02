@@ -58,10 +58,10 @@ pub fn run(opts: &StatusOpts, io: &mut Io) -> ExitStatus {
         Ok(e) => e,
         Err(s) => return s,
     };
-    let (now, mut sampler) = (RealClock.now(), Sampler::new());
+    let (clock, mut sampler) = (|| RealClock.now(), Sampler::new());
     let read = match &engine {
-        Some(e) => (e.snapshot(Some(&mut sampler), now)).map(|s| (s, e.paths().clone())),
-        None => config::paths().map(|p| (unread(&p, now), p)),
+        Some(e) => (e.snapshot(Some(&mut sampler), clock)).map(|s| (s, e.paths().clone())),
+        None => config::paths().map(|p| (unread(&p, clock()), p)),
     };
     let (snap, paths) = match read {
         Ok(read) => read,
