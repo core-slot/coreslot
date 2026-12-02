@@ -38,7 +38,7 @@ fn dispatch(command: Command, io: &mut Io) -> ExitStatus {
             return io.out(text).map_or_else(|s| s, |()| ExitStatus::Ok);
         }
         Command::Run(_) => "run",
-        Command::Status(_) => "status",
+        Command::Status(opts) => return cmd::status::run(&opts, io),
         Command::Cancel(_) => "cancel",
         Command::Start(_) => "start",
         Command::Move(_) => "move",
@@ -82,6 +82,6 @@ mod tests {
         => 64 |  | usage: coreslot <command> [arguments]
         run --refusal-code 70 -- true => 64 |  | coreslot: invalid option '--refusal-code'
         run --noESC[31m -- true => 64 |  | coreslot: invalid option '--no\\x1b[31m'
-        status => 70 |  | coreslot: status: this command is not built yet
+        doctor => 70 |  | coreslot: doctor: this command is not built yet
     ";
 }
