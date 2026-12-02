@@ -131,6 +131,7 @@ pub(crate) fn observer(n: u32, need: u64, typical_s: u64) -> Observer {
             restart: false,
             real_memory: false,
             typical_s,
+            arrival: None,
         },
         forced: false,
         confirm: Confirm::NotChecked,

@@ -86,6 +86,7 @@ pub fn observer_for(
         restart: ticket.restart,
         real_memory: false,
         typical_s: 0,
+        arrival: None,
     };
     let mut starts = snap.start_requests.iter();
     let forced = starts.any(|s| s.id == id && s.requested_ns.is_some());
@@ -491,6 +492,7 @@ mod tests {
             restart,
             real_memory,
             typical_s,
+            arrival: None,
         }
     }
 
@@ -719,7 +721,7 @@ observe mode switched by hand until switched back, the configuration says enforc
         let (clock, mut sampler) = (RealClock, Sampler::new());
         let took = |t0: Instant, ms: std::ops::Range<u128>| ms.contains(&t0.elapsed().as_millis());
         let ms = Duration::from_millis;
-        let ticket = e.enqueue(&request(1, false, false), clock.now(), CANCEL_WAIT);
+        let ticket = e.enqueue(&request(1, false, false), &mut || clock.now(), CANCEL_WAIT);
         let (mut ticket, snap) = (ticket.ok().unwrap(), e.snapshot(None, clock.now()));
         let id = snap.ok().unwrap().tickets[0].name.id;
         let t0 = Instant::now();

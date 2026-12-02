@@ -125,8 +125,9 @@ pub(crate) mod tests {
             restart: false,
             real_memory: false,
             typical_s: 0,
+            arrival: None,
         };
-        go(e.enqueue(&req, at(ms), WAIT))
+        go(e.enqueue(&req, &mut || at(ms), WAIT))
     }
 
     /// The queue as the election reads it: each ticket's label and id, in effective order.

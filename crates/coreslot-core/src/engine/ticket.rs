@@ -85,18 +85,20 @@ pub enum Step<'e> {
 
 impl Engine {
     /// Publishes a ticket for `req` (PROTOCOL.md section 10.1): in the section, entered within
-    /// `bound`, it reconciles when that is due, publishes the ticket arriving at `clock`'s wall
-    /// time and keeps its lock, and bumps `gen`. A section held for the whole bound refuses, and
-    /// so does another format, having published nothing.
+    /// `bound`, it reconciles when that is due, reads `clock`, publishes the ticket arriving at
+    /// `req`'s first arrival or else at the wall time read there, keeps its lock, and bumps `gen`.
+    /// A section held for the whole bound refuses, and so does another format, having published
+    /// nothing.
     pub fn enqueue(
         &self,
         req: &Request,
-        clock: Clock,
+        clock: &mut dyn FnMut() -> Clock,
         bound: Duration,
     ) -> Result<Ticket<'_>, Refusal> {
         let sec = self.store().enter(bound)?;
         sec.reconcile().map_err(Refusal::Strict)?;
-        let arrival = WallNs(clock.wall.0.max(0));
+        let clock = clock();
+        let arrival = WallNs(req.arrival.unwrap_or(clock.wall).0.max(0));
         let body = Body {
             label: req.label.clone(),
             need: req.need,
@@ -586,11 +588,12 @@ pub(crate) mod tests {
             restart: false,
             real_memory: false,
             typical_s: 0,
+            arrival: None,
         }
     }
 
     pub(crate) fn enqueue(e: &Engine, need: u64, ms: u64) -> Ticket<'_> {
-        match e.enqueue(&request(need), at(ms), WAIT) {
+        match e.enqueue(&request(need), &mut || at(ms), WAIT) {
             Ok(t) => t,
             Err(r) => panic!("{}", r.text()),
         }
@@ -860,7 +863,7 @@ pub(crate) mod tests {
             typical_s: 5,
             ..request(128)
         };
-        let Ok(mut w) = e.enqueue(&req, at(0), WAIT) else {
+        let Ok(mut w) = e.enqueue(&req, &mut || at(0), WAIT) else {
             panic!("not enqueued");
         };
         for ms in (0..=8).map(|s| s * 1_000) {
@@ -915,10 +918,55 @@ pub(crate) mod tests {
         let sec = entered(e.store().enter(WAIT));
         assert_eq!(waiting(step(&mut t, 0)), (1, WaitReason::SectionBusy));
         let bound = Duration::from_millis(300);
-        let r = e.enqueue(&request(128), at(0), bound);
+        let r = e.enqueue(&request(128), &mut || at(0), bound);
         assert!(matches!(r, Err(Refusal::SectionHeld)));
         drop(sec);
         assert_eq!(names(&e, Entry::Queue).len(), 1);
+    }
+
+    /// A ticket arrives at the wall clock read inside the section: A, whose caller read the clock
+    /// first, waits for the section while B enters, reads the clock and publishes; A sorts
+    /// behind B. A restart's first arrival keeps its place ahead of both. Mutations: read the
+    /// clock before entering, and A sorts ahead; ignore the first arrival, and it sorts last.
+    #[test]
+    fn a_ticket_that_entered_second_sorts_behind() {
+        let s = Scratch::new();
+        let e = engine(&s, "");
+        let reads = std::sync::atomic::AtomicU64::new(1);
+        let tick = || at(reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst) * 1_000);
+        let sec = entered(e.store().enter(WAIT));
+        let a = std::thread::scope(|sc| {
+            let a = sc.spawn(|| e.enqueue(&request(1), &mut || tick(), WAIT).map(|t| t.name));
+            std::thread::sleep(Duration::from_millis(200));
+            let (label, need) = (Label::new(b"b".to_vec()).unwrap(), Mib(1));
+            let (created_ns, restart) = (tick().wall, false);
+            let b = Body {
+                label,
+                need,
+                created_ns,
+                restart,
+            };
+            let _b = ok(e.store().publish_ticket(&b, order_key(b.created_ns)));
+            drop(sec);
+            a.join().unwrap().unwrap_or_else(|r| panic!("{}", r.text()))
+        });
+        let first = Some(at(0).wall);
+        let _c = e.enqueue(
+            &Request {
+                arrival: first,
+                ..request(1)
+            },
+            &mut || at(9_000),
+            WAIT,
+        );
+        let queue = ok(e.snapshot(None, at(9_000))).tickets;
+        let labels: Vec<&[u8]> = queue.iter().map(|t| t.label.as_bytes()).collect();
+        assert_eq!(
+            labels,
+            [&b"build x/y"[..], b"b", b"build x/y"],
+            "A {}",
+            a.format()
+        );
     }
 
     /// A waiter whose refresh comes more than 10 s after the last bumps `gen` once, so that every
