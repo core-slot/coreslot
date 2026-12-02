@@ -4,8 +4,9 @@
 
 use std::time::Duration;
 
+use crate::engine::report::measured;
 use crate::spec::{Mib, WallNs, cold_start_mib};
-use crate::state::{fresh, room_of};
+use crate::state::room_of;
 use crate::store::holds::LiveHold;
 use crate::wire::bodies::Hold;
 
@@ -25,7 +26,7 @@ pub fn reserve(hold: &LiveHold, now: WallNs, total: Mib) -> Mib {
 /// the holder's own `sampled_ns` and `child_exited`, which only the holder or a writer of the
 /// state directory can move, and either can already write any `need`.
 fn reserved(b: &Hold, now: WallNs) -> Mib {
-    if !b.child_exited && fresh(b.sampled_ns, now) {
+    if measured(b, now) {
         return b.need;
     }
     b.need.max(b.asked)

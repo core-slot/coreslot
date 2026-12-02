@@ -11,7 +11,6 @@ use std::os::unix::ffi::OsStrExt;
 use std::time::Duration;
 
 use coreslot_sys::fs::{OpenHow, try_lock_exclusive};
-use coreslot_sys::host::{host_clock_ns, mono_ns};
 
 use crate::config::{self, Mode};
 use crate::engine::Engine;
@@ -20,9 +19,7 @@ use crate::engine::gate::{GateReason, calm_left};
 use crate::engine::reserve::{expected_wait, left_s, reserve, room};
 use crate::errors::StateError;
 use crate::memsample::Sampler;
-use crate::spec::{
-    HoldName, HostNs, Mib, MonoNs, Pid, ProcRoot, TicketId, Untrusted, WallNs, format_mib,
-};
+use crate::spec::{HoldName, HostNs, Mib, Pid, ProcRoot, TicketId, Untrusted, WallNs, format_mib};
 use crate::state::{fresh, room_of};
 use crate::store::degraded::DegradedRecord;
 use crate::store::format::FormatState;
@@ -32,15 +29,15 @@ use crate::store::layout::Entry;
 use crate::store::policy::{FILE_MODE, Stray, unusable};
 use crate::store::side::hold_id;
 use crate::store::{Ignored, Store};
-use crate::watch::{Level, RunningHold};
+use crate::watch::{Level, stop_preview};
 use crate::wire::admitlock::AdmitLock;
 use crate::wire::bodies::{Hold, Ticket};
 use crate::wire::files::Cancel;
 use crate::wire::names::TicketName;
 use crate::wire::strict::MAX_BODY_BYTES;
 
-/// The state directory as one read outside the section saw it, at `now`, read after everything
-/// else. It can be momentarily inconsistent.
+/// The state directory as one read outside the section saw it, judged at `now`. It can be
+/// momentarily inconsistent.
 pub struct Snapshot {
     pub format: FormatState,
     pub r#gen: Gen,
@@ -244,22 +241,6 @@ pub fn stoppable(b: &Hold, owner_exited: Option<bool>) -> bool {
     b.victim && !b.child_exited && owner_exited == Some(false)
 }
 
-/// The hold a stop round would list first (PROTOCOL.md section 23.5) among `jobs`, a sample's
-/// running holds: a victim, newest arrival first, never the oldest job, and a learned one unless
-/// `floor`, whose round takes the learning ones after the learned. It records nothing, and it does
-/// not apply a red round's keep of a nearly finished hold.
-pub fn next_victim(jobs: &[RunningHold], floor: bool) -> Option<HoldName> {
-    let mut newest: Vec<_> = jobs
-        .iter()
-        .map(|h| ((h.arrival_ns, h.name.format().unwrap_or_default()), h))
-        .collect();
-    newest.sort_by(|a, b| b.0.cmp(&a.0));
-    newest.pop(); // never the oldest
-    let first = |learned| newest.iter().find(|n| n.1.victim && n.1.learned == learned);
-    let first = first(true).or_else(|| first(false).filter(|_| floor));
-    first.map(|n| n.1.name.clone())
-}
-
 /// The hold `h` as shown at `now` on a machine of `total`, with its owner's state and its marks
 /// (quiet, do not stop).
 fn hold_view(
@@ -317,12 +298,12 @@ const READ: OpenHow = OpenHow {
 };
 
 impl Engine {
-    /// The state directory, read outside the admission section so that it works while another
-    /// client holds the section, and changing nothing: it creates no file and takes no lock but a
-    /// probe's, released at once. The clock is read after the reads it judges. Only a directory
-    /// that cannot be read is an error; a malformed `FORMAT`, an invalid configuration and
-    /// malformed or stray entries are reported in the snapshot.
-    pub fn snapshot(&self, sampler: &mut Sampler) -> Result<Snapshot, StateError> {
+    /// The state directory at `now`, read outside the admission section so that it works while
+    /// another client holds the section, and changing nothing: it creates no file and takes no
+    /// lock but a probe's, released at once. It reads no clock: a sample written after `now` reads
+    /// as not fresh. Only a directory that cannot be read is an error; a malformed `FORMAT`, an
+    /// invalid configuration and malformed or stray entries are reported in the snapshot.
+    pub fn snapshot(&self, sampler: &mut Sampler, now: Clock) -> Result<Snapshot, StateError> {
         let st = self.store();
         let (format, r#gen) = (st.read_format(), st.r#gen()?);
         let cfg = self.config();
@@ -346,11 +327,6 @@ impl Engine {
         let section = section_info(st)?;
         let degraded = st.degraded()?;
         let over = st.watch_mode();
-        let now = Clock {
-            wall: st.now_ns(),
-            mono: MonoNs(mono_ns()),
-            host: HostNs(host_clock_ns()),
-        };
 
         let reading = cfg
             .as_ref()
@@ -427,6 +403,13 @@ impl Engine {
             let name = h.name.format();
             h.body.as_ref().is_some_and(|b| b.victim) && name.is_some_and(|n| d.stop.contains(&n))
         };
+        // The sample's host clock carried to now by its age (PROTOCOL.md section 7.11).
+        let age = now.wall.0.saturating_sub(watch.sampled_ns.0);
+        let host_now = watch
+            .sample
+            .as_ref()
+            .map_or(0, |s| s.wall_ns.0)
+            .saturating_add_signed(age);
         let configured = match (&cfg, over) {
             (Ok(_), Some(_)) => config::read(self.paths()).ok().map(|c| c.mode),
             _ => None,
@@ -440,8 +423,8 @@ impl Engine {
             configured,
             enforce_round_live: !d.observed && live.iter().any(listed),
             next_victim: fresh
-                .then(|| next_victim(&watch.holds, d.level == Level::Floor))
-                .flatten(),
+                .then(|| stop_preview(d, &watch.holds, Mib(1), HostNs(host_now)))
+                .and_then(|stop| stop.into_iter().next()),
             learning: watch.holds.iter().filter(|h| fresh && !h.learned).count(),
         };
         Ok(Snapshot {
@@ -563,7 +546,6 @@ mod tests {
     use super::*;
     use crate::engine::reserve::tests::{TOTAL, hold, torn};
     use crate::engine::tests::paths_in;
-    use crate::spec::Label;
     use crate::store::policy::tests::{Scratch, ok};
     use crate::store::section::tests::{WAIT, alone, entered};
 
@@ -682,69 +664,6 @@ mod tests {
         }
     }
 
-    fn job(seq: u32, arrival: i64, victim: bool, learned: bool) -> RunningHold {
-        let label = Label::new(Vec::new()).unwrap();
-        let name = HoldName::new(WallNs(1), Pid::new(1).unwrap(), seq, &label).unwrap();
-        let zero = crate::spec::Ns(0);
-        RunningHold {
-            name,
-            arrival_ns: WallNs(arrival),
-            footprint: Mib(256),
-            d_user_ns: zero,
-            d_sys_ns: zero,
-            d_page_wait_ns: zero,
-            normal_share: 0.0,
-            learned,
-            victim,
-            cpu_ns: zero,
-            typical_cpu_s: 0.0,
-            typical_s: 0,
-            stall_ewma: 0.0,
-        }
-    }
-
-    fn seq(v: Option<HoldName>) -> Option<u32> {
-        v.map(|n| n.seq)
-    }
-
-    // The next victim is the newest victim but never the oldest job, a learned one unless the
-    // round is the floor's, which falls back to a learning one. Mutation: keep the oldest job,
-    // and the row "only the oldest is a victim" turns red.
-    #[test]
-    fn next_victim_table() {
-        let three = |v: [bool; 3], l: [bool; 3]| {
-            (0..3)
-                .map(|i| job(i, i64::from(i), v[i as usize], l[i as usize]))
-                .collect::<Vec<_>>()
-        };
-        let (all, none) = ([true; 3], [false; 3]);
-        for (name, jobs, floor, want) in [
-            ("newest first", three(all, all), false, Some(2)),
-            (
-                "only the oldest is a victim",
-                three([true, false, false], all),
-                false,
-                None,
-            ),
-            (
-                "learned before newer learning",
-                three(all, [false, true, false]),
-                false,
-                Some(1),
-            ),
-            ("no learned victim", three(all, none), false, None),
-            (
-                "the floor takes a learning one",
-                three(all, none),
-                true,
-                Some(2),
-            ),
-            ("no job", Vec::new(), true, None),
-        ] {
-            assert_eq!(seq(next_victim(&jobs, floor)), want, "{name}");
-        }
-    }
-
     // A torn hold is shown from its name and reserves the cold start need; a parsed one that
     // follows shows the need it asked beside what it reserves, and its idle mark only while
     // measured. Mutation: show the idle mark of a hold not measured, and the second check turns
@@ -799,7 +718,12 @@ mod tests {
         ok(sec.write_order(&tickets[0].0.id, 5));
         drop(tickets.remove(2).1); // the ticket of key 15 is dead
         drop(sec);
-        let snap = ok(e.snapshot(&mut Sampler::new()));
+        let clock = Clock {
+            wall: st.now_ns(),
+            mono: crate::spec::MonoNs(0),
+            host: HostNs(0),
+        };
+        let snap = ok(e.snapshot(&mut Sampler::new(), clock));
         let starts: Vec<i64> = snap.holds.iter().map(|h| h.start_ns.0 - now.0).collect();
         assert_eq!(starts, [0, 1, 2]);
         let stoppable: Vec<bool> = snap.holds.iter().map(|h| h.stoppable).collect();
