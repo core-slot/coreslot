@@ -9,10 +9,9 @@ use std::time::Duration;
 use coreslot_core::spec::Untrusted;
 use coreslot_core::wire::escape::escape_human;
 use coreslot_sys::event::{Event, EventLoop};
-use coreslot_sys::spawn::{
-    Child, Exit, Group, Search, SpawnError, SpawnSpec, stdin_is_foreground_terminal,
-};
+use coreslot_sys::spawn::{Child, Exit, Group, Search, SpawnError, SpawnSpec};
 
+use super::signals;
 use crate::exit::ExitStatus;
 
 /// How often a run looks for its command's end when its event loop cannot report it.
@@ -39,7 +38,8 @@ pub struct NotStarted {
 }
 
 /// Starts the command of `launch` with the environment `env` and `at3` at its descriptor 3, in a
-/// process group of its own unless stdin is the terminal whose foreground group is the run's.
+/// process group of its own unless `terminal`: stdin is the terminal whose foreground group is
+/// the run's.
 /// Every other descriptor the run inherited without close-on-exec is the command's too; the run's
 /// own are all close-on-exec. A program named without a slash is looked up in the run's `PATH`,
 /// and one found only through a relative entry is not run.
@@ -47,6 +47,7 @@ pub fn start(
     launch: &Launch<'_>,
     env: &[(OsString, OsString)],
     at3: Option<BorrowedFd<'_>>,
+    terminal: bool,
 ) -> Result<Child, NotStarted> {
     let Some((program, args)) = launch.argv.split_first() else {
         let notice = "coreslot: cannot run the command: there is none".to_owned();
@@ -57,7 +58,7 @@ pub fn start(
         raise_oom_score();
     }
     let pass: Vec<(i32, BorrowedFd<'_>)> = at3.into_iter().map(|fd| (3, fd)).collect();
-    let group = match stdin_is_foreground_terminal() {
+    let group = match terminal {
         true => Group::Callers,
         false => Group::Own,
     };
@@ -103,9 +104,10 @@ fn not_started(program: &OsStr, e: SpawnError) -> NotStarted {
 }
 
 /// Waits in `events` for `child` to end, and returns its exit code, or 128 and the signal that
-/// ended it. A signal the run receives meanwhile goes to [`relay`], and the run's timer to
-/// [`tick`]. Where the loop cannot report the command's end, the run looks for it every 100 ms.
-pub fn supervise(child: &Child, events: &mut EventLoop) -> ExitStatus {
+/// ended it. A signal the run receives meanwhile is relayed to the command, in terminal mode when
+/// `terminal`, and the run's timer goes to [`tick`]. Where the loop cannot report the command's
+/// end, the run looks for it every 100 ms.
+pub fn supervise(child: &Child, events: &mut EventLoop, terminal: bool) -> ExitStatus {
     let mut watched = events.watch_child(child.pid()).is_ok();
     loop {
         match child.try_reap() {
@@ -116,7 +118,9 @@ pub fn supervise(child: &Child, events: &mut EventLoop) -> ExitStatus {
             Err(_) => return ExitStatus::Internal,
         }
         match events.wait((!watched).then_some(POLL)) {
-            Ok(Some(Event::Signal(sig))) => relay(child, sig),
+            Ok(Some(Event::Signal(sig))) => {
+                signals::relay(child, sig, terminal);
+            }
             Ok(Some(Event::Timer)) => tick(child),
             // The exit is reported once; a reap that does not find it yet looks again.
             Ok(Some(Event::ChildExited)) => watched = false,
@@ -124,12 +128,6 @@ pub fn supervise(child: &Child, events: &mut EventLoop) -> ExitStatus {
             Err(_) => std::thread::sleep(POLL),
         }
     }
-}
-
-/// Where a signal the run receives while its command runs reaches the command. Nothing is relayed
-/// yet: the run keeps the signal, and the command goes on.
-fn relay(child: &Child, sig: i32) {
-    let _ = (child, sig);
 }
 
 /// The run's work on each period of its timer while the command runs. No timer is armed yet.

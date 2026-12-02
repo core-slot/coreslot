@@ -30,19 +30,15 @@ use coreslot_core::spec::Request;
 use coreslot_core::store::Store;
 use coreslot_sys::event::EventLoop;
 use coreslot_sys::signal::inherited;
-use coreslot_sys::spawn::shield_inherited_hold;
+use coreslot_sys::spawn::{shield_inherited_hold, stdin_is_foreground_terminal};
 
 use crate::cli::{OnTimeout, RunOpts};
 use crate::exit::{ExitStatus, Io};
 use crate::support;
 use child::Launch;
 use failopen::Outside;
+use signals::{HANDLED, SIGINT};
 use wait::Waited;
-
-/// The signals that end a wait, and later reach the command: SIGHUP, SIGINT, SIGQUIT and SIGTERM,
-/// the same numbers on macOS and Linux. One the run inherited as ignored stays ignored.
-const HANDLED: [i32; 4] = [1, 2, 3, 15];
-const SIGINT: i32 = 2;
 
 /// Runs `opts`. Its first act shields an inherited hold's descriptor, before anything can start
 /// a process. It builds the request reading what it needs of the state directory, and decides
@@ -158,7 +154,8 @@ fn run_granted(
 
 /// Starts the command of `launch` with the environment `env` and `hold` at its descriptor 3, else
 /// the inherited descriptor 3 the run kept, and returns the run's status once the command has
-/// ended: its own, or 127, 126 or 70, said, for a command that did not start.
+/// ended: its own, or 127, 126 or 70, said, for a command that did not start. A signal that
+/// arrived before the start ends the run with 128 and its number, the command not started.
 fn start_command(
     io: &mut Io,
     launch: &mut Launch<'_>,
@@ -166,8 +163,12 @@ fn start_command(
     hold: Option<BorrowedFd<'_>>,
 ) -> ExitStatus {
     hooks::point("run.before-start");
-    match child::start(launch, env, hold.or(launch.kept)) {
-        Ok(child) => child::supervise(&child, &mut launch.events),
+    if let Some(sig) = signals::pending(&mut launch.events) {
+        return ExitStatus::ChildSignal(sig);
+    }
+    let terminal = stdin_is_foreground_terminal();
+    match child::start(launch, env, hold.or(launch.kept), terminal) {
+        Ok(child) => child::supervise(&child, &mut launch.events, terminal),
         Err(e) => io.err(&e.notice).map_or_else(|s| s, |()| e.status),
     }
 }
