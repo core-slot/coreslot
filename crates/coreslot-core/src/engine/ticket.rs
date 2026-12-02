@@ -15,7 +15,7 @@ use crate::config;
 use crate::engine::Engine;
 use crate::engine::confirm::{Confirm, confirm_room};
 use crate::engine::decide::{
-    Clock, Decision, History, How, Observer, STALL_AFTER_NS, decide, reads,
+    Clock, Decision, History, How, Observer, STALL_AFTER_NS, decide, held_back, reads,
 };
 use crate::engine::errors::Refusal;
 use crate::engine::gate::{AdmissionPath, Gate, calm_left, machine_gate};
@@ -270,10 +270,10 @@ impl<'e> Ticket<'e> {
         self.close()
     }
 
-    /// The attempt in the section `sec` (PROTOCOL.md section 12.1) at `clock`: the queue read
-    /// there and, but for a forced start, the configuration, the machine and the live holds; the
-    /// decision, with the room confirmed only once it would admit where the reference client
-    /// measures; then step 7 when it admits.
+    /// The attempt in the section `sec` (PROTOCOL.md section 12.1) at `clock`: but for a forced
+    /// start, the configuration, the machine and the live holds, where steps 1c to 4 may stop it;
+    /// then the queue read there; the decision, with the room confirmed only once it would admit
+    /// where the reference client measures; then step 7 when it admits.
     fn attempt(
         &mut self,
         sec: &Section<'_>,
@@ -284,8 +284,7 @@ impl<'e> Ticket<'e> {
         let id = self.name.id;
         let cancelled = requested(self.engine.store(), Entry::Cancel, &id);
         let cancelled = cancelled.map_err(Refusal::Strict)?;
-        let snap = self.queue(clock, true, (cancelled, forced));
-        let mut snap = snap.map_err(Refusal::Strict)?;
+        let mut snap = Snapshot::queue_only(cancelled.then_some(id).into_iter().collect(), clock);
         if !forced {
             // An invalid configuration or an unknown memory is the attempt's state error.
             let reading = self
@@ -303,7 +302,13 @@ impl<'e> Ticket<'e> {
             snap.holds = live.iter().map(view).collect();
             snap.mem = Some(mem_view(&cfg, &m, &live, clock.wall));
             snap.live = live;
+            if let (false, Some(why)) = (cancelled, held_back(&snap, &self.request)) {
+                self.last = (why, None);
+                return Ok(None);
+            }
         }
+        let queue = self.queue(clock, true, (cancelled, forced));
+        snap.tickets = queue.map_err(Refusal::Strict)?.tickets;
         let watch = self.engine.store().read_watch();
         let mut obs = observer(&snap, self.name.id, &self.request, forced, Some(&watch));
         let (d, h) = decide_confirmed(&snap, &mut obs, &self.history, sampler);
@@ -828,6 +833,15 @@ pub(crate) mod tests {
         std::fs::read(e.store().path().join("watch.json")).unwrap()
     }
 
+    /// A well-formed cancel or start request's body.
+    fn request_body() -> Vec<u8> {
+        let body = Cancel {
+            requested_ns: at(0).wall,
+            requester_pid: 1,
+        };
+        body.encode().unwrap()
+    }
+
     fn names(e: &Engine, d: Entry) -> Vec<OsString> {
         ok(e.store().names(d))
     }
@@ -906,13 +920,9 @@ pub(crate) mod tests {
             let _other = other_hold(&e, 1, forced);
             let mut t = enqueue(&e, 1, 0);
             let id = t.name.id;
-            let body = Cancel {
-                requested_ns: at(0).wall,
-                requester_pid: 1,
-            };
             if forced {
-                let body = body.encode().unwrap();
-                ok(e.store().publish_request(Entry::Start, &id, &body));
+                ok(e.store()
+                    .publish_request(Entry::Start, &id, &request_body()));
             }
             let before = spacing_window(&e, 0);
             let g = admitted(step(&mut t, 0));
@@ -945,11 +955,7 @@ pub(crate) mod tests {
             let e = engine(&s, "");
             let mut t = enqueue(&e, 128, 0);
             let id = t.name.id;
-            let body = Cancel {
-                requested_ns: at(0).wall,
-                requester_pid: 1,
-            };
-            let body = body.encode().unwrap();
+            let body = request_body();
             let sec = entered(e.store().enter(WAIT));
             ok(sec.write_order(&id, 5));
             ok(sec.mark(Entry::Quiet, &id));
@@ -1218,8 +1224,8 @@ pub(crate) mod tests {
 
     /// A waiter third in the queue whose election comes round with `gen` unchanged opens `gen`
     /// and the ticket just ahead of it and nothing else, decoding no ticket; the head held back
-    /// by a quiet job lists the queue once per step, inside the section, and reads the
-    /// configuration once, as every attempt reads it afresh: it opens `gen`, `admit.lock`,
+    /// by a quiet job lists no queue, since step 1c stops it before the re-election, and reads
+    /// the configuration once, as every attempt reads it afresh: it opens `gen`, `admit.lock`,
     /// `FORMAT` and the live hold. Counts are entries opened, tickets decoded, listings of the
     /// queue and configuration reads. Mutations: list the queue on every step, and the waiter's
     /// row reddens; build the step's own snapshot besides the attempt's, and the head's does.
@@ -1241,6 +1247,89 @@ pub(crate) mod tests {
         );
         assert_eq!(counted(), [2, 0, 0, 0, 0], "the waiter's step");
         assert_eq!(waiting(step(&mut head, 250)), (1, WaitReason::Quiet));
-        assert_eq!(counted(), [4, 0, 1, 1, 0], "the head's step");
+        assert_eq!(counted(), [4, 0, 0, 1, 0], "the head's step");
+    }
+
+    /// The head held back by a room too short reads nothing the steps after it read: its step
+    /// opens `gen`, `admit.lock`, `FORMAT` and the live hold and reads the configuration, but
+    /// lists no queue and opens neither its order override nor `watch.json`. Counts as in the
+    /// test above. Mutation: read the queue and `watch.json` before steps 1c to 4, and the step
+    /// lists the queue once and opens two entries more.
+    #[test]
+    fn a_head_held_back_by_the_room_reads_no_queue_order_or_watch() {
+        use crate::store::counted;
+        let s = Scratch::new();
+        let e = engine(&s, "[memory]\nreserve = 0\n");
+        let _big = other_hold(&e, 1 << 30, false);
+        let mut head = enqueue(&e, 128, 0);
+        let sec = entered(e.store().enter(WAIT));
+        ok(sec.write_order(&head.name.id, head.name.id.order_key));
+        ok(sec.write_watch(&WatchState::default()));
+        drop(sec);
+        assert_eq!(waiting(step(&mut head, 0)), (1, WaitReason::RoomShort));
+        counted();
+        assert_eq!(waiting(step(&mut head, 250)), (1, WaitReason::RoomShort));
+        assert_eq!(counted(), [4, 0, 0, 1, 0], "the head's step");
+    }
+
+    /// The attempt's decision, without step 7, and the history it leaves, with the queue read
+    /// before steps 1c to 4 instead of after them and the watch state read whatever they find.
+    fn queue_first(t: &mut Ticket<'_>, sec: &Section<'_>, clock: Clock) -> (Decision, String) {
+        let (e, id) = (t.engine, t.name.id);
+        let cancelled = ok(requested(e.store(), Entry::Cancel, &id));
+        let mut snap = ok(t.queue(clock, true, (cancelled, false)));
+        let (cfg, m) = (ok(e.config()), ok(config::machine()));
+        let (live, quiet) = (ok(sec.live_holds()).0, ok(e.store().marks(Entry::Quiet)));
+        let view = |h: &LiveHold| {
+            let marked = hold_id(&h.name).is_some_and(|id| quiet.contains(&id));
+            hold_view(h, clock.wall, m.total, None, (marked, false))
+        };
+        snap.holds = live.iter().map(view).collect();
+        snap.mem = Some(mem_view(&cfg, &m, &live, clock.wall));
+        snap.live = live;
+        let watch = e.store().read_watch();
+        let mut obs = observer(&snap, id, &t.request, false, Some(&watch));
+        let (d, h) = decide_confirmed(&snap, &mut obs, &t.history, &mut Sampler::new());
+        (d, format!("{h:?}"))
+    }
+
+    /// On one state each, the attempt decides as `queue_first` does and leaves the same history:
+    /// at the exits of steps 1c to 4 (a quiet job, a room too short), with a cancel request
+    /// beside a room too short, with a live ticket ahead, and on an idle machine. Mutation: test
+    /// steps 1c to 4 before the cancel request, and the cancelled row waits.
+    #[test]
+    fn the_attempt_decides_as_when_it_read_the_queue_first() {
+        use WaitReason::{BehindHead, Quiet, RoomShort};
+        let (wait, big) = (|r| Decision::Wait(r, None), 1 << 30);
+        let rows = [
+            (Some((128, true)), false, false, wait(Quiet)),
+            (Some((big, false)), false, false, wait(RoomShort)),
+            (Some((big, false)), true, false, Decision::Cancelled),
+            (Some((big, true)), false, true, wait(Quiet)),
+            (Some((128, false)), false, true, wait(BehindHead)),
+            (None, false, false, Decision::Admit(How::Idle, None)),
+        ];
+        for (hold, cancel, ahead, want) in rows {
+            let s = Scratch::new();
+            let e = engine(&s, "[memory]\nreserve = 0\n");
+            let _hold = hold.map(|(need, quiet)| other_hold(&e, need, quiet));
+            let _ahead = ahead.then(|| enqueue(&e, 128, 0));
+            let mut t = enqueue(&e, 128, 0);
+            if cancel {
+                ok(e.store()
+                    .publish_request(Entry::Cancel, &t.name.id, &request_body()));
+            }
+            let sec = entered(e.store().enter(WAIT));
+            let old = queue_first(&mut t, &sec, at(0));
+            let new = match t.attempt(&sec, false, at(0), &mut Sampler::new()) {
+                Ok(Some(g)) => Decision::Admit(g.how, g.expected),
+                Ok(None) => Decision::Wait(t.last.0, t.last.1),
+                Err(Refusal::Cancelled) => Decision::Cancelled,
+                Err(r) => panic!("{}", r.text()),
+            };
+            let row = format!("hold {hold:?}, cancel {cancel}, ahead {ahead}");
+            assert_eq!(old, (want, format!("{:?}", t.history)), "{row}");
+            assert_eq!(new, want, "{row}");
+        }
     }
 }

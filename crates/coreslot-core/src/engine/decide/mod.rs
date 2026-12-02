@@ -189,16 +189,25 @@ fn elect(
     head
 }
 
+/// Steps 1c to 4 of an attempt, which read neither the tickets nor the watch state: why a quiet
+/// hold, or with a hold live a room known and too short, holds `req` back.
+pub fn held_back(snap: &Snapshot, req: &Request) -> Option<WaitReason> {
+    let mem = snap.mem.as_ref();
+    let room = mem.and_then(|m| if req.real_memory { m.real_room } else { m.room });
+    if snap.holds.iter().any(|v| v.quiet) {
+        return Some(WaitReason::Quiet);
+    }
+    let short = room.is_some_and(|room| !snap.live.is_empty() && over(req.need.0, room));
+    short.then_some(WaitReason::RoomShort)
+}
+
 /// Steps 1c to 6a of an admission attempt on `snap`.
 fn attempt(snap: &Snapshot, me: &Observer, ahead: &[TicketView], h: &mut History) -> Decision {
     let (req, idle) = (&me.request, snap.live.is_empty());
     let mem = snap.mem.as_ref();
     let room = mem.and_then(|m| if req.real_memory { m.real_room } else { m.room });
-    if snap.holds.iter().any(|v| v.quiet) {
-        return Decision::Wait(WaitReason::Quiet, None);
-    }
-    if room.is_some_and(|room| !idle && over(req.need.0, room)) {
-        return Decision::Wait(WaitReason::RoomShort, None);
+    if let Some(why) = held_back(snap, req) {
+        return Decision::Wait(why, None);
     }
     let mut how = match (idle, req.real_memory) {
         (true, _) => How::Idle,
