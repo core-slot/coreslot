@@ -80,6 +80,15 @@ jobs:
           rustup target add "$TARGET"
       - name: cargo build --release
         run: cargo build --release --locked --target "$TARGET"
+      - name: The release binary holds no test hook
+        # CI checks its own build of the same code; this checks the binary that is published.
+        shell: bash
+        run: |
+          text="$(strings -a "target/$TARGET/release/coreslot")"
+          if grep -q CORESLOT_TESTHOOK <<<"$text"; then
+            echo "::error::the release binary contains CORESLOT_TESTHOOK"
+            exit 1
+          fi
       - name: The binary runs and names the crate version and the protocol format
         run: |
           version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')
