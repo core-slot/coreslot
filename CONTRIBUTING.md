@@ -20,11 +20,11 @@ of the repository is. No contributor agreement or sign-off line is needed.
 
 ## AI-assisted contributions
 
-You may use a coding assistant. In the pull request, say which parts a tool wrote, and confirm that
-you ran the checks under [Test](#test) and read every changed line. Its tests follow the mutation
-rule below like any others. A pull request whose author cannot explain its own code when asked is
-closed. Write issues and review comments yourself, or check them before you post; do not paste a
-model's output unread.
+You may use a coding assistant. Say in the pull request, not in commit messages, which parts a tool
+wrote, and confirm that you ran the checks under [Test](#test) and read every changed line. Tests a
+tool wrote follow the mutation rule below like any others. A pull request whose author cannot
+explain its own code when asked is closed. Write issues and review comments yourself, or check them
+before you post; do not paste a model's output unread.
 
 ## Ground rules
 
