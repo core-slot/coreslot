@@ -16,3 +16,4 @@ agg --font-size 16 docs/demo/demo.cast docs/demo/demo.gif
 
 Commit `demo.gif` and put it under the README's first code block. A `.cast` file can also be
 uploaded to asciinema.org and linked instead of a GIF.
+
