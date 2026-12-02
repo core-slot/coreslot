@@ -198,7 +198,7 @@ jobs:
           # A tag with a pre-release part (v0.2.0-rc.1) is a pre-release, as SemVer has it.
           prerelease=()
           case "$GITHUB_REF_NAME" in *-*) prerelease=(--prerelease) ;; esac
-          notes="Changes: see CHANGELOG.md. Verify an archive with \`shasum -a 256 -c checksums.txt --ignore-missing\` and its provenance with \`gh attestation verify <archive> --repo $GITHUB_REPOSITORY\`"
+          notes="Changes: see CHANGELOG.md. Verify an archive with \`shasum -a 256 -c checksums.txt --ignore-missing\` and its provenance with \`gh attestation verify <archive> --repo $GITHUB_REPOSITORY --signer-workflow $GITHUB_REPOSITORY/.github/workflows/release.yml --source-ref $GITHUB_REF\`"
           gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag \
             "${prerelease[@]}" --title "coreslot ${GITHUB_REF_NAME#v}" \
             --notes "$notes." \
