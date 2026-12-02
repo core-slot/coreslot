@@ -138,7 +138,7 @@ fn other_seq(id: &str) -> String {
 /// `quiet` and `no-stop` mark a waiting ticket and a live hold by their ids, each in its own
 /// directory, and a second mark says so; `--off`, before or after the id, removes it, and an
 /// `--off` with nothing to remove is refused; an id of nothing live is refused and marks
-/// nothing. Mutation: `no-stop` sets the quiet mark (`MarkKind::Quiet`), and its rows find
+/// nothing, and `--off` with the id of the ticket a hold's run was admitted from unmarks it. Mutation: `no-stop` sets the quiet mark (`MarkKind::Quiet`), and its rows find
 /// nothing in `nostop/`.
 #[test]
 fn a_mark_is_set_on_a_live_job_and_removed() {
@@ -187,6 +187,9 @@ fn a_mark_is_set_on_a_live_job_and_removed() {
              or removed)"
         );
         assert_eq!(coreslot(&s.state(), &[verb, &gone]), dead);
+        // `gone` is also the id of the ticket `h`'s run was admitted from: `--off` follows it.
+        assert_eq!(coreslot(&s.state(), &[verb, &h]), said("0", &line(set, &h)));
+        assert_eq!(coreslot(&s.state(), &[verb, "--off", &gone]), off(&gone));
         assert_eq!(names(&store, e), [] as [String; 0]);
     }
     let bad = coreslot(&s.state(), &["no-stop", "not-an-id"]);
@@ -223,11 +226,15 @@ fn watch_sets_and_removes_the_override() {
         let file = s.state().join("watch-mode").exists();
         assert_eq!(file, mode.is_some(), "{to}");
     }
-    let bad = coreslot(&s.state(), &["watch", "off"]);
-    assert!(
-        bad.starts_with("64 |  | coreslot: watch takes observe"),
-        "{bad}"
-    );
+    for args in [
+        &["watch"][..],
+        &["watch", "off"],
+        &["watch", "observe", "enforce"],
+    ] {
+        let bad = coreslot(&s.state(), args);
+        let head = "64 |  | coreslot: watch takes observe, enforce or config/usage: coreslot watch";
+        assert!(bad.starts_with(head), "{bad}");
+    }
 }
 
 /// On a machine where nothing has run each command refuses with its own line and creates
@@ -298,6 +305,7 @@ fn each_command_refuses_a_fresh_machine_a_held_section_and_another_format() {
         );
         assert_eq!(coreslot(&s.state(), args), want);
     }
+    assert_eq!(s.trim_json(), "");
 }
 
 /// Runs `trim` with `args` and, once `trim.json` holds `entry` for the hold `id`, answers as the
@@ -310,6 +318,15 @@ fn answered(
     lock: &HoldLock,
     (l, start, need, extra): (&str, i64, u64, &str),
 ) -> String {
+    let child = requested(s, args, (id, entry));
+    lock.rewrite(&s.store(), &body(l, start, need, extra))
+        .ok()
+        .unwrap();
+    output(child)
+}
+
+/// Starts `trim` with `args` and waits, up to 10 s, until `trim.json` holds `entry` for `id`.
+fn requested(s: &Scratch, args: &[&str], (id, entry): (&str, &str)) -> Child {
     let child = spawn(&s.state(), args);
     let want = format!(r#""{id}":{entry}"#);
     let deadline = Instant::now() + 10 * SECOND;
@@ -321,18 +338,18 @@ fn answered(
         );
         std::thread::sleep(Duration::from_millis(10));
     }
-    lock.rewrite(&s.store(), &body(l, start, need, extra))
-        .ok()
-        .unwrap();
-    output(child)
+    child
 }
 
 /// `trim` writes its hold's request, `{}` or its target, waits for the run's answer and says
 /// what the hold reserves from that answer, both figures in MiB where they would print alike;
-/// a hold that already follows what it uses, and container work, are said at once. A hold that
-/// reserves nothing is told so, and the refusals are the engine's: 64 for a target above the
-/// need asked or of 0, 75 for a command that has exited and an id of no live hold. Mutation:
-/// wait for `trimmed` alone, not the target, and the `--to` row reads the answer before it.
+/// a hold that already follows what it uses, and container work, are said at once; a hold with a
+/// target is no hold that already follows; a torn body is answered at its target clamped to
+/// what it asked; a hold that ends unanswered is said so. A hold that reserves nothing is told
+/// so, and the refusals are the engine's: 64 for a target above the need asked or of 0, 75 for
+/// a command that has exited and an id of no live hold; anything but one hold id is a usage
+/// error. Mutations: wait for `trimmed` alone, not the target, and the `--to` row reads the
+/// answer before it; wait for the target to equal `--to`, and the torn row is not answered.
 #[test]
 fn a_trim_writes_its_request_and_says_how_the_run_answered() {
     let s = Scratch::new("trim");
@@ -343,6 +360,13 @@ fn a_trim_writes_its_request_and_says_how_the_run_answered() {
     let (plain, p) = held(&store, &body("x", start, 4001, ""));
     let (to, t) = held(&store, &body("y", start + 1, 600, trimmed));
     let (most, m) = held(&store, &body("z", start + 2, 4000, ""));
+    let (after, a) = held(&store, &body("w", start + 6, 3072, &target));
+    let (torn, u) = held(&store, &body("u", start + 7, 4000, ""));
+    let holds = s.state().join("holds");
+    let file = names(&store, Entry::Holds)
+        .into_iter()
+        .find(|n| n.starts_with(&torn));
+    std::fs::write(holds.join(file.unwrap()), br#"{"label":"#).unwrap();
     let rows = [
         (
             vec!["trim", &plain],
@@ -367,11 +391,36 @@ fn a_trim_writes_its_request_and_says_how_the_run_answered() {
             "coreslot: z follows what it uses from now on; nothing is released yet (asked 3.9 \
              GiB); coreslot status shows its reservation when it falls",
         ),
+        (
+            vec!["trim", &after],
+            (after.as_str(), "{}"),
+            &a,
+            ("w", start + 6, 1843, trimmed),
+            "coreslot: w reserves 1.8 GiB now (asked 3.9 GiB) and follows what it uses",
+        ),
+        (
+            vec!["trim", &torn, "--to", "5G"],
+            (torn.as_str(), r#"{"to_mib":5120}"#),
+            &u,
+            (
+                "u",
+                start + 7,
+                4000,
+                &format!(r#"{trimmed},"target_mib":4000"#),
+            ),
+            "coreslot: u reserves 3.9 GiB now and at least 3.9 GiB from now on, more if it uses \
+             more (asked 3.9 GiB)",
+        ),
     ];
     for (args, request, lock, answer, want) in rows {
         let got = answered(&s, &args, request, lock, answer);
         assert_eq!(got, format!("0 | {want} | "), "{args:?}");
     }
+    let (ends, lock) = held(&store, &body("v", start + 8, 4000, ""));
+    let child = requested(&s, &["trim", &ends], (&ends, "{}"));
+    drop(lock);
+    let want = "0 | coreslot: v: asked, but the hold ended before its run answered | ";
+    assert_eq!(output(child), want);
 
     let docker = format!(r#"{trimmed},"container":true"#);
     let (box_, _b) = held(&store, &body("box", start + 3, 600, &docker));
@@ -399,10 +448,8 @@ fn a_trim_writes_its_request_and_says_how_the_run_answered() {
         ),
         (
             vec!["trim", &exited],
-            format!(
-                "75 |  | coreslot: trim: the command of hold {exited} has exited; its run is \
-                 releasing the hold"
-            ),
+            "75 |  | coreslot: trim: the command of done has exited; its run is releasing the hold"
+                .into(),
         ),
         (
             vec!["trim", &gone],
@@ -415,13 +462,33 @@ fn a_trim_writes_its_request_and_says_how_the_run_answered() {
     for (args, want) in rows {
         assert_eq!(coreslot(&s.state(), &args), want, "{args:?}");
     }
-    let zero = coreslot(&s.state(), &["trim", &to, "--to", "0"]);
-    assert!(zero.starts_with("64 |  | coreslot: "), "{zero}");
+    for args in [
+        vec!["trim", &to, "--to", "0"],
+        vec!["trim", &to, "--to", "3T"],
+        vec!["trim"],
+        vec!["trim", &to, &to],
+        vec!["trim", "not-an-id"],
+    ] {
+        let got = coreslot(&s.state(), &args);
+        let usage = "/usage: coreslot trim <hold-id> [--to SIZE]/";
+        assert!(
+            got.starts_with("64 |  | coreslot: ") && got.contains(usage),
+            "{got}"
+        );
+    }
+    let help = coreslot(&s.state(), &["trim", "--help"]);
+    assert!(
+        help.starts_with("0 | usage: coreslot trim <hold-id> [--to SIZE]/"),
+        "{help}"
+    );
     let mut want = [
         format!(r#""{plain}":{{}}"#),
         format!(r#""{to}":{{"to_mib":3072}}"#),
         format!(r#""{most}":{{}}"#),
         format!(r#""{box_}":{{}}"#),
+        format!(r#""{after}":{{}}"#),
+        format!(r#""{torn}":{{"to_mib":5120}}"#),
+        format!(r#""{ends}":{{}}"#),
     ];
     want.sort();
     assert_eq!(
