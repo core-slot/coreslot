@@ -231,4 +231,27 @@ pub(crate) mod tests {
             assert_eq!(got, Ok(want), "file {file:?}, override {over:?}");
         }
     }
+
+    /// A configuration read again with the bytes it was last parsed from is not parsed again;
+    /// changed bytes are, and an invalid file is refused at every read. Mutation: parse at
+    /// every read, and the second and last rows count a parse.
+    #[test]
+    fn config_is_parsed_once_per_change_of_its_bytes() {
+        let s = Scratch::new();
+        let e = ticket::tests::engine(&s, "");
+        let read = |body: &str| {
+            std::fs::write(&e.paths().config_file, body).unwrap();
+            let got = e.config().ok().map(|c| c.reserve.0);
+            (got, config::file::parses())
+        };
+        config::file::parses();
+        let two = "[memory]\nreserve = \"2G\"\n";
+        let (three, bad) = ("[memory]\nreserve = 3\n", "[memory]\nreserve = \"x\"\n");
+        assert_eq!(read(two), (Some(2048), 1));
+        assert_eq!(read(two), (Some(2048), 0));
+        assert_eq!(read(three), (Some(3072), 1));
+        assert_eq!(read(bad), (None, 1));
+        assert_eq!(read(bad), (None, 1));
+        assert_eq!(read(three), (Some(3072), 0));
+    }
 }
