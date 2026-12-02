@@ -29,30 +29,28 @@ fn invoke(args: impl Iterator<Item = OsString>, io: &mut Io) -> ExitStatus {
     }
 }
 
-/// Runs one command. A command whose code is not written yet says so and exits 70.
+/// Runs one command.
 fn dispatch(command: Command, io: &mut Io) -> ExitStatus {
-    let name = match command {
-        Command::Version => return cmd::version::run(io),
+    match command {
+        Command::Version => cmd::version::run(io),
         Command::Help(usage) => {
             let text = usage.unwrap_or(cli::USAGE);
-            return io.out(text).map_or_else(|s| s, |()| ExitStatus::Ok);
+            io.out(text).map_or_else(|s| s, |()| ExitStatus::Ok)
         }
-        Command::Run(opts) => return cmd::run::run(&opts, io),
-        Command::Status(opts) => return cmd::status::run(&opts, io),
-        Command::Cancel(target) => return cmd::cancel::run(target, io),
-        Command::Start(target) => return cmd::start::run(target, io),
-        Command::Move(opts) => return cmd::move_::run(opts, io),
-        Command::Quiet(mark) => return cmd::quiet::run(mark, io),
-        Command::NoStop(mark) => return cmd::quiet::no_stop(mark, io),
-        Command::Trim(opts) => return cmd::trim::run(opts, io),
-        Command::Stop(hold) => return cmd::stop::run(hold, io),
-        Command::Watch(to) => return cmd::watch::run(to, io),
-        Command::Doctor(opts) => return cmd::doctor::run(&opts, io),
-        Command::Stats(opts) => return cmd::stats::run(&opts, io),
-        Command::Report(opts) => return cmd::report::run(&opts, io),
-    };
-    let said = io.err(&format!("coreslot: {name}: this command is not built yet"));
-    said.map_or_else(|s| s, |()| ExitStatus::Internal)
+        Command::Run(opts) => cmd::run::run(&opts, io),
+        Command::Status(opts) => cmd::status::run(&opts, io),
+        Command::Cancel(target) => cmd::cancel::run(target, io),
+        Command::Start(target) => cmd::start::run(target, io),
+        Command::Move(opts) => cmd::move_::run(opts, io),
+        Command::Quiet(mark) => cmd::quiet::run(mark, io),
+        Command::NoStop(mark) => cmd::quiet::no_stop(mark, io),
+        Command::Trim(opts) => cmd::trim::run(opts, io),
+        Command::Stop(hold) => cmd::stop::run(hold, io),
+        Command::Watch(to) => cmd::watch::run(to, io),
+        Command::Doctor(opts) => cmd::doctor::run(&opts, io),
+        Command::Stats(opts) => cmd::stats::run(&opts, io),
+        Command::Report(opts) => cmd::report::run(&opts, io),
+    }
 }
 
 #[cfg(test)]
