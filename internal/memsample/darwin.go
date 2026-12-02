@@ -9,34 +9,6 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// Tree returns the summed physical footprint of root and its descendants, in KiB, and the user,
-// system and page-wait time of each, from one proc_pid_rusage per process: V6 where it carries
-// page wait, V4 elsewhere.
-func Tree(root int) (kib int64, times map[int]TreeTimes, ok bool) {
-	procs, err := unix.SysctlKinfoProcSlice("kern.proc.all")
-	tb, terr := timebase()
-	if err != nil || terr != nil {
-		return 0, nil, false
-	}
-	parents := make(map[int]int, len(procs))
-	for _, p := range procs {
-		parents[int(p.Proc.P_pid)] = int(p.Eproc.Ppid)
-	}
-	ns := func(ticks uint64) int64 { return int64(ticks * uint64(tb[0]) / uint64(tb[1])) }
-	has, flavor := pageWait(), rusageV4
-	if has {
-		flavor = rusageV6
-	}
-	return treeSum(root, parents, func(pid int) (int64, TreeTimes, bool) {
-		ri, ok := rusage(pid, flavor)
-		t := TreeTimes{UserNS: ns(ri[userAt]), SysNS: ns(ri[sysAt]), HasPageWait: has}
-		if has {
-			t.PageWaitNS = ns(ri[pageWaitAt])
-		}
-		return int64(ri[footprintAt] >> 10), t, ok
-	})
-}
-
 // footprint reads pid's physical footprint, in KiB, with no shared part: V4 is enough, its
 // footprint is V6's.
 func footprint(pid int) (kib, shmKiB int64, ok bool) {
@@ -59,15 +31,11 @@ func Listing() (map[int]Proc, bool) {
 	return out, true
 }
 
-// The rusage_info flavors read, and the places of their fields in 64-bit words, after the 16-byte
-// ri_uuid; V4's fields are V6's first ones.
+// The rusage_info flavor read, and the place of its field in 64-bit words, after the 16-byte
+// ri_uuid.
 const (
-	rusageV4    = 4  // RUSAGE_INFO_V4
-	rusageV6    = 6  // RUSAGE_INFO_V6
-	userAt      = 2  // ri_user_time, in mach ticks
-	sysAt       = 3  // ri_system_time, in mach ticks
-	footprintAt = 9  // ri_phys_footprint, in bytes
-	pageWaitAt  = 50 // ri_page_wait_time_mach, V6 only
+	rusageV4    = 4 // RUSAGE_INFO_V4
+	footprintAt = 9 // ri_phys_footprint, in bytes
 )
 
 // rusage reads pid's rusage_info of flavor (proc_pid_rusage); ok is false when pid is gone.

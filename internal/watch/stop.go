@@ -3,15 +3,12 @@ package watch
 import (
 	"cmp"
 	"maps"
-	"math"
 	"slices"
 )
 
 // The rule that keeps a nearly finished job in a red round. Not calibrated on records: a
 // simulator calibrated on them chose it.
 const (
-	// StallTauS is the time constant, in seconds, of a job's smoothed stall share.
-	StallTauS = 10
 	// maxStall bounds the smoothed stall share in the estimate, so that a job that stalls almost
 	// wholly is not predicted to need forever.
 	maxStall = 0.8
@@ -25,15 +22,6 @@ type Kept struct {
 	LeftS      float64 `json:"left_s"`
 	Done       float64 `json:"done"`
 	RoundNS    int64   `json:"round_ns"`
-}
-
-// Smooth is the stall share smoothed over StallTauS: s alone for the first value (first true),
-// else prev moved towards s for a period of periodS seconds.
-func Smooth(prev, s float64, first bool, periodS float64) float64 {
-	if first {
-		return s
-	}
-	return prev + (1-math.Exp(-periodS/StallTauS))*(s-prev)
 }
 
 // Estimate is the job's predicted remaining run time in seconds and its progress, its CPU time so

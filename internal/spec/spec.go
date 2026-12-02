@@ -29,7 +29,7 @@ type Request struct {
 	TypicalS   int64 // the label's typical run time in whole seconds; 0 is unknown, which never passes
 	RealMemory bool  // a container request: it waits only on real memory; the waiter's own, never written (PROTOCOL.md section 12.1)
 	// DockerNeedMiB is the memory the run asks for inside Docker's VM; 0 is none. With a Docker
-	// source (engine.WithDocker) it gates the request.
+	// source it gates the request.
 	DockerNeedMiB int64
 	// DockerFootprintMiB is what the run's containers already use, for a stopped command coming
 	// back; 0 otherwise.

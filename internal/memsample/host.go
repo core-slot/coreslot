@@ -83,13 +83,6 @@ func overlay(r HostReading, nums map[string]int64) HostReading {
 	return r
 }
 
-// TreeTimes is the user, system and page-wait time a set of processes has spent, in ns. Page
-// wait is read where the kernel reports it (macOS 27 and later).
-type TreeTimes struct {
-	UserNS, SysNS, PageWaitNS int64
-	HasPageWait               bool
-}
-
 // PeriodNS is the watchdog's sampling period, and StaleNS, three periods, the age past which a
 // reading is none: a pair of samples further apart is a gap.
 const (

@@ -10,12 +10,10 @@
 package engine
 
 import (
-	"cmp"
 	"context"
 	"errors"
 	"fmt"
 	"io/fs"
-	"math"
 	"os"
 	"path/filepath"
 	"time"
@@ -139,20 +137,6 @@ func (e *Engine) Config() (config.Config, error) {
 	return c, nil
 }
 
-// SetWatchModeContext sets this machine's override inside the section, entered within ctx, or
-// removes it for mode "". A directory of a format this client does not implement is refused.
-func (e *Engine) SetWatchModeContext(ctx context.Context, mode string, untilNS int64) error {
-	sec, err := e.enterUntil(ctx)
-	if err != nil {
-		return err
-	}
-	defer sec.Leave()
-	if n, understood, err := sec.Prepare(e.clock.Realtime()); err != nil || !understood {
-		return cmp.Or(err, refuseFormat(n, ""))
-	}
-	return sec.SetWatchMode(mode, untilNS)
-}
-
 // reading reads the configuration and the machine's memory afresh, as every admission does
 // (PROTOCOL.md sections 5.1 and 5.3). An invalid configuration or an unknown memory is a *store.StateError;
 // the configuration is returned with the second.
@@ -166,35 +150,6 @@ func (e *Engine) reading() (config.Config, config.Machine, error) {
 		return c, config.Machine{}, &store.StateError{Reason: "machine: " + err.Error(), Err: err}
 	}
 	return c, m, nil
-}
-
-// RunStart is what a run takes from its one reading of the configuration and the machine at its
-// start, and keeps for its whole life.
-type RunStart struct {
-	// BoundMiB is the machine's memory less the reserve, at least 0, and Over says that the need
-	// exceeds it: such a need starts only when no hold is live. With the headroom unreadable
-	// nothing gates it, so BoundMiB is MaxInt64 and no need is over.
-	BoundMiB int64
-	Over     bool
-	// Telemetry is the run's switch, from this same reading so that a run with telemetry off reads
-	// nothing more; DockerOn is [docker] enabled. Both are false when the reading failed.
-	Telemetry, DockerOn bool
-	// TrimWindowS is [watch] trim_window_s, state.TrimWindowS when the reading failed.
-	TrimWindowS int64
-}
-
-// ReadRunStart reads the configuration and the machine once for a run whose need is needMiB.
-func (e *Engine) ReadRunStart(needMiB int64) RunStart {
-	c, m, err := e.reading()
-	s := RunStart{BoundMiB: math.MaxInt64, TrimWindowS: state.TrimWindowS}
-	if err == nil && m.HeadroomOK {
-		s.BoundMiB = max(m.MemMiB-c.ReserveMiB, 0)
-	}
-	s.Over = needMiB > s.BoundMiB
-	if err == nil {
-		s.Telemetry, s.DockerOn, s.TrimWindowS = c.TelemetryEnabled, c.DockerEnabled, c.TrimWindowS
-	}
-	return s
 }
 
 // refuseFormat is the refusal of a write into a state directory whose FORMAT names format n,

@@ -17,14 +17,12 @@ import (
 func syscall_syscall6(fn, a1, a2, a3, a4, a5, a6 uintptr) (r1, r2 uintptr, err syscall.Errno)
 
 var (
-	libc_mach_host_self_trampoline_addr     uintptr
-	libc_host_statistics64_trampoline_addr  uintptr
-	libc_mach_timebase_info_trampoline_addr uintptr
+	libc_mach_host_self_trampoline_addr    uintptr
+	libc_host_statistics64_trampoline_addr uintptr
 )
 
 //go:cgo_import_dynamic libc_mach_host_self mach_host_self "/usr/lib/libSystem.B.dylib"
 //go:cgo_import_dynamic libc_host_statistics64 host_statistics64 "/usr/lib/libSystem.B.dylib"
-//go:cgo_import_dynamic libc_mach_timebase_info mach_timebase_info "/usr/lib/libSystem.B.dylib"
 
 // hostPort is mach_host_self(), taken once: each call adds a send right to the port.
 var hostPort = sync.OnceValue(func() uintptr {
@@ -106,13 +104,3 @@ func busyTicks(t [4]uint32) (busy, total uint64) {
 	busy = uint64(t[0]) + uint64(t[1]) + uint64(t[3])
 	return busy, busy + uint64(t[2])
 }
-
-// timebase is mach_timebase_info: a mach tick is numer/denom ns.
-var timebase = sync.OnceValues(func() ([2]uint32, error) {
-	var tb [2]uint32
-	kr, _, _ := syscall_syscall6(libc_mach_timebase_info_trampoline_addr, uintptr(unsafe.Pointer(&tb)), 0, 0, 0, 0, 0)
-	if int32(kr) != 0 || tb[1] == 0 {
-		return tb, fmt.Errorf("mach_timebase_info: kern_return %d", int32(kr))
-	}
-	return tb, nil
-})

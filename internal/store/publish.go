@@ -129,38 +129,6 @@ func (sec *Section) Publish(dir, name string, body []byte, lockCarrying bool) (*
 	return f, nil
 }
 
-// PublishOrder publishes body as order/<id> inside the section (PROTOCOL.md sections 7.12 and 11):
-// a temporary file written and moved over the name with a plain rename, so an earlier override of
-// the same ticket is replaced and a reader never sees a torn one. A directory already holding
-// MaxEntries entries is a *StateError, unless id's override is among them.
-func (sec *Section) PublishOrder(id wire.ID, body []byte) error {
-	if err := sec.live(); err != nil {
-		return err
-	}
-	d := sec.s.path(OrderDir)
-	if err := ensureDir(d); err != nil {
-		return err
-	}
-	existing, err := readNames(d)
-	if err != nil {
-		return err
-	}
-	if len(existing) >= maxEntries && !slices.Contains(existing, id.String()) {
-		return stateErrorf("%s is full: it holds %d entries", d, len(existing))
-	}
-	f, tmp, err := sec.writeTmp(d, body, false)
-	if err != nil {
-		return err
-	}
-	f.Close()
-	point("publish.before-rename")
-	if err := os.Rename(tmp, filepath.Join(d, id.String())); err != nil {
-		os.Remove(tmp)
-		return err
-	}
-	return nil
-}
-
 // PublishNote publishes the note of the ticket ticketName inside the section: the empty file
 // vmwait/<ticketName>, of mode 0600, carrying no lock, and bumps gen. A note that exists already
 // is left as it is and gen is not bumped. A directory already holding MaxEntries entries is a
@@ -490,13 +458,6 @@ func (s *Store) ReadFormat() (n int, present bool, err error) {
 		return 0, true, err
 	}
 	return n, true, nil
-}
-
-// MayWrite reports whether a client may write into dir: its FORMAT is there and names a format this
-// client implements. Unlike a report's FormatUnderstood, an absent FORMAT is no.
-func MayWrite(dir string) bool {
-	n, present, err := (&Store{dir: dir}).ReadFormat()
-	return err == nil && present && Understood(n)
 }
 
 func parseFormat(body []byte) (int, error) {

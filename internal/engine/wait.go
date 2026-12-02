@@ -70,8 +70,8 @@ var (
 type Ticket struct {
 	e      *Engine
 	req    spec.Request
-	docker DockerSource // set by WithDocker: the ticket is gated when its request has a Docker need
-	noWait bool         // NoWait
+	docker DockerSource // the ticket is gated when its request has a Docker need; no option sets it now
+	noWait bool         // a single attempt; no option sets it now
 
 	stepMu sync.Mutex // serializes Step and Poll
 

@@ -30,24 +30,3 @@ func ParseBytes(s string) (int64, error) {
 	milli := (w*1000 + f) * unit
 	return (milli + 999) / 1000, nil
 }
-
-// FormatMiB shows a size for a person: MiB below 1 GiB, GiB with one decimal above it.
-func FormatMiB(mib int64) string {
-	if mib < 1024 {
-		return fmt.Sprintf("%d MiB", mib)
-	}
-	tenths := (mib*10 + 512) / 1024
-	if tenths%10 == 0 {
-		return fmt.Sprintf("%d GiB", tenths/10)
-	}
-	return fmt.Sprintf("%d.%d GiB", tenths/10, tenths%10)
-}
-
-// NeedText is a size as a need's value, which ParseBytes reads back exactly: whole GiB as "<n>G",
-// anything else as "<n>M".
-func NeedText(mib int64) string {
-	if mib%1024 == 0 {
-		return fmt.Sprintf("%dG", mib/1024)
-	}
-	return fmt.Sprintf("%dM", mib)
-}

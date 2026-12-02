@@ -30,7 +30,7 @@ const noteEvery = 2 * time.Second
 // not a clock: a success resets it, and a suspended process misses none.
 const failedReadingsUngate = 8
 
-// Why a Docker part goes ungated: Grant.DockerUngated and Outcome.DockerUngated.
+// Why a Docker part goes ungated: Outcome.DockerUngated.
 const (
 	ungatedNoReading = "no-reading" // failedReadingsUngate failed readings in a row
 	ungatedOversized = "oversized"  // the Docker need is above V less the Docker reserve
@@ -54,31 +54,6 @@ type DockerSource struct {
 
 // An EnqueueOption changes how a ticket waits.
 type EnqueueOption func(*Ticket)
-
-// WithDocker gates a request that has a Docker need on the room in Docker's VM, read through src.
-// A request without a Docker need, or without this option, is not gated.
-func WithDocker(src DockerSource) EnqueueOption {
-	return func(t *Ticket) { t.docker = src }
-}
-
-// NoWait is the option of a ticket whose caller makes a single attempt and withdraws it after: a
-// VM test that fails publishes no note.
-func NoWait() EnqueueOption {
-	return func(t *Ticket) { t.noWait = true }
-}
-
-// DockerGated reports whether the grant was admitted on its Docker need: its hold reserves the
-// VM's growth on the host.
-func (g *Grant) DockerGated() bool { return g.dockerGated }
-
-// DockerVMMiB is the VM's memory by the reading that admitted a gated grant; 0 otherwise.
-func (g *Grant) DockerVMMiB() int64 { return g.dockerVMMiB }
-
-// DockerUngated says why a request with a Docker need was admitted ungated: "no-reading" after
-// failedReadingsUngate failed readings in a row, "oversized" when the need can never fit the VM;
-// "" otherwise. An ungated ticket waits as any other from then on, but its ticket keeps its Docker
-// need, which the gated tickets behind it still sum.
-func (g *Grant) DockerUngated() string { return g.dockerUngated }
 
 // attempt is what one admission attempt of a gated ticket keeps between its section entries. An
 // attempt reads at most twice (a reading, and one re-read the stamp rule asks for), so it enters
@@ -211,7 +186,7 @@ func (t *Ticket) gatedAheadMiB(limitMiB int64) (int64, error) {
 }
 
 // note publishes the ticket's note inside sec, unless it has one, its caller makes a single
-// attempt (NoWait), or it published one less than noteEvery ago.
+// attempt (noWait), or it published one less than noteEvery ago.
 func (t *Ticket) note(sec *store.Section) error {
 	now := t.e.clock.Monotonic()
 	if t.noted || t.noWait || now-t.notedAt < noteEvery {
