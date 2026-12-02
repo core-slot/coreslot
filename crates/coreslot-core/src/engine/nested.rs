@@ -4,7 +4,7 @@
 use std::ffi::OsString;
 use std::os::unix::ffi::OsStrExt;
 
-use coreslot_sys::fs::{OpenHow, Stat};
+use coreslot_sys::fs::OpenHow;
 
 use crate::engine::env::{HOLD, UNBUDGETED};
 use crate::memsample::{Reading, Sampler};
@@ -18,23 +18,47 @@ pub enum Nested {
     PassThrough { parent: HoldName },
     /// Under a parent that runs outside the budget, for this reason.
     Unbudgeted { reason: OsString },
-    /// An ordinary request.
-    Own,
+    /// An ordinary request; `miss` says why an inherited `CORESLOT_HOLD` did not count.
+    Own { miss: Option<NestedMiss> },
+}
+
+/// Why an inherited `CORESLOT_HOLD` did not make the run a pass-through.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NestedMiss {
+    /// It is not a hold's name.
+    Malformed,
+    /// Its pid is not an ancestor of this process.
+    NotAncestor,
+    /// The state directory could not be opened.
+    Unresolved,
+    /// The hold is gone, or no process holds its lock.
+    Dead,
+}
+
+impl NestedMiss {
+    /// The name the run's telemetry gives it.
+    pub fn name(self) -> &'static str {
+        match self {
+            NestedMiss::Malformed => "malformed",
+            NestedMiss::NotAncestor => "not_ancestor",
+            NestedMiss::Unresolved => "unresolved",
+            NestedMiss::Dead => "dead",
+        }
+    }
 }
 
 /// How a run decides its context from the environment `env` it inherited, a later duplicate
 /// winning and an empty value counting as unset. With `CORESLOT_UNBUDGETED` set it runs
 /// unbudgeted under its parent. With `CORESLOT_HOLD` naming a hold of `store` whose pid is an
 /// ancestor of this process and whose fresh probe fails (some process holds it) it passes
-/// through. A hold that is malformed, dead, gone or not an ancestor's makes it an ordinary
-/// request: a parent that holds the budget is always an ancestor whose hold is live. It writes
-/// nothing. `fd3`, the inherited descriptor 3, decides nothing: the decision is the
-/// environment's and the probe's, and what becomes of the descriptor is the caller's.
+/// through. A hold that is malformed, dead, gone or not an ancestor's, or a state directory that
+/// could not be opened (`store` is `None`), makes it an ordinary request, saying which: a parent
+/// that holds the budget is always an ancestor whose hold is live. Rule 1 needs no state
+/// directory. It writes nothing.
 pub fn decide_nested(
     env: &[(OsString, OsString)],
-    _fd3: Option<&Stat>,
     sampler: &mut Sampler,
-    store: &Store,
+    store: Option<&Store>,
 ) -> Nested {
     let me = Pid::new(std::process::id().into());
     decide(env, |pid| is_ancestor(sampler, pid, me), store)
@@ -43,7 +67,7 @@ pub fn decide_nested(
 fn decide(
     env: &[(OsString, OsString)],
     mut is_ancestor: impl FnMut(Pid) -> bool,
-    store: &Store,
+    store: Option<&Store>,
 ) -> Nested {
     let set = |key: &str| {
         let last = env.iter().rev().find(|(k, _)| k == key);
@@ -53,14 +77,22 @@ fn decide(
         return Nested::Unbudgeted { reason };
     }
     let Some(raw) = set(HOLD) else {
-        return Nested::Own;
+        return Nested::Own { miss: None };
     };
-    match HoldName::parse(raw.as_bytes()) {
-        Some(parent) if is_ancestor(parent.pid) && held(store, &raw) => {
-            Nested::PassThrough { parent }
-        }
-        _ => Nested::Own,
+    let own = |miss| Nested::Own { miss: Some(miss) };
+    let Some(parent) = HoldName::parse(raw.as_bytes()) else {
+        return own(NestedMiss::Malformed);
+    };
+    if !is_ancestor(parent.pid) {
+        return own(NestedMiss::NotAncestor);
     }
+    let Some(store) = store else {
+        return own(NestedMiss::Unresolved);
+    };
+    if !held(store, &raw) {
+        return own(NestedMiss::Dead);
+    }
+    Nested::PassThrough { parent }
 }
 
 /// Whether the hold `name` of `store` is live: some process holds the lock its fresh probe
@@ -126,8 +158,37 @@ mod tests {
         assert!(!is_ancestor(&mut s, none, me()));
     }
 
+    fn kind(n: Nested, parent: Pid) -> String {
+        match n {
+            Nested::PassThrough { parent: p } if p.pid == parent => "pass".into(),
+            Nested::Unbudgeted { reason } => format!("unbudgeted {}", reason.to_string_lossy()),
+            Nested::Own { miss } => format!("own {}", miss.map_or("", NestedMiss::name)),
+            Nested::PassThrough { .. } => "another".into(),
+        }
+    }
+
+    fn env(vars: &[(&str, &str)]) -> Vec<(OsString, OsString)> {
+        let kv = vars.iter().map(|(k, v)| ((*k).into(), (*v).into()));
+        kv.collect()
+    }
+
+    /// Rule 1 needs no state directory, and a hold that cannot be probed there says why. Mutation:
+    /// return `Unresolved` before rule 1 when there is no store, and the first line reddens.
+    #[test]
+    fn rule_1_without_a_state_directory() {
+        let name = "01791720000000000000-0000004321-000001-x";
+        let hold = &[(UNBUDGETED, "gone"), (HOLD, name)];
+        let pid = Pid::new(1).unwrap();
+        assert_eq!(
+            kind(decide(&env(hold), |_| true, None), pid),
+            "unbudgeted gone"
+        );
+        let got = [true, false].map(|a| kind(decide(&env(&[(HOLD, name)]), |_| a, None), pid));
+        assert_eq!(got, ["own unresolved", "own not_ancestor"]);
+    }
+
     /// Rules 1 and 2 of section 18, with stale holds: a run passes through only a live hold of an
-    /// ancestor, and an unbudgeted parent wins over any hold. In a process of its own, so that no
+    /// ancestor, saying why it does not, and an unbudgeted parent wins over any hold. In a process of its own, so that no
     /// other test's spawn holds a probe's lock. Mutations: skip the probe, and "dead" passes
     /// through; skip the ancestry, and no pid is asked about.
     #[test]
@@ -150,12 +211,6 @@ mod tests {
         std::fs::write(s.state().join("holds").join(dead), "{}").unwrap();
         let gone = "01791720000000000000-0000004321-000009-gone";
         let why = "state dir gone";
-        let kind = |n: Nested| match n {
-            Nested::PassThrough { parent: p } if p.pid == parent => "pass",
-            Nested::Unbudgeted { reason } if reason == why => "unbudgeted",
-            Nested::Own => "own",
-            _ => "another",
-        };
         type Vars<'a> = &'a [(&'a str, &'a str)];
         let rows: [(&str, Vars, bool, &str); 11] = [
             ("live ancestor", &[(HOLD, live)], true, "pass"),
@@ -169,24 +224,34 @@ mod tests {
                 "an empty value is unset",
                 &[(HOLD, live), (HOLD, "")],
                 true,
-                "own",
+                "own ",
             ),
-            ("not an ancestor", &[(HOLD, live)], false, "own"),
-            ("dead", &[(HOLD, dead)], true, "own"),
-            ("gone", &[(HOLD, gone)], true, "own"),
-            ("not a hold name", &[(HOLD, "../holds")], true, "own"),
-            ("unset", &[("CORESLOT_STATE_DIR", "/s")], true, "own"),
+            (
+                "not an ancestor",
+                &[(HOLD, live)],
+                false,
+                "own not_ancestor",
+            ),
+            ("dead", &[(HOLD, dead)], true, "own dead"),
+            ("gone", &[(HOLD, gone)], true, "own dead"),
+            (
+                "not a hold name",
+                &[(HOLD, "../holds")],
+                true,
+                "own malformed",
+            ),
+            ("unset", &[("CORESLOT_STATE_DIR", "/s")], true, "own "),
             (
                 "unbudgeted over a dead hold",
                 &[(UNBUDGETED, why), (HOLD, dead)],
                 false,
-                "unbudgeted",
+                "unbudgeted state dir gone",
             ),
             (
                 "unbudgeted over a live one",
                 &[(HOLD, live), (UNBUDGETED, why)],
                 true,
-                "unbudgeted",
+                "unbudgeted state dir gone",
             ),
             (
                 "an empty reason is unset",
@@ -195,27 +260,19 @@ mod tests {
                 "pass",
             ),
         ];
-        let env = |vars: &[(&str, &str)]| -> Vec<(OsString, OsString)> {
-            vars.iter()
-                .map(|(k, v)| ((*k).into(), (*v).into()))
-                .collect()
-        };
         for (name, vars, ancestor, want) in rows {
             let mut asked = None;
             let is_ancestor = |pid| {
                 asked = Some(pid);
                 ancestor
             };
-            assert_eq!(
-                kind(decide(&env(vars), is_ancestor, &store)),
-                want,
-                "{name}"
-            );
+            let got = kind(decide(&env(vars), is_ancestor, Some(&store)), parent);
+            assert_eq!(got, want, "{name}");
             if want == "pass" {
                 assert_eq!(asked, Some(parent), "{name}: the pid asked about");
             }
         }
-        let got = decide_nested(&env(&[(HOLD, live)]), None, &mut Sampler::new(), &store);
-        assert_eq!(kind(got), "pass", "through the process table");
+        let got = decide_nested(&env(&[(HOLD, live)]), &mut Sampler::new(), Some(&store));
+        assert_eq!(kind(got, parent), "pass", "through the process table");
     }
 }
