@@ -27,6 +27,9 @@ pub struct Launch<'a> {
     /// The inherited descriptor 3 the run kept: a pass-through's parent hold, or one that is not
     /// a regular file. The command gets it when the run has no hold of its own to give.
     pub kept: Option<BorrowedFd<'a>>,
+    /// Whether the command stays in the run's process group whatever its stdin: a
+    /// pass-through's, so that a stop round's kill of its parent's command's group reaches it.
+    pub same_group: bool,
     /// The loop the run waits in, for its grant and then for its command.
     pub events: EventLoop,
 }
@@ -39,7 +42,7 @@ pub struct NotStarted {
 
 /// Starts the command of `launch` with the environment `env` and `at3` at its descriptor 3, in a
 /// process group of its own unless `terminal`: stdin is the terminal whose foreground group is
-/// the run's.
+/// the run's, or the run passes through.
 /// Every other descriptor the run inherited without close-on-exec is the command's too; the run's
 /// own are all close-on-exec. A program named without a slash is looked up in the run's `PATH`,
 /// and one found only through a relative entry is not run.

@@ -6,6 +6,7 @@ use std::ffi::OsString;
 
 use coreslot_core::engine::Engine;
 use coreslot_core::engine::errors::{Open, Refusal, Stopped};
+use coreslot_core::engine::nested::NestedMiss;
 use coreslot_core::engine::report::Snapshot;
 use coreslot_core::engine::ticket::Waiting;
 use coreslot_core::runstats;
@@ -29,14 +30,15 @@ outside coreslot (close something)";
 
 /// Runs `asked` with `opts` on `engine`: waits for its grant and runs the command of `launch`
 /// with the environment `env` inside it, again after each stop round that killed it, and returns
-/// the run's status. A restart waits as any request does, under the restart's conditions, its
-/// need at least the peak its stopped command reached; it gives up after the third stop, and a
-/// `--no-wait` run does not come back, since a restart waits for calm.
+/// the run's status; `miss` says why an inherited `CORESLOT_HOLD` did not make it a pass-through.
+/// A restart waits as any request does, under the restart's conditions, its need at least the
+/// peak its stopped command reached; it gives up after the third stop, and a `--no-wait` run does
+/// not come back, since a restart waits for calm.
 pub fn queued(
     io: &mut Io,
     launch: &mut Launch<'_>,
     engine: &Engine,
-    asked: &Asked,
+    (asked, miss): (&Asked, Option<NestedMiss>),
     opts: &RunOpts,
     env: &[(OsString, OsString)],
 ) -> ExitStatus {
@@ -56,6 +58,7 @@ pub fn queued(
             source,
             opts,
             tick,
+            miss,
         };
         let waited = wait::wait(engine, (&req, end), opts, &mut launch.events, io, &mut own);
         let grant = match waited {
@@ -192,12 +195,13 @@ struct Steps<'r, 'e> {
     opts: &'r RunOpts,
     /// A restart's part in the shared tick.
     tick: Option<Shared<'e>>,
+    miss: Option<NestedMiss>,
 }
 
 impl Around for Steps<'_, '_> {
     fn enqueued(&mut self) {
         self.rec
-            .enqueued(self.engine, self.req, self.source, self.opts);
+            .enqueued(self.engine, self.req, (self.source, self.miss), self.opts);
     }
 
     /// A restart takes its part in the tick in a section entry of its own just before each step,
