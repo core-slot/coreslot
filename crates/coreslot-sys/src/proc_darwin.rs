@@ -167,6 +167,7 @@ const RUSAGE_INFO_V4: c_int = 4;
 const RUSAGE_INFO_V6: c_int = 6;
 const USER_AT: usize = 2; // ri_user_time, in Mach ticks
 const SYS_AT: usize = 3; // ri_system_time, in Mach ticks
+const RESIDENT_AT: usize = 8; // ri_resident_size, in bytes
 const FOOTPRINT_AT: usize = 9; // ri_phys_footprint, in bytes
 const PAGE_WAIT_AT: usize = 50; // ri_page_wait_time_mach, flavor 6 from Darwin 27 on
 
@@ -229,6 +230,11 @@ fn page_wait() -> bool {
 /// running system's carries page wait, 4 elsewhere. A pid that is gone (ESRCH) or not this user's
 /// (EPERM) is an error, never zeros. macOS's footprint has no shared part.
 pub fn proc_usage(pid: i32) -> io::Result<ProcUsage> {
+    proc_usage_and_resident(pid).map(|(usage, _)| usage)
+}
+
+/// `proc_usage` and pid's resident size in KiB (`ri_resident_size`), from the same one call.
+pub fn proc_usage_and_resident(pid: i32) -> io::Result<(ProcUsage, u64)> {
     let (numer, denom) = timebase()?;
     let ns = |ticks: u64| {
         let ns = u128::from(ticks) * u128::from(numer) / u128::from(denom);
@@ -245,13 +251,93 @@ pub fn proc_usage(pid: i32) -> io::Result<ProcUsage> {
         &mut buf,
     )?;
     let w = &buf.info.0;
-    Ok(ProcUsage {
+    let usage = ProcUsage {
         footprint_kib: w[FOOTPRINT_AT] >> 10,
         shared_kib: 0,
         user_ns: ns(w[USER_AT]),
         sys_ns: ns(w[SYS_AT]),
         page_wait_ns: has.then(|| ns(w[PAGE_WAIT_AT])),
-    })
+    };
+    Ok((usage, w[RESIDENT_AT] >> 10))
+}
+
+/// `struct proc_bsdinfo` (sys/proc_info.h), the answer of `PROC_PIDTBSDINFO`, with MAXCOMLEN 16.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+#[allow(
+    dead_code,
+    reason = "the kernel's whole answer is declared; a reader reads its part"
+)]
+struct ProcBsdinfo {
+    pbi_flags: u32,
+    pbi_status: u32,
+    pbi_xstatus: u32,
+    pbi_pid: u32,
+    pbi_ppid: u32,
+    pbi_uid: u32,
+    pbi_gid: u32,
+    pbi_ruid: u32,
+    pbi_rgid: u32,
+    pbi_svuid: u32,
+    pbi_svgid: u32,
+    rfu_1: u32,
+    pbi_comm: [u8; 16],
+    /// Empty when the process registered no name.
+    pbi_name: [u8; 32],
+    pbi_nfiles: u32,
+    pbi_pgid: u32,
+    pbi_pjobc: u32,
+    e_tdev: u32,
+    e_tpgid: u32,
+    pbi_nice: i32,
+    pbi_start_tvsec: u64,
+    pbi_start_tvusec: u64,
+}
+const _: () = assert!(size_of::<ProcBsdinfo>() == 136);
+const _: () =
+    assert!(offset_of!(ProcBsdinfo, pbi_comm) == 48 && offset_of!(ProcBsdinfo, pbi_name) == 64);
+// SAFETY: a #[repr(C)] struct of integers and byte arrays only.
+unsafe impl Plain for ProcBsdinfo {}
+
+/// What `proc_bsd_info` reads of a process.
+pub struct BsdInfo {
+    name: [u8; 32],
+}
+
+impl BsdInfo {
+    /// The process's registered name (`pbi_name`, up to 32 bytes), or its command name
+    /// (`pbi_comm`, which the kernel cuts at 16) when it registered none.
+    pub fn name(&self) -> &[u8] {
+        cut(&self.name)
+    }
+}
+
+/// pid's `struct proc_bsdinfo`, read whole through `proc_pidinfo(PROC_PIDTBSDINFO)`; a shorter
+/// answer is an error.
+pub fn proc_bsd_info(pid: i32) -> io::Result<BsdInfo> {
+    const PROC_PIDTBSDINFO: c_int = 3;
+    let mut info = [ProcBsdinfo::default()];
+    if pidinfo(pid, PROC_PIDTBSDINFO, &mut info)? != size_of::<ProcBsdinfo>() {
+        return Err(invalid("short BSD info answer"));
+    }
+    let [info] = info;
+    Ok(bsd_info(&info))
+}
+
+fn bsd_info(raw: &ProcBsdinfo) -> BsdInfo {
+    let mut name = raw.pbi_name;
+    if cut(&name).is_empty() {
+        name = [0; 32];
+        name.iter_mut()
+            .zip(raw.pbi_comm)
+            .for_each(|(to, b)| *to = b);
+    }
+    BsdInfo { name }
+}
+
+/// `b` up to its first NUL.
+fn cut(b: &[u8]) -> &[u8] {
+    b.split(|&c| c == 0).next().unwrap_or_default()
 }
 
 /// Writes pid's executable path into `buf` with libproc's `proc_pidpath` and returns its length.
@@ -443,10 +529,9 @@ mod tests {
         std::hint::black_box(&held);
     }
 
-    // Mutation: read the footprint from the next word (ri_proc_start_abstime): far above 1 GiB.
-    #[test]
-    fn a_child_that_touches_64_mib_has_that_footprint() {
-        let exe = std::env::current_exe().expect("test binary");
+    /// Runs `exe`, a copy of this test binary, as `touch_64_mib_child`, and returns what `read`
+    /// reads of its pid once it has touched its memory. The child ends when its stdin closes.
+    fn with_touching_child<T>(exe: &std::path::Path, read: impl FnOnce(i32) -> T) -> T {
         let mut child = Command::new(exe)
             .args([
                 "--exact",
@@ -465,11 +550,19 @@ mod tests {
             .lines()
             .map_while(Result::ok)
             .any(|l| l.contains(TOUCHED));
-        let usage = proc_usage(pid(&child));
+        let got = read(pid(&child));
         drop(child.stdin.take());
         let _ = out.read_to_end(&mut Vec::new());
         child.wait().expect("wait");
         assert!(touched, "the child did not touch its memory");
+        got
+    }
+
+    // Mutation: read the footprint from the next word (ri_proc_start_abstime): far above 1 GiB.
+    #[test]
+    fn a_child_that_touches_64_mib_has_that_footprint() {
+        let exe = std::env::current_exe().expect("test binary");
+        let usage = with_touching_child(&exe, proc_usage);
         let usage = usage.expect("usage of a live child");
         assert!(
             usage.footprint_kib >= 64 << 10,
@@ -486,6 +579,40 @@ mod tests {
             "64 MiB child: page wait {:?} ns, sys {} ns",
             usage.page_wait_ns, usage.sys_ns
         );
+    }
+
+    // Mutations: read the name from pbi_comm whatever pbi_name holds: it is cut at 15 bytes.
+    // Read the resident size from the word before (ri_wired_size): it reads
+    // far below the 64 MiB the child touched.
+    #[test]
+    fn a_child_named_past_16_bytes_has_its_whole_name_and_its_resident_size() {
+        const LONG: &str = "coreslot-sys-a-long-name";
+        let dir = std::env::temp_dir().join(format!("coreslot-sys-name-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir(&dir).expect("temp dir");
+        let copy = dir.join(LONG);
+        let exe = std::env::current_exe().expect("test binary");
+        // Copied by a child: this process holds no write descriptor to what it then runs.
+        let cp = Command::new("/bin/cp").arg(&exe).arg(&copy).status();
+        assert!(cp.expect("cp").success(), "copy the test binary");
+        let read = |pid| (proc_bsd_info(pid), proc_usage_and_resident(pid));
+        let (info, usage) = with_touching_child(&copy, read);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(info.expect("BSD info").name(), LONG.as_bytes());
+        let (usage, resident_kib) = usage.expect("usage of a live child");
+        assert!(resident_kib >= 64 << 10, "resident {resident_kib} KiB");
+        assert!(resident_kib < 1 << 20, "resident {resident_kib} KiB");
+        assert!(usage.footprint_kib >= 64 << 10);
+    }
+
+    // Mutation: drop the fallback to pbi_comm: a process that registered no name reads as empty.
+    #[test]
+    fn a_process_that_registered_no_name_is_named_by_its_command() {
+        let mut raw = ProcBsdinfo::default();
+        raw.pbi_comm[..5].copy_from_slice(b"sleep");
+        assert_eq!(bsd_info(&raw).name(), b"sleep");
+        raw.pbi_name[..7].copy_from_slice(b"sleeper");
+        assert_eq!(bsd_info(&raw).name(), b"sleeper");
     }
 
     // Mutation: answer zeros for a pid that is gone.
