@@ -146,8 +146,8 @@ impl<'a> Tick<'a> {
         body.container = program.is_some_and(container_program);
         let bound = config::machine().ok().zip(a.engine.config().ok());
         let bound = bound.map_or(Mib(0), |(m, c)| m.total.saturating_sub(c.reserve));
-        let follows =
-            !a.pinned && runstats::follows_use(&stats) && a.need > Mib(0) && a.need <= bound;
+        let uses = runstats::follows_use(&stats);
+        let follows = follows(a.pinned, uses, a.need, bound, a.stops);
         let trim_window_s = trim_window_s();
         // A test build may shorten the window's floor and default, as the reference client's does.
         let tail_s = |name, default| {
@@ -419,6 +419,14 @@ impl<'a> Shared<'a> {
     }
 }
 
+/// Whether an attempt follows what its run uses (PROTOCOL.md section 12.5): its need was not
+/// `pinned`, its label's runs show it `uses` far less than it asks, its `need` is within `bound`,
+/// and it is the run's first attempt, with no `stops` before it: a restart after a stop would
+/// reuse a window that may have missed the regrowth it was stopped for.
+fn follows(pinned: bool, uses: bool, need: Mib, bound: Mib, stops: u64) -> bool {
+    !pinned && uses && need > Mib(0) && need <= bound && stops == 0
+}
+
 /// `r` again: a root is not `Copy`.
 fn again(r: &ProcRoot) -> ProcRoot {
     ProcRoot {
@@ -591,6 +599,28 @@ mod tests {
         }
         let mut m = marked(149);
         assert_eq!((m.add(q, false, || true), m.windows), (0, 0), "a client");
+    }
+
+    /// Go's no-follow table: an attempt follows only when its need was not pinned, its label
+    /// follows its use, its need is above 0 and within the bound, and no stop came before it.
+    /// Mutation: follow on a restart (the last row follows).
+    #[test]
+    fn a_restart_does_not_follow() {
+        let (need, bound) = (Mib(4000), Mib(4000));
+        assert!(follows(false, true, need, bound, 0));
+        let rows = [
+            (true, true, need, bound, 0),
+            (false, false, need, bound, 0),
+            (false, true, Mib(0), bound, 0),
+            (false, true, need, Mib(3999), 0),
+            (false, true, need, bound, 1),
+        ];
+        for (pinned, uses, need, bound, stops) in rows {
+            assert!(
+                !follows(pinned, uses, need, bound, stops),
+                "{pinned} {uses} {need:?} {bound:?} {stops}"
+            );
+        }
     }
 
     /// A tick's deltas count a new process and a reused pid whole and say so, and a known one
