@@ -35,7 +35,6 @@ pub enum NeedSource {
 /// A run's request, where its need came from, and whether a stop round must never stop it: its
 /// label is `no_restart` in the needs file, or its command is a container client, which a stop
 /// would kill while its container goes on.
-#[allow(dead_code, reason = "the command start and the record read them")]
 pub struct Asked {
     pub request: Request,
     pub source: NeedSource,

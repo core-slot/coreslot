@@ -1,5 +1,4 @@
 //! The exit statuses of the CLI (PROTOCOL.md section 19) and the streams a command prints on.
-#![allow(dead_code, reason = "used by the commands that later changes write")]
 
 use std::io::{ErrorKind, Stdin, Write};
 use std::process::ExitCode;

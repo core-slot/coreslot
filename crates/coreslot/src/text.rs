@@ -1,5 +1,4 @@
 //! The helpers every command prints with.
-#![allow(dead_code, reason = "used by the commands that later changes write")]
 
 use std::time::Duration;
 
