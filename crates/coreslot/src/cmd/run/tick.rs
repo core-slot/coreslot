@@ -16,7 +16,7 @@ use coreslot_core::engine::reserve::room;
 use coreslot_core::engine::tunables::{post_kill_s, trim_window_s};
 use coreslot_core::hooks;
 use coreslot_core::memsample::{self, HostSample, PERIOD_NS, Reading, Sampler, Tree, TreeTimes};
-use coreslot_core::runstats;
+use coreslot_core::runstats::{self, LabelStats};
 use coreslot_core::spec::{
     HoldName, Kib, Label, Mib, Ns, Pid, ProcRoot, Untrusted, WallNs, format_mib,
 };
@@ -67,6 +67,8 @@ pub struct Attempt<'a> {
     pub stoppable: bool,
     /// The run's memory stops before this attempt.
     pub stops: u64,
+    /// The label's counted runs as the run's request read them.
+    pub stats: &'a LabelStats,
     /// Writes an event of the run.
     pub emit: Emit<'a>,
 }
@@ -145,16 +147,13 @@ impl<'a> Tick<'a> {
         let n = file.read_at(&mut buf, 0).ok()?;
         let mut body = Hold::decode(buf.get(..n)?, a.name).ok()?;
         body.stops = a.stops;
-        let store = a.engine.store();
-        let runs = store.read_runs_of(&body.label).unwrap_or_default();
-        let stats = runstats::of(&body.label, &runs);
-        let share = runstats::normal_share(&stats);
+        let share = runstats::normal_share(a.stats);
         (body.normal_share, body.learned) = (share.unwrap_or(0.0), share.is_some());
-        body.typical_cpu_s = runstats::typical_cpu_s(&stats).unwrap_or(0.0);
+        body.typical_cpu_s = runstats::typical_cpu_s(a.stats).unwrap_or(0.0);
         body.container = program.is_some_and(container_program);
         let bound = config::machine().ok().zip(a.engine.config().ok());
         let bound = bound.map_or(Mib(0), |(m, c)| m.total.saturating_sub(c.reserve));
-        let uses = runstats::follows_use(&stats);
+        let uses = runstats::follows_use(a.stats);
         let follows = follows(a.pinned, uses, a.need, bound, a.stops);
         let trim_window_s = trim_window_s();
         // A test build may shorten the window's floor and default, as the reference client's does.
@@ -163,7 +162,7 @@ impl<'a> Tick<'a> {
             reading.filter(|&n| n > 0).unwrap_or(default)
         };
         let window = match follows {
-            true => runstats::window_s(&stats, tail_s("TailFloorS", TAIL_FLOOR_S))
+            true => runstats::window_s(a.stats, tail_s("TailFloorS", TAIL_FLOOR_S))
                 .unwrap_or_else(|| tail_s("TailDefaultS", TAIL_DEFAULT_S)),
             false => trim_window_s,
         };

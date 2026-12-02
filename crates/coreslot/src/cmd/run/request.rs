@@ -7,7 +7,7 @@ use coreslot_core::config::Paths;
 use coreslot_core::engine::Engine;
 use coreslot_core::memsample;
 use coreslot_core::needs::{self, Entry};
-use coreslot_core::runstats;
+use coreslot_core::runstats::{self, LabelStats};
 use coreslot_core::spec::{Label, Mib, Request, Untrusted, cold_start_mib, format_mib};
 use coreslot_core::store::Store;
 use coreslot_core::wire::escape::escape_human;
@@ -32,13 +32,14 @@ pub enum NeedSource {
     Cold,
 }
 
-/// A run's request, where its need came from, and whether a stop round must never stop it: its
+/// A run's request, where its need came from, whether a stop round must never stop it (its
 /// label is `no_restart` in the needs file, or its command is a container client, which a stop
-/// would kill while its container goes on.
+/// would kill while its container goes on), and its label's counted runs, from the run's one read.
 pub struct Asked {
     pub request: Request,
     pub source: NeedSource,
     pub no_restart: bool,
+    pub stats: LabelStats,
 }
 
 /// What a run that could be stopped and says nothing of `--restart` is told.
@@ -66,11 +67,10 @@ pub fn request(opts: &RunOpts, paths: Option<&Paths>, store: Option<&Store>, io:
         (true, Some(paths)) => entry_of(&label, &paths.needs_file, io),
         _ => Entry::default(),
     };
-    let read = |s: &Store| s.read_runs_of(&label).ok();
-    let runs = store.filter(|_| labelled).and_then(read);
-    let stats = runs.map(|runs| runstats::of(&label, &runs));
-    let learned = stats.as_ref().and_then(runstats::need_of);
-    let typical_s = stats.as_ref().and_then(runstats::typical_s).unwrap_or(0);
+    let runs = store.and_then(|s| s.read_runs_of(&label).ok());
+    let stats = runstats::of(&label, &runs.unwrap_or_default());
+    let learned = runstats::need_of(&stats);
+    let typical_s = runstats::typical_s(&stats).unwrap_or(0);
     let container = opts
         .argv
         .first()
@@ -90,6 +90,7 @@ pub fn request(opts: &RunOpts, paths: Option<&Paths>, store: Option<&Store>, io:
         request,
         source,
         no_restart,
+        stats,
     }
 }
 
