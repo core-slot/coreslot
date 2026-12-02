@@ -242,6 +242,13 @@ fn raw_mode(mode: u32) -> io::Result<Mode> {
     Ok(Mode::from_raw_mode(raw))
 }
 
+/// The `fstat` of `fd`, and its device as `MetadataExt::dev` gives it, with no duplicate of `fd`.
+#[allow(clippy::unnecessary_cast)]
+pub fn stat_fd(fd: BorrowedFd<'_>) -> io::Result<(Stat, u64)> {
+    let st = rfs::fstat(fd)?;
+    Ok((stat_of(&st)?, st.st_dev as u64))
+}
+
 /// `flock(LOCK_EX|LOCK_NB)` on the descriptor's open file description: `true` when it now holds
 /// the lock, `false` when another description holds it. `EINTR` is retried.
 pub fn try_lock_exclusive(fd: BorrowedFd<'_>) -> io::Result<bool> {

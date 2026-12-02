@@ -5,12 +5,11 @@
 //! and whether a person may stop it are each one predicate here.
 
 use std::ffi::OsStr;
-use std::io::Read;
 use std::os::fd::AsFd;
 use std::os::unix::ffi::OsStrExt;
 use std::time::Duration;
 
-use coreslot_sys::fs::{OpenHow, try_lock_exclusive};
+use coreslot_sys::fs::{Dir, OpenHow, try_lock_exclusive};
 
 use crate::config::{self, Config, Machine, Mode};
 use crate::engine::Engine;
@@ -24,8 +23,8 @@ use crate::state::{fresh, room_of};
 use crate::store::degraded::DegradedRecord;
 use crate::store::format::FormatState;
 use crate::store::r#gen::Gen;
-use crate::store::holds::{LiveHold, probe};
-use crate::store::layout::Entry;
+use crate::store::holds::{LiveHold, probe_named};
+use crate::store::layout::{Entry, read_names};
 use crate::store::policy::{FILE_MODE, Stray};
 use crate::store::side::hold_id;
 use crate::store::{Count, Ignored, Store, count};
@@ -551,11 +550,14 @@ impl Engine {
 /// removed meanwhile are skipped, and a malformed body is counted in `malformed`.
 fn queue(st: &Store, malformed: &mut usize) -> Result<Vec<Queued>, StateError> {
     let mut out = Vec::new();
-    for file in st.names(Entry::Queue)? {
+    let Some(d) = st.existing_dir(Entry::Queue)? else {
+        return Ok(out);
+    };
+    for file in read_names(&d, &st.path().join(Entry::Queue.row().name))? {
         let Some(name) = TicketName::parse(file.as_bytes()) else {
             continue;
         };
-        let Some((body, refreshed_ns, dead)) = read_entry(st, Entry::Queue, &file, true)? else {
+        let Some((body, refreshed_ns, dead)) = read_in(st, &d, Entry::Queue, &file, true)? else {
             continue;
         };
         count(Count::Decode);
@@ -596,19 +598,27 @@ pub(crate) fn read_entry(
     name: &OsStr,
     probe_it: bool,
 ) -> Result<Option<(Vec<u8>, i64, bool)>, StateError> {
-    let path = st.path().join(e.row().name).join(name);
-    let mut o = match st.open_entry(e, name, READ) {
+    let d = st.existing_dir(e)?;
+    d.map_or(Ok(None), |d| read_in(st, &d, e, name, probe_it))
+}
+
+/// `read_entry` through `d`, the directory `e` as `existing_dir` checked it.
+fn read_in(
+    st: &Store,
+    d: &Dir,
+    e: Entry,
+    name: &OsStr,
+    probe_it: bool,
+) -> Result<Option<(Vec<u8>, i64, bool)>, StateError> {
+    let path = || st.path().join(e.row().name).join(name);
+    let mut o = match st.open_in(d, e, name, READ) {
         Ok(o) => o,
         Err(Stray::State(err)) => return Err(err),
         Err(_) => return Ok(None),
     };
-    let mut body = Vec::new();
-    let limit = u64::try_from(MAX_BODY_BYTES).unwrap_or(u64::MAX);
-    let read = (&mut o.file)
-        .take(limit.saturating_add(1))
-        .read_to_end(&mut body);
-    read.map_err(|err| Op::Read.at(&path, err))?;
-    let dead = probe_it && probe(&o.file, &path)?;
+    let body = o.read_body(MAX_BODY_BYTES);
+    let body = body.map_err(|err| Op::Read.at(&path(), err))?;
+    let dead = probe_it && probe_named(&o.file, path)?;
     Ok(Some((body, o.stat.mtime_ns, dead)))
 }
 
@@ -906,6 +916,19 @@ mod tests {
         let gate = (snap.watch.level, snap.watch.fresh);
         assert_eq!((b.level, b.fresh), gate);
         assert_eq!(gate, (Level::Yellow, true));
+    }
+
+    /// A listing of N tickets opens `queue/` once, not N + 1 times. Mutation: read each ticket
+    /// through `read_entry`, which reopens `queue/`.
+    #[test]
+    fn the_queue_is_opened_once_per_listing() {
+        let s = Scratch::new();
+        let st = crate::store::policy::tests::open(&s);
+        let ticket = crate::store::publish::tests::ticket;
+        let _tickets = [10, 20, 30].map(|need| ok(st.publish_ticket(&ticket(need), need)));
+        crate::store::DIRS.with(|n| n.set(0));
+        assert_eq!(ok(queue(&st, &mut 0)).len(), 3);
+        assert_eq!(crate::store::DIRS.with(|n| n.get()), 1);
     }
 
     /// A snapshot reads its clock once its reads are done: a hold its run rewrote while the

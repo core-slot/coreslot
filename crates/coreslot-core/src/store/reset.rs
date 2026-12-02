@@ -11,7 +11,7 @@ use coreslot_sys::fs::{Dir, Kind, OpenHow};
 
 use crate::errors::{Op, StateError};
 use crate::store::Store;
-use crate::store::holds::probe;
+use crate::store::holds::probe_named;
 use crate::store::layout::{Entry, LAYOUT, MAX_ENTRIES, read_names};
 use crate::store::policy::{FILE_MODE, Stray, name_matches};
 use crate::store::section::Busy;
@@ -67,7 +67,7 @@ impl Store {
             }
         }
         let mut live = Vec::new();
-        for (e, _, path, names) in listed.iter().filter(|l| l.0.row().lock_carrying) {
+        for (e, d, path, names) in listed.iter().filter(|l| l.0.row().lock_carrying) {
             for name in names.iter().filter(|n| name_matches(*e, n.as_bytes())) {
                 let how = OpenHow {
                     write: false,
@@ -75,12 +75,12 @@ impl Store {
                     append: false,
                     mode: FILE_MODE,
                 };
-                let o = match self.open_entry(*e, name, how) {
+                let o = match self.open_in(d, *e, name, how) {
                     Ok(o) => o,
                     Err(Stray::State(err)) => return Err(State(err)),
                     Err(_) => continue, // gone, or a stray no client owns
                 };
-                if !probe(&o.file, &path.join(name)).map_err(State)? {
+                if !probe_named(&o.file, || path.join(name)).map_err(State)? {
                     live.push(name.clone());
                 }
             }
@@ -178,8 +178,9 @@ mod tests {
     /// A reset of a directory that says format 7 removes the entries of the directories of jobs
     /// (dead ones, a stray, a temporary), the shared files and the leftovers of the older
     /// format, writes format 8, and keeps `admit.lock`'s inode, the configuration, the run log
-    /// and telemetry, a temporary of the state directory and a name it does not know.
-    /// Mutation: remove `log/`.
+    /// and telemetry, a temporary of the state directory and a name it does not know. It opens
+    /// each of the seven directories of jobs once. Mutations: remove `log/`; probe each ticket and
+    /// hold through `open_entry`, which reopens its directory.
     #[test]
     fn a_reset_recreates_format_8_and_keeps_the_logs() {
         let s = Scratch::new();
@@ -223,7 +224,9 @@ mod tests {
             .unwrap()
             .ino();
 
+        crate::store::DIRS.with(|n| n.set(0));
         let done = store.reset().ok().unwrap();
+        assert_eq!(crate::store::DIRS.with(|n| n.get()), 7);
         assert!(done.left.is_empty(), "{:?}", done.left.len());
         assert_eq!(done.removed, 17);
         let mut want: Vec<String> = kept.iter().map(|k| k.to_string()).collect();

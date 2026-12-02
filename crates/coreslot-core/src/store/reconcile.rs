@@ -58,10 +58,13 @@ impl Section<'_> {
         let mut live = LiveIds::default();
         for row in LAYOUT.iter().filter(|r| r.lock_carrying) {
             let e = row.entry;
-            let mut names = store.names(e)?;
+            let Some(d) = store.existing_dir(e)? else {
+                continue;
+            };
+            let mut names = read_names(&d, &store.path.join(row.name))?;
             names.sort();
             for name in names.iter().filter(|n| name_matches(e, n.as_bytes())) {
-                match store.remove_if_dead(e, name, 1) {
+                match store.remove_if_dead_in(&d, e, name, 1) {
                     Ok(true) => removed += 1,
                     Ok(false) => {
                         let ids = match row.per_job {
@@ -295,6 +298,23 @@ mod tests {
             3,
             "a run that removed nothing raised gen"
         );
+    }
+
+    /// Reconciliation opens `queue/` once for its walk, not once more per ticket. Mutation: probe
+    /// each ticket through `remove_if_dead`, which reopens `queue/`.
+    #[test]
+    fn reconciliation_opens_the_queue_once() {
+        let s = Scratch::new();
+        let store = open(&s);
+        let sec = entered(store.enter(Duration::ZERO));
+        let run = |ids: std::ops::Range<u32>| {
+            ids.for_each(|i| dead(&store, Entry::Queue, &id(i).format()));
+            stamp(&store, 1, store.now_ns().0 - 31 * S);
+            crate::store::DIRS.with(|n| n.set(0));
+            assert!(ok(sec.reconcile()).ran);
+            crate::store::DIRS.with(|n| n.get())
+        };
+        assert_eq!(run(1..2), run(2..5));
     }
 
     /// A stray temporary in a directory of jobs is skipped and kept; one in the state directory
