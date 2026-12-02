@@ -26,19 +26,77 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  # Which areas a pull request touches, so that a change to the documents alone does not start the
+  # Rust builds and the conformance suite (three runners each, one of them macOS). Every other event
+  # (a push to main, a manual run, the release's call on its tag) runs everything. The jobs below are
+  # skipped at job level, never by a path filter on the workflow: a skipped job still reports its
+  # required check under its own name, a workflow that never starts reports none. If this job fails,
+  # its outputs are empty and every job runs.
+  changes:
+    name: changes
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      rust: ${{ steps.areas.outputs.rust }}
+      conformance: ${{ steps.areas.outputs.conformance }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: github.event_name == 'pull_request'
+        with:
+          persist-credentials: false
+          # The pull request's merge commit and its first parent, the base it merges into.
+          fetch-depth: 2
+      - name: The areas the change touches
+        id: areas
+        env:
+          EVENT: ${{ github.event_name }}
+        run: |
+          rust=true
+          conformance=true
+          if [ "$EVENT" = pull_request ]; then
+            rust=false
+            conformance=false
+            files="$(git diff --name-only HEAD^1 HEAD)"
+            while IFS= read -r f; do
+              case "$f" in
+                "") ;;
+                # The Rust workspace, and PROTOCOL.md, whose contract inventory a Rust test reads.
+                # The conformance suite runs the Rust binary, so it runs too.
+                crates/* | Cargo.toml | Cargo.lock | rust-toolchain.toml | .cargo/* | deny.toml | PROTOCOL.md)
+                  rust=true
+                  conformance=true ;;
+                # The suite and the Go it imports; the Claude Code hook, whose tests run in that job.
+                conformance/* | internal/* | go.mod | go.sum | integrations/* | .claude-plugin/*)
+                  conformance=true ;;
+                # Documents, records and templates: the repository checks below cover them.
+                *.md | docs/* | evidence/* | calibration/* | LICENSE | .github/ISSUE_TEMPLATE/* | .github/CODEOWNERS) ;;
+                # The workflows, the scripts and anything not listed above.
+                *)
+                  rust=true
+                  conformance=true ;;
+              esac
+            done <<<"$files"
+            printf 'changed:\n%s\n' "$files"
+          fi
+          echo "rust=$rust conformance=$conformance"
+          echo "rust=$rust" >>"$GITHUB_OUTPUT"
+          echo "conformance=$conformance" >>"$GITHUB_OUTPUT"
+
   # What stays of the Go tree is the conformance suite, which runs against the Rust binary built
-  # with its test hooks; and the Claude Code hook's tests, on both systems.
-  conformance:
-    name: conformance / ${{ matrix.os }}
-    runs-on: ${{ matrix.os }}
+  # with its test hooks; and the Claude Code hook's tests, on both systems. One job per runner, not a
+  # matrix: a skipped matrix job reports its unexpanded name, which would never satisfy a required
+  # check.
+  conformance-macos:
+    name: conformance / macos-latest
+    runs-on: macos-latest
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.conformance != 'false' }}
     timeout-minutes: 40
     permissions:
       contents: read
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [macos-latest, ubuntu-24.04, ubuntu-24.04-arm]
-    steps:
+    steps: &conformance-steps
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -73,6 +131,26 @@ jobs:
         working-directory: integrations/claude-code
         run: python3 -m unittest
 
+  conformance-ubuntu:
+    name: conformance / ubuntu-24.04
+    runs-on: ubuntu-24.04
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.conformance != 'false' }}
+    timeout-minutes: 40
+    permissions:
+      contents: read
+    steps: *conformance-steps
+
+  conformance-ubuntu-arm:
+    name: conformance / ubuntu-24.04-arm
+    runs-on: ubuntu-24.04-arm
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.conformance != 'false' }}
+    timeout-minutes: 40
+    permissions:
+      contents: read
+    steps: *conformance-steps
+
   # The repository's own checks: the Go that remains vets, its files keep their hygiene (no local
   # path, no Markdown name that resolves to nothing), and THIRD_PARTY_LICENSES.md is what
   # scripts/licenses.py prints from cargo metadata.
@@ -106,30 +184,21 @@ jobs:
   # contract inventory against the store's layout among them), the release build (on Linux also
   # the static musl build), no hook in a release, a run of the binary a release ships, and the
   # dependency report.
-  rust:
-    name: rust / ${{ matrix.os }}
-    runs-on: ${{ matrix.os }}
+  # One job per runner, for the reason the conformance jobs give.
+  rust-macos:
+    name: rust / macos-latest
+    runs-on: macos-latest
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.rust != 'false' }}
     timeout-minutes: 30
     permissions:
       contents: read
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: macos-latest
-            deny_asset: aarch64-apple-darwin
-            deny_sha256: 901e729e66a544985d85762b75d6e109e06a67372c8176a4faf7ef30ec2468cd
-          - os: ubuntu-24.04
-            musl: x86_64-unknown-linux-musl
-            deny_asset: x86_64-unknown-linux-musl
-            deny_sha256: 9f831cfb5d03a5093c0810091a7bd3b5e4724a1288cbe5718d8ce8cef2590adf
-          - os: ubuntu-24.04-arm
-            musl: aarch64-unknown-linux-musl
-            deny_asset: aarch64-unknown-linux-musl
-            deny_sha256: e35a08517fd126a360361b316af76fbbbb55e608ce765010a9b5a537851b80fd
     env:
       CARGO_DENY_VERSION: 0.22.2 # github.com/EmbarkStudios/cargo-deny, released 2026-11-27
-    steps:
+      MUSL: ""
+      DENY_ASSET: aarch64-apple-darwin
+      DENY_SHA256: 901e729e66a544985d85762b75d6e109e06a67372c8176a4faf7ef30ec2468cd
+    steps: &rust-steps
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -140,8 +209,8 @@ jobs:
           rustup show active-toolchain
 
       - name: musl target
-        if: matrix.musl != ''
-        run: rustup target add "${{ matrix.musl }}"
+        if: env.MUSL != ''
+        run: rustup target add "$MUSL"
 
       - name: cargo fmt
         run: cargo fmt --check
@@ -159,8 +228,8 @@ jobs:
       - name: cargo build --release
         run: |
           cargo build --release --locked
-          if [ -n "${{ matrix.musl }}" ]; then
-            cargo build --release --locked --target "${{ matrix.musl }}"
+          if [ -n "$MUSL" ]; then
+            cargo build --release --locked --target "$MUSL"
           fi
 
       - name: Release binaries hold no test hook
@@ -171,8 +240,8 @@ jobs:
         shell: bash
         run: |
           bins=(target/release/coreslot)
-          if [ -n "${{ matrix.musl }}" ]; then
-            bins+=("target/${{ matrix.musl }}/release/coreslot")
+          if [ -n "$MUSL" ]; then
+            bins+=("target/$MUSL/release/coreslot")
           fi
           for bin in "${bins[@]}"; do
             text="$(strings -a "$bin")"
@@ -188,7 +257,7 @@ jobs:
           # An empty override directory whose path contains a space, like the default macOS one.
           CORESLOT_STATE_DIR: ${{ runner.temp }}/coreslot state
           # The build a release ships: on Linux the static musl one.
-          BIN: target/${{ matrix.musl }}/release/coreslot
+          BIN: target/${{ env.MUSL }}/release/coreslot
         run: |
           mkdir -m 700 "$CORESLOT_STATE_DIR"
           "$BIN" version
@@ -201,13 +270,12 @@ jobs:
         # in this file, which the asset's host cannot move because the file is reviewed with the
         # repository.
         env:
-          ASSET: cargo-deny-${{ env.CARGO_DENY_VERSION }}-${{ matrix.deny_asset }}
-          SHA256: ${{ matrix.deny_sha256 }}
+          ASSET: cargo-deny-${{ env.CARGO_DENY_VERSION }}-${{ env.DENY_ASSET }}
         run: |
           cd "$RUNNER_TEMP"
           curl -fsSL --proto '=https' --tlsv1.2 -o "$ASSET.tar.gz" \
             "https://github.com/EmbarkStudios/cargo-deny/releases/download/${CARGO_DENY_VERSION}/$ASSET.tar.gz"
-          echo "$SHA256  $ASSET.tar.gz" | shasum -a 256 -c -
+          echo "$DENY_SHA256  $ASSET.tar.gz" | shasum -a 256 -c -
           tar -xzf "$ASSET.tar.gz"
           echo "$RUNNER_TEMP/$ASSET" >> "$GITHUB_PATH"
 
@@ -219,3 +287,33 @@ jobs:
         # main red or hold a release with no change of ours.
         continue-on-error: true
         run: cargo-deny check advisories
+
+  rust-ubuntu:
+    name: rust / ubuntu-24.04
+    runs-on: ubuntu-24.04
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.rust != 'false' }}
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    env:
+      CARGO_DENY_VERSION: 0.22.2 # github.com/EmbarkStudios/cargo-deny, released 2026-11-27
+      MUSL: x86_64-unknown-linux-musl
+      DENY_ASSET: x86_64-unknown-linux-musl
+      DENY_SHA256: 9f831cfb5d03a5093c0810091a7bd3b5e4724a1288cbe5718d8ce8cef2590adf
+    steps: *rust-steps
+
+  rust-ubuntu-arm:
+    name: rust / ubuntu-24.04-arm
+    runs-on: ubuntu-24.04-arm
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.rust != 'false' }}
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    env:
+      CARGO_DENY_VERSION: 0.22.2 # github.com/EmbarkStudios/cargo-deny, released 2026-11-27
+      MUSL: aarch64-unknown-linux-musl
+      DENY_ASSET: aarch64-unknown-linux-musl
+      DENY_SHA256: e35a08517fd126a360361b316af76fbbbb55e608ce765010a9b5a537851b80fd
+    steps: *rust-steps
