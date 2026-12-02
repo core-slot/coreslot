@@ -17,7 +17,9 @@ use coreslot_core::engine::tunables::{post_kill_s, trim_window_s};
 use coreslot_core::hooks;
 use coreslot_core::memsample::{self, HostSample, PERIOD_NS, Reading, Sampler, Tree, TreeTimes};
 use coreslot_core::runstats;
-use coreslot_core::spec::{HoldName, Label, Mib, Ns, Pid, ProcRoot, Untrusted, WallNs, format_mib};
+use coreslot_core::spec::{
+    HoldName, Kib, Label, Mib, Ns, Pid, ProcRoot, Untrusted, WallNs, format_mib,
+};
 use coreslot_core::state::tail::{TAIL_DEFAULT_S, TAIL_FLOOR_S};
 use coreslot_core::state::{Tail, fresh};
 use coreslot_core::store::format::FormatState;
@@ -199,11 +201,14 @@ impl<'a> Tick<'a> {
         self.listings = self.listings.saturating_add(1);
         let tree = self.sampler.tree(again(&self.root));
         let read = match &tree {
-            Reading::Measured(t) => Some(t.footprint),
+            Reading::Measured(t) => Some(Kib(t.kib)),
             Reading::Failed | Reading::Exited => None,
         };
         self.m.peak.listing(read);
-        if let Some(m) = read.filter(|_| self.a.need > Mib(0)) {
+        if let Some(m) = read
+            .filter(|_| self.a.need > Mib(0))
+            .map(|k| Mib(k.0 >> 10))
+        {
             self.tail.push(m);
             self.m.peak.readings.push(m);
         }
@@ -636,6 +641,7 @@ mod tests {
             let times = times.to_vec();
             Reading::Measured(Tree {
                 footprint: Mib(1),
+                kib: 1024,
                 times,
             })
         };

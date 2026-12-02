@@ -8,7 +8,7 @@ use coreslot_core::engine::Engine;
 use coreslot_core::engine::errors::{Open, Refusal, Stopped};
 use coreslot_core::engine::ticket::Waiting;
 use coreslot_core::runstats;
-use coreslot_core::spec::{MAX_NEED_MIB, MAX_STOPS, Mib, Request};
+use coreslot_core::spec::{Kib, MAX_NEED_MIB, MAX_STOPS, Mib, Request};
 use coreslot_core::telemetry::{Event, Fields};
 
 use super::child::Launch;
@@ -120,8 +120,7 @@ pub fn queued(
             let runs = engine.store().read_runs().map(|r| r.0).unwrap_or_default();
             least = runstats::peak_need_of(&runstats::of(&req.label, &runs)).unwrap_or(Mib(0));
         }
-        let peak = m.peak.max.unwrap_or(Mib(0));
-        let need = peak.max(asked.request.need).max(least);
+        let need = restart_need(m.peak.max, asked.request.need.max(least));
         (req.need, req.restart, req.arrival) = (need.min(Mib(MAX_NEED_MIB)), true, Some(first));
         source = "restart_peak";
     }
@@ -218,6 +217,12 @@ impl Around for Steps<'_, '_> {
     }
 }
 
+/// The need of a stopped command coming back: the larger of its `peak` before the stop, rounded
+/// up to a whole MiB, and `need`.
+fn restart_need(peak: Option<Kib>, need: Mib) -> Mib {
+    Mib(peak.map_or(0, |k| k.0.div_ceil(1024))).max(need)
+}
+
 /// What a line about a stop at the floor asks of the agent; nothing after a red stop.
 fn ask(floor: bool) -> &'static str {
     if floor { FLOOR_ASK } else { "" }
@@ -231,5 +236,24 @@ fn source_name(s: NeedSource) -> &'static str {
         NeedSource::Learned => "learned",
         NeedSource::Container => "container",
         NeedSource::Cold => "cold",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::peak::Peak;
+    use super::*;
+
+    /// A stopped command comes back with its peak rounded up to a whole MiB, or the need when it
+    /// is larger, as the reference client does: a 2047.5 MiB peak asks for 2048. Mutation: cut
+    /// the peak to whole MiB (it asks for 2047).
+    #[test]
+    fn a_restart_asks_for_its_peak_rounded_up() {
+        let mut p = Peak::default();
+        p.listing(Some(Kib(2_096_640)));
+        assert_eq!(restart_need(p.max, Mib(1)), Mib(2048));
+        assert_eq!(restart_need(Some(Kib(2 << 20)), Mib(1)), Mib(2048));
+        assert_eq!(restart_need(p.max, Mib(3000)), Mib(3000));
+        assert_eq!(restart_need(None, Mib(5)), Mib(5));
     }
 }

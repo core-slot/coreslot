@@ -46,6 +46,8 @@ pub struct TreeTimes {
 #[derive(Debug, PartialEq, Eq)]
 pub struct Tree {
     pub footprint: Mib,
+    /// The footprint in KiB, which a run's peak keeps (section 20).
+    pub kib: u64,
     pub times: Vec<(Pid, TreeTimes)>,
 }
 
@@ -201,8 +203,10 @@ fn tree_sum(pids: &[i32], read: impl Fn(i32) -> Option<ProcUsage>) -> Option<Tre
         };
         times.push((p, t));
     }
-    (!times.is_empty()).then(|| Tree {
-        footprint: Mib(kib.saturating_add(shared) >> 10),
+    let kib = kib.saturating_add(shared);
+    (!times.is_empty()).then_some(Tree {
+        footprint: Mib(kib >> 10),
+        kib,
         times,
     })
 }
@@ -603,7 +607,7 @@ mod tests {
             _ => None,
         };
         let tree = tree_sum(&[2, 3, 4], read).unwrap();
-        assert_eq!(tree.footprint, Mib(150));
+        assert_eq!((tree.footprint, tree.kib), (Mib(150), 150 << 10));
         let times: Vec<_> = tree
             .times
             .iter()

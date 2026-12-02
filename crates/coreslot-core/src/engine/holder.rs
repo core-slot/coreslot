@@ -161,6 +161,7 @@ mod tests {
         let t = times(5 * S, S, None);
         Reading::Measured(Tree {
             footprint: Mib(mib),
+            kib: mib << 10,
             times: vec![(Pid::new(4000).unwrap(), t)],
         })
     }

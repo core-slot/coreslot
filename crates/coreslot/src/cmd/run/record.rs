@@ -325,7 +325,6 @@ impl<'s> Record<'s> {
         let m = e.measured.as_ref();
         let usage = e.started.and_then(|s| s.1);
         let secs = |ns: u64| Duration::from_nanos(ns).as_secs_f64();
-        let kib = |m: Mib| Kib(m.0.saturating_mul(1024));
         let rss = usage.and_then(|u| u.max_rss_kib).map(Kib);
         let need = of.need;
         let window = m.and_then(|m| gap(&m.peak.readings, need).filter(|_| need > Mib(0)));
@@ -338,8 +337,8 @@ impl<'s> Record<'s> {
             user_s: usage.map(|u| secs(u.user_ns)),
             sys_s: usage.map(|u| secs(u.sys_ns)),
             tick_share: m.and_then(|m| watch::share(m.closed.0, m.closed.1, m.closed.2)),
-            mem_peak_kib: m.and_then(|m| m.peak.max).map(kib).max(rss),
-            mem_sustained_kib: m.and_then(|m| m.peak.sustained).map(kib),
+            mem_peak_kib: m.and_then(|m| m.peak.max).max(rss),
+            mem_sustained_kib: m.and_then(|m| m.peak.sustained),
             mem_window_s: window.map(|n| (n as f64).min(MAX_WINDOW_S)),
             stops: u32::from(stopped.is_some()) * of.stops,
             exit: i32::from(e.status.code()),
@@ -373,8 +372,8 @@ impl<'s> Record<'s> {
         if let Some(by) = by {
             f = f.with("stopped_by", by);
         }
-        if let Some(p) = m.map(|m| &m.peak).filter(|p| p.samples > 0) {
-            f = f.with("mean_footprint_mib", p.sum_mib / p.samples);
+        if let Some(mean) = m.and_then(|m| m.peak.mean()) {
+            f = f.with("mean_footprint_mib", mean);
         }
         if let Some(ns) = m.and_then(|m| m.cpu_ns) {
             f = f.with("tree_cpu_s", secs(ns));
