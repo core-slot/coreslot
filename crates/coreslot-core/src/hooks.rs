@@ -71,7 +71,8 @@ hooks! {
 ///   process at once.
 /// - `<dir>/readings`: while it exists, its "Name value" lines replace the machine readings of
 ///   those names, re-read as the offset file is. Besides the readings' Go field names, `CalmS`,
-///   `PostKillS` and `TrimWindowS` carry what the suite once set in a configuration file, and
+///   `PostKillS` and `TrimWindowS` carry what the suite once set in a configuration file,
+///   `TailFloorS` and `TailDefaultS` the reservation window's floor and default, and
 ///   `FailListing` makes the next N listings fail.
 /// - `CORESLOT_TESTHOOK_HEADROOM_MIB`: a decimal number of MiB that replaces the kernel's headroom.
 /// - `CORESLOT_TESTHOOK_DOCKER_SOCKET`: the one Docker socket a run under a state directory

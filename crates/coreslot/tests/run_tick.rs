@@ -47,6 +47,17 @@ impl Scratch {
     /// `coreslot run --mem 1M --label LABEL FLAGS -- /bin/sh -c SCRIPT RELEASE` with no coreslot
     /// context inherited but `env`, its stderr in a file; the file `RELEASE` ends the command.
     fn start(&self, label: &str, flags: &[&str], script: &str, env: &[(&str, &str)]) -> Run {
+        self.start_learned(label, &[&["--mem", "1M"], flags].concat(), script, env)
+    }
+
+    /// [`Scratch::start`] with no `--mem` of its own: the need is the label's, or `flags`'s.
+    fn start_learned(
+        &self,
+        label: &str,
+        flags: &[&str],
+        script: &str,
+        env: &[(&str, &str)],
+    ) -> Run {
         let mut cmd = Command::new(BIN);
         for (name, _) in std::env::vars_os().filter(|(n, _)| n.as_bytes().starts_with(b"CORESLOT_"))
         {
@@ -56,8 +67,7 @@ impl Scratch {
         cmd.env("CORESLOT_TESTHOOK_DIR", self.0.join("hooks"))
             .envs(env.iter().copied());
         let (release, err) = (self.0.join(format!("{label}.release")), self.0.join(label));
-        cmd.args(["run", "--mem", "1M", "--label", label])
-            .args(flags);
+        cmd.args(["run", "--label", label]).args(flags);
         cmd.args(["--", "/bin/sh", "-c", script]).arg(&release);
         cmd.stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -286,6 +296,52 @@ fn the_sample_lists_the_live_holds_and_is_recorded() {
     let samples = || std::fs::read_to_string(state.join("telemetry/samples.jsonl"));
     until("L in a sample line", || {
         samples().is_ok_and(|l| l.contains(&job))
+    });
+    assert_eq!(r.finish(), 0, "{}", r.stderr());
+}
+
+/// A learned run whose command uses far less than its need follows what it uses once its label's
+/// window has passed. The readings hook lowers the window's floor to 1 s and its default to 2 s,
+/// as in the reference client's test build, and three lines of the label carrying a window of 1 s
+/// make it 2 s. Mutation: ignore `TailFloorS`, and the window of 120 s keeps the need it asked.
+#[test]
+fn a_learned_run_follows_its_use_once_its_window_has_passed() {
+    use coreslot_core::spec::{Kib, Label};
+    use coreslot_core::store::runlog::RunRecord;
+    use std::os::unix::fs::DirBuilderExt;
+    let s = Scratch::new("follow");
+    let state = s.0.join("state");
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&state)
+        .unwrap();
+    std::fs::write(state.join("config.toml"), "[memory]\nreserve = \"1000M\"\n").unwrap();
+    s.readings("TailFloorS 1\nTailDefaultS 2\n");
+    let store = s.store();
+    for _ in 0..3 {
+        let r = RunRecord {
+            time_ns: store.now_ns(),
+            label: Label::new(b"big".to_vec()).unwrap(),
+            waited_s: 0.0,
+            ran_s: 1.0,
+            user_s: None,
+            sys_s: None,
+            tick_share: None,
+            mem_peak_kib: Some(Kib(4 << 20)),
+            mem_sustained_kib: None,
+            mem_window_s: Some(1.0),
+            stops: 0,
+            exit: 0,
+            fail_open: String::new(),
+            container: false,
+        };
+        assert!(store.append_run(&r).is_ok());
+    }
+    let headroom = [("CORESLOT_TESTHOOK_HEADROOM_MIB", "7000")];
+    let r = s.start_learned("big", &["--restart=no"], WAIT, &headroom);
+    until("a need below the one asked", || {
+        s.hold("big")
+            .is_some_and(|h| h.1.asked.0 == 4096 && h.1.need.0 < 4096)
     });
     assert_eq!(r.finish(), 0, "{}", r.stderr());
 }

@@ -18,7 +18,7 @@ use coreslot_core::hooks;
 use coreslot_core::memsample::{self, HostSample, PERIOD_NS, Reading, Sampler, TreeTimes};
 use coreslot_core::runstats;
 use coreslot_core::spec::{HoldName, Label, Mib, Ns, Pid, ProcRoot, Untrusted, WallNs, format_mib};
-use coreslot_core::state::tail::TAIL_DEFAULT_S;
+use coreslot_core::state::tail::{TAIL_DEFAULT_S, TAIL_FLOOR_S};
 use coreslot_core::state::{Tail, fresh};
 use coreslot_core::store::format::FormatState;
 use coreslot_core::store::holds::LiveHold;
@@ -149,8 +149,14 @@ impl<'a> Tick<'a> {
         let follows =
             !a.pinned && runstats::follows_use(&stats) && a.need > Mib(0) && a.need <= bound;
         let trim_window_s = trim_window_s();
+        // A test build may shorten the window's floor and default, as the reference client's does.
+        let tail_s = |name, default| {
+            let reading = hooks::reading(name).and_then(|n| u64::try_from(n).ok());
+            reading.filter(|&n| n > 0).unwrap_or(default)
+        };
         let window = match follows {
-            true => runstats::window_s(&stats).unwrap_or(TAIL_DEFAULT_S),
+            true => runstats::window_s(&stats, tail_s("TailFloorS", TAIL_FLOOR_S))
+                .unwrap_or_else(|| tail_s("TailDefaultS", TAIL_DEFAULT_S)),
             false => trim_window_s,
         };
         let label = escape_human(&Untrusted::new(body.label.as_bytes().to_vec()));
