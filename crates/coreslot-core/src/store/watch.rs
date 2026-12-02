@@ -70,6 +70,7 @@ struct Body {
 struct SampleBody {
     #[serde(skip_serializing_if = "Option::is_none")]
     host: Option<HostBody>,
+    #[serde(deserialize_with = "crate::watch::null_is_empty")]
     jobs: Vec<JobBody>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     live: Vec<String>,

@@ -1,9 +1,9 @@
 //! A run's tick and watchdog through the built binary on a temporary state directory, with the
 //! machine readings stepped through the readings hook: a floor round stops the newest victim and
 //! nothing else, observe mode and a do-not-stop mark stop nothing, a failed listing is written as
-//! the holder writes it, and a panic in the sample leaves the command its status. Every command
-//! ends by itself within 30 s, every run is killed when its test lets go of it, and the tests
-//! signal only the runs they started.
+//! the holder writes it, a panic in the sample leaves the command its status, a learned run
+//! follows its use and a kept run says so. Every command ends by itself within 30 s, every run is
+//! killed when its test lets go of it, and the tests signal only the runs they started.
 #![cfg(feature = "testhooks")]
 
 use std::cell::RefCell;
@@ -344,4 +344,41 @@ fn a_learned_run_follows_its_use_once_its_window_has_passed() {
             .is_some_and(|h| h.1.asked.0 == 4096 && h.1.need.0 < 4096)
     });
     assert_eq!(r.finish(), 0, "{}", r.stderr());
+}
+
+/// A run whose hold the last red round kept says so once, with the round's estimate: the record
+/// reaches the line from `watch.json` as the reference client writes it, a detector with no stop
+/// list spelled `null`. Mutation: refuse `null` for the list, and the record is read as the empty
+/// state, which says nothing.
+#[test]
+fn a_kept_run_says_so_once() {
+    let s = Scratch::new("kept");
+    s.readings(CALM);
+    let r = s.start("K", &["--restart=no"], WAIT, &[]);
+    let hold = s.ticked("K").format().unwrap();
+    let store = s.store();
+    let sec = store.enter(BOUND).ok().unwrap();
+    let path = s.0.join("state/watch.json");
+    let mut w: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    let round = w["sample"]["host"]["wall_ns"].as_u64().unwrap();
+    let kept = serde_json::json!({"deadline_ns": round + 9_000_000_000, "left_s": 9, "done": 0.8,
+        "round_ns": round});
+    let d = &mut w["detector"];
+    (d["last_round_ns"], d["stop"]) = (round.into(), serde_json::Value::Null);
+    d["kept"] = serde_json::json!({ hold: kept });
+    std::fs::write(&path, w.to_string()).unwrap();
+    drop(sec);
+    let said = "coreslot: kept `/bin/sh -c ";
+    let why = " running (memory red, about 9 s left, 80% done, until ";
+    until("the kept line", || {
+        let err = r.stderr();
+        err.contains(said) && err.contains(why)
+    });
+    assert_eq!(r.finish(), 0, "{}", r.stderr());
+    assert_eq!(
+        r.stderr().matches("coreslot: kept ").count(),
+        1,
+        "{}",
+        r.stderr()
+    );
 }
