@@ -280,17 +280,23 @@ impl Section<'_> {
     /// Renames `log/runs.jsonl` to `runs.1.jsonl`, replacing the older generation, when it is
     /// still at or above 10 MiB.
     pub fn rotate_run_log(&self) -> Result<(), StateError> {
-        let Some(d) = self.store.existing_dir(Entry::Log)? else {
+        self.rotate(Entry::Log, RUN_LOG, RUN_LOG_OLD, ROTATE_RUN_LOG_AT)
+    }
+
+    /// Renames the file `f` of the directory `e` to `old`, replacing the older generation,
+    /// when it is at or above `at` bytes; an absent directory or file rotates nothing.
+    pub(crate) fn rotate(&self, e: Entry, f: &str, old: &str, at: u64) -> Result<(), StateError> {
+        let Some(d) = self.store.existing_dir(e)? else {
             return Ok(());
         };
-        let dir = self.store.path.join(Entry::Log.row().name);
-        let (name, old) = (OsStr::new(RUN_LOG), OsStr::new(RUN_LOG_OLD));
+        let dir = self.store.path.join(e.row().name);
+        let (name, old) = (OsStr::new(f), OsStr::new(old));
         let st = match d.stat_at(name) {
             Err(e) if e.kind() == NotFound => return Ok(()),
             st => st.map_err(|e| unusable(&dir.join(name), e))?,
         };
         check(&dir.join(name), &st, false, ENTRY_CLOSED)?;
-        if st.size < ROTATE_RUN_LOG_AT {
+        if st.size < at {
             return Ok(());
         }
         match d.stat_at(old) {

@@ -28,6 +28,8 @@ pub struct WatchState {
     pub sample: Option<HostSample>,
     /// The running holds as their runs last wrote them.
     pub holds: Vec<RunningHold>,
+    /// Every live hold at the sample, running or not; none when it was not read.
+    pub live: Vec<HoldName>,
     /// The admission room, negative when the holds reserve more than there is.
     pub room: i64,
     /// How far the headroom is under the reserve.
@@ -43,6 +45,7 @@ impl Default for WatchState {
             sampled_ns: WallNs(0),
             sample: None,
             holds: Vec::new(),
+            live: Vec::new(),
             room: 0,
             short: Mib(0),
             detector: Detector::default(),
@@ -69,6 +72,8 @@ struct SampleBody {
     #[serde(skip_serializing_if = "Option::is_none")]
     host: Option<HostBody>,
     jobs: Vec<JobBody>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    live: Vec<String>,
     room_mib: i64,
     short_mib: u64,
 }
@@ -153,6 +158,11 @@ fn decode(b: Body) -> Option<WatchState> {
         sampled_ns: (b.sampled_ns >= 0).then_some(WallNs(b.sampled_ns))?,
         sample,
         holds: s.jobs.into_iter().map(hold).collect::<Option<_>>()?,
+        live: s
+            .live
+            .iter()
+            .filter_map(|n| HoldName::parse(n.as_bytes()))
+            .collect(),
         room: s.room_mib,
         short: mib(s.short_mib)?,
         detector: b.detector,
@@ -194,6 +204,7 @@ fn encode(w: &WatchState) -> Body {
         sample: SampleBody {
             host,
             jobs: w.holds.iter().map(job).collect(),
+            live: w.live.iter().filter_map(HoldName::format).collect(),
             room_mib: w.room,
             short_mib: w.short.0,
         },
@@ -351,6 +362,27 @@ mod tests {
         std::fs::remove_file(&p).unwrap();
         std::fs::create_dir(&p).unwrap();
         assert_eq!(store.read_watch(), WatchState::default());
+    }
+
+    /// Every live hold is written as `sample.live` and read back; none writes no key, and a name
+    /// that does not parse is not read. Mutation: omit `live` from the body.
+    #[test]
+    fn the_live_holds_round_trip_and_none_writes_no_key() {
+        let s = Scratch::new();
+        let store = open(&s);
+        let sec = entered(store.enter(WAIT));
+        let live = vec![HoldName::parse(HOLD.as_bytes()).unwrap()];
+        let w = WatchState { live, ..state() };
+        ok(sec.write_watch(&w));
+        assert_eq!(store.read_watch(), w);
+        let p = s.state().join("watch.json");
+        let body = || serde_json::from_slice::<Value>(&std::fs::read(&p).unwrap()).unwrap();
+        assert_eq!(body()["sample"]["live"], serde_json::json!([HOLD]));
+        ok(sec.write_watch(&state()));
+        assert_eq!(body()["sample"].get("live"), None);
+        let bad = format!(r#"{{"sample":{{"live":["x","{HOLD}"]}}}}"#);
+        std::fs::write(&p, bad).unwrap();
+        assert_eq!(store.read_watch().live, w.live);
     }
 
     /// A shortest 17-digit double, as 1/11 is written, reads back as it was. Mutation: parse

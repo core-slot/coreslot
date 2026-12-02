@@ -25,10 +25,12 @@ use coreslot_core::store::holds::LiveHold;
 use coreslot_core::store::layout::Entry;
 use coreslot_core::store::publish::HoldLock;
 use coreslot_core::store::side::hold_id;
-use coreslot_core::watch::{self, Detector, NoRound, RunningHold, StopRound};
+use coreslot_core::telemetry::{Recorder, SampleInputs};
+use coreslot_core::watch::{self, Detector, NoRound, RunningHold};
 use coreslot_core::wire::bodies::Hold;
 use coreslot_core::wire::escape::escape_human;
 use coreslot_core::wire::strict::MAX_BODY_BYTES;
+use coreslot_sys::host::TelemetryReadings;
 use coreslot_sys::spawn::Child;
 
 use super::peak::Peak;
@@ -77,6 +79,10 @@ pub struct Tick<'a> {
     no_cpu: NoCpu,
     listings: u64,
     running: Vec<RunningHold>,
+    /// Writes the sample line, which names no run; and the last sample this run took with its
+    /// readings, which the next one's CPU rates are taken against.
+    rec: Recorder<'a>,
+    last: Option<(HostSample, TelemetryReadings)>,
     /// The hold's name, label and command as the watchdog's lines name them.
     hold: String,
     label: String,
@@ -124,6 +130,7 @@ impl<'a> Tick<'a> {
             false => trim_window_s,
         };
         let label = escape_human(&Untrusted::new(body.label.as_bytes().to_vec()));
+        let rec = Recorder::new(store, "", &body.label, true);
         let mut t = Tick {
             tail: Tail::new(a.need, usize::try_from(window).unwrap_or(usize::MAX)),
             command: command_text(a.argv),
@@ -139,6 +146,8 @@ impl<'a> Tick<'a> {
             no_cpu: NoCpu::default(),
             listings: 0,
             running: Vec::new(),
+            rec,
+            last: None,
             label,
             watch: Watch::default(),
             peak: Peak::default(),
@@ -283,9 +292,10 @@ impl<'a> Tick<'a> {
         self.running.clear();
         self.running
             .extend(live.iter().filter_map(|h| running(h, now.wall)));
+        w.live.clear();
         if host.is_some() {
-            let names: Vec<HoldName> = live.iter().map(|h| h.name.clone()).collect();
-            w.detector.prune(&names);
+            w.live.extend(live.iter().map(|h| h.name.clone()));
+            w.detector.prune(&w.live);
         }
         w.detector
             .advance(w.sample.as_ref(), host.as_ref(), &self.running);
@@ -301,7 +311,9 @@ impl<'a> Tick<'a> {
             watch::choose(d, &self.running, short, h.wall_ns, post_kill_s(), observe)
         });
         if cfg.telemetry {
-            sample_line(&SampleInputs {
+            let readings = coreslot_sys::host::telemetry_readings();
+            let mine = |p: &&(HostSample, _)| w.sample.is_some_and(|s| s.wall_ns == p.0.wall_ns);
+            let inputs = SampleInputs {
                 time: now.wall,
                 host: host.as_ref(),
                 detector: &w.detector,
@@ -312,7 +324,14 @@ impl<'a> Tick<'a> {
                 headroom: m.headroom,
                 reserve: cfg.reserve,
                 short,
-            });
+                ncpu: coreslot_sys::host::ncpu(),
+                load1_milli: coreslot_sys::host::load1_milli().ok(),
+                pressure_level: coreslot_sys::host::pressure_level().ok(),
+                readings: &readings,
+                prev: self.last.as_ref().filter(mine).map(|(h, r)| (h, r)),
+            };
+            let _ = self.rec.sample(&sec, &inputs); // a failed line is the line's loss alone
+            self.last = host.map(|h| (h, readings));
         }
         (w.sample, w.room, w.short, w.sampled_ns) = (host, room_mib, short, now.wall);
         std::mem::swap(&mut w.holds, &mut self.running);
@@ -321,27 +340,6 @@ impl<'a> Tick<'a> {
         written.ok().map(|()| w.detector)
     }
 }
-
-/// What the sample line of `samples.jsonl` is made of, gathered inside the section by the tick
-/// that took the machine sample: the detector after its step and the round, the running holds
-/// as the sample read them and every live hold with its label and need, and the room.
-#[allow(dead_code, reason = "the recorder's sample line reads them")]
-pub struct SampleInputs<'a> {
-    pub time: WallNs,
-    pub host: Option<&'a HostSample>,
-    pub detector: &'a Detector,
-    pub round: &'a Result<StopRound, NoRound>,
-    pub running: &'a [RunningHold],
-    pub live: &'a [LiveHold],
-    pub room: i64,
-    pub headroom: Option<Mib>,
-    pub reserve: Mib,
-    pub short: Mib,
-}
-
-/// Appends the sample line, inside the section, once the telemetry files are rotated. It writes
-/// nothing yet: the recorder's sample line is not built.
-fn sample_line(_: &SampleInputs<'_>) {}
 
 /// `r` again: a root is not `Copy`.
 fn again(r: &ProcRoot) -> ProcRoot {

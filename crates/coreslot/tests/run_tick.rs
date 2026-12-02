@@ -260,3 +260,28 @@ fn a_panic_in_the_sample_leaves_the_command_its_status() {
     );
     assert!(s.hold("P").is_none(), "the hold was left");
 }
+
+/// With telemetry on, the shared sample lists every live hold in `watch.json` and its line in
+/// `samples.jsonl` names the running hold with its label. Mutation: write no live hold (the wait
+/// for it runs out).
+#[test]
+fn the_sample_lists_the_live_holds_and_is_recorded() {
+    use std::os::unix::fs::DirBuilderExt;
+    let s = Scratch::new("live");
+    let state = s.0.join("state");
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&state)
+        .unwrap();
+    std::fs::write(state.join("config.toml"), "[telemetry]\nenabled = true\n").unwrap();
+    s.readings(CALM);
+    let r = s.start("L", &["--restart=no"], WAIT, &[]);
+    let hold = s.ticked("L");
+    until("L live", || s.store().read_watch().live.contains(&hold));
+    let job = format!(r#""hold":"{}","label":"L""#, hold.format().unwrap());
+    let samples = || std::fs::read_to_string(state.join("telemetry/samples.jsonl"));
+    until("L in a sample line", || {
+        samples().is_ok_and(|l| l.contains(&job))
+    });
+    assert_eq!(r.finish(), 0, "{}", r.stderr());
+}
