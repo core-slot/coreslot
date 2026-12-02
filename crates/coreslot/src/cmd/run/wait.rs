@@ -65,6 +65,7 @@ pub fn wait<'e>(
     let start = RealClock.now().mono;
     let not_at_once = Waited::Refused(Refusal::NotAdmittedAtOnce {
         container: req.real_memory,
+        restart: None,
     });
     let enqueued_by = match opts.no_wait {
         true => end.into_iter().chain([after(start, NO_WAIT_FOR)]).min(),

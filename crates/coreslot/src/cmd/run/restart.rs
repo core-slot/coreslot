@@ -5,13 +5,15 @@
 use std::ffi::OsString;
 
 use coreslot_core::engine::Engine;
-use coreslot_core::engine::errors::{Open, Refusal};
+use coreslot_core::engine::errors::{Open, Refusal, Stopped};
+use coreslot_core::engine::ticket::Waiting;
 use coreslot_core::runstats;
 use coreslot_core::spec::{MAX_NEED_MIB, MAX_STOPS, Mib, Request};
+use coreslot_core::telemetry::{Event, Fields};
 
 use super::child::Launch;
 use super::failopen::{self, Outside};
-use super::record::Record;
+use super::record::{Record, on_timeout, signal_name};
 use super::request::{Asked, NeedSource};
 use super::signals::SIGINT;
 use super::tick::Shared;
@@ -37,23 +39,36 @@ pub fn queued(
     opts: &RunOpts,
     env: &[(OsString, OsString)],
 ) -> ExitStatus {
-    let mut rec = Record::new();
+    let on = engine.config().is_ok_and(|c| c.telemetry);
+    let mut rec = Record::new(engine.store(), &asked.request.label, on);
     let end = opts.timeout.map(|t| after(RealClock.now().mono, t));
-    let mut req = asked.request.clone();
+    let (mut req, mut source) = (asked.request.clone(), source_name(asked.source));
     let (mut reasons, mut floor, mut least) = (Vec::new(), false, Mib(0));
     let cmd = command_text(&opts.argv);
     loop {
-        rec.attempt();
-        let mut own = Steps(req.restart.then(|| Shared::new(engine, &req.label)));
+        rec.attempt(u32::try_from(reasons.len()).unwrap_or(MAX_STOPS) + 1);
+        let tick = req.restart.then(|| Shared::new(engine, &req.label));
+        let mut own = Steps {
+            rec: &mut rec,
+            engine,
+            req: &req,
+            source,
+            opts,
+            tick,
+        };
         let waited = wait::wait(engine, (&req, end), opts, &mut launch.events, io, &mut own);
         let grant = match waited {
             Waited::Granted(g) => g,
             w => {
-                let stop = reasons.last().map(|why| (why, ask(floor)));
-                return not_granted(io, launch, engine, (&req, opts, env), w, stop);
+                let stop = reasons.last().map(|why: &String| Stopped {
+                    command: cmd.clone(),
+                    why: why.clone(),
+                    floor,
+                });
+                return not_granted(io, launch, (engine, &mut rec), (&req, opts, env), w, stop);
             }
         };
-        rec.admitted();
+        rec.admitted(engine, &grant, &req);
         let (first, name) = (grant.arrival_ns, grant.name.clone());
         let stops = reasons.len();
         let e = super::run_granted(
@@ -62,7 +77,7 @@ pub fn queued(
             (engine, grant),
             env,
             (opts, asked),
-            (&rec, stops),
+            (&mut rec, stops),
         );
         let killed = e.killed();
         let Some(m) = e.measured.filter(|_| killed) else {
@@ -75,10 +90,14 @@ pub fn queued(
         floor = stopped.floor;
         let (why, ask) = (reasons.last().map_or("", String::as_str), ask(floor));
         if opts.no_wait {
-            let line = format!(
-                "{cmd} was stopped for memory ({why}) and not restarted because of --no-wait{ask}"
-            );
-            return said(io, &line);
+            let restart = Some(Stopped {
+                command: cmd,
+                why: why.to_owned(),
+                floor,
+            });
+            let container = req.real_memory;
+            let r = Refusal::NotAdmittedAtOnce { container, restart };
+            return support::refusal(io, "run", &r, Some(engine));
         }
         if reasons.len() >= MAX_STOPS as usize {
             let status = support::refusal(io, "run", &Refusal::GaveUp(name), Some(engine));
@@ -104,76 +123,98 @@ pub fn queued(
         let peak = m.peak.max.unwrap_or(Mib(0));
         let need = peak.max(asked.request.need).max(least);
         (req.need, req.restart, req.arrival) = (need.min(Mib(MAX_NEED_MIB)), true, Some(first));
+        source = "restart_peak";
     }
 }
 
-/// What a wait that gave no grant ends the run of `req` with, after `stop`, the last stop's
-/// reason and what it asks, for a restart: a restart's timeout refuses, and never runs outside
-/// the budget.
+/// What a wait that gave no grant ends the run of `req` with, after `stop`, the last stop, for a
+/// restart: a restart's timeout refuses, and never runs outside the budget. The record writes how
+/// the wait ended.
 fn not_granted(
     io: &mut Io,
     launch: &mut Launch<'_>,
-    engine: &Engine,
+    (engine, rec): (&Engine, &mut Record<'_>),
     (req, opts, env): (&Request, &RunOpts, &[(OsString, OsString)]),
     w: Waited<'_>,
-    stop: Option<(&String, &str)>,
+    stop: Option<Stopped>,
 ) -> ExitStatus {
     let timeout = opts.timeout.unwrap_or_default();
+    let fields = Fields::default();
     let failure = match w {
         Waited::Granted(_) => return ExitStatus::Internal,
         Waited::Interrupted(sig) => {
             if sig == SIGINT {
                 let _ = io.err("coreslot: interrupted while waiting");
             }
+            rec.wait_end(Event::Interrupted, fields.with("signal", signal_name(sig)));
             return ExitStatus::ChildSignal(sig);
         }
         Waited::TimedOut => {
-            if let Some((why, ask)) = stop {
-                let text = Refusal::Timeout(timeout).text();
-                let within = text.strip_prefix("not admitted within ").unwrap_or(&text);
-                let d = within.split(" (--timeout)").next().unwrap_or(within);
-                let cmd = command_text(&opts.argv);
-                let line = format!(
-                    "{cmd} was stopped for memory ({why}) and not restarted: the run's --timeout of {d} ran out{ask}"
-                );
-                return said(io, &line);
-            }
-            if opts.on_timeout == OnTimeout::Run {
+            let on = on_timeout(opts.on_timeout);
+            rec.wait_end(Event::Timeout, fields.with("on_timeout", on));
+            if stop.is_none() && opts.on_timeout == OnTimeout::Run {
                 let why = Outside::TimedOut(timeout);
-                return failopen::run_outside(io, launch, why, Some(engine), req, env);
+                return failopen::run_outside(io, launch, why, (Some(engine), Some(rec)), req, env);
             }
-            Refusal::Timeout(timeout)
+            Refusal::Timeout(timeout, stop)
         }
         Waited::Refused(Refusal::Strict(e)) => {
-            return super::failed(io, launch, opts, Open::State(e), Some(engine), req, env);
+            if opts.strict {
+                rec.wait_end(Event::Refused, fields.with("reason", "strict"));
+            }
+            let e = Open::State(e);
+            return super::failed(io, launch, opts, e, (Some(engine), Some(rec)), req, env);
         }
         Waited::Refused(Refusal::OtherFormat(n)) => {
-            return super::failed(
-                io,
-                launch,
-                opts,
-                Open::OtherFormat(n),
-                Some(engine),
-                req,
-                env,
-            );
+            let e = Open::OtherFormat(n);
+            return super::failed(io, launch, opts, e, (Some(engine), Some(rec)), req, env);
         }
-        Waited::Refused(r) => r,
+        Waited::Refused(r) => {
+            match r {
+                Refusal::Cancelled => rec.wait_end(Event::Cancelled, fields),
+                Refusal::NotAdmittedAtOnce { .. } => {
+                    rec.wait_end(Event::Refused, fields.with("reason", "no_wait"));
+                }
+                _ => {}
+            }
+            r
+        }
     };
     support::refusal(io, "run", &failure, Some(engine))
 }
 
-/// What the run does around its wait's steps: a restart's own tick.
-struct Steps<'e>(Option<Shared<'e>>);
+/// What the run does around its wait's steps: the record of each, and a restart's own tick.
+struct Steps<'r, 'e> {
+    rec: &'r mut Record<'e>,
+    engine: &'e Engine,
+    req: &'r Request,
+    source: &'static str,
+    opts: &'r RunOpts,
+    /// A restart's part in the shared tick.
+    tick: Option<Shared<'e>>,
+}
 
-impl Around for Steps<'_> {
+impl Around for Steps<'_, '_> {
+    fn enqueued(&mut self) {
+        self.rec
+            .enqueued(self.engine, self.req, self.source, self.opts);
+    }
+
     /// A restart takes its part in the tick in a section entry of its own just before each step,
     /// while a hold is live, so that the watch state its step reads is fresh and calm is measured
     /// when no command's run ticks: the step itself does not tick.
     fn before_step(&mut self) {
-        if let Some(own) = &mut self.0 {
+        if let Some(own) = &mut self.tick {
             own.tick(RealClock.now(), true);
         }
+    }
+
+    fn stepped(&mut self, w: Option<&Waiting>) {
+        self.rec.stepped(w.map(|w| w.reason));
+    }
+
+    fn line(&mut self, w: &Waiting) {
+        self.rec.waiting(self.engine, self.req, w);
     }
 }
 
@@ -182,8 +223,13 @@ fn ask(floor: bool) -> &'static str {
     if floor { FLOOR_ASK } else { "" }
 }
 
-/// Says `line` and ends the run with the refusal code.
-fn said(io: &mut Io, line: &str) -> ExitStatus {
-    io.err(&format!("coreslot: {line}"))
-        .map_or_else(|s| s, |()| ExitStatus::Refusal)
+/// Where a need came from, as the record names it.
+fn source_name(s: NeedSource) -> &'static str {
+    match s {
+        NeedSource::Flag => "flag",
+        NeedSource::Pin => "pin",
+        NeedSource::Learned => "learned",
+        NeedSource::Container => "container",
+        NeedSource::Cold => "cold",
+    }
 }

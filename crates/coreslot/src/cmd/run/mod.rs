@@ -26,10 +26,12 @@ use coreslot_core::engine::env::child_env;
 use coreslot_core::engine::errors::{Open, Refusal};
 use coreslot_core::engine::grant::Grant;
 use coreslot_core::engine::nested::{Nested, decide_nested};
+use coreslot_core::errors::StateError;
 use coreslot_core::hooks;
-use coreslot_core::memsample::Sampler;
-use coreslot_core::spec::{Request, WallNs};
+use coreslot_core::memsample::{Reading, Sampler};
+use coreslot_core::spec::{Pid, ProcRoot, Request, WallNs};
 use coreslot_core::store::Store;
+use coreslot_core::telemetry::{Event, Fields};
 use coreslot_sys::event::EventLoop;
 use coreslot_sys::spawn::{Child, shield_inherited_hold, stdin_is_foreground_terminal};
 
@@ -38,12 +40,14 @@ use crate::exit::{ExitStatus, Io};
 use crate::support::{self, RealClock};
 use child::Launch;
 use failopen::Outside;
-use record::{Ended, Record};
+use record::{Ended, Of, Record};
 use request::{Asked, NeedSource};
-use tick::{Attempt, Tick};
+use tick::{Attempt, Emit, Tick};
 
 /// The period of a granted run's timer: its command's tree is listed every second.
 const LISTING_EVERY: Duration = Duration::from_secs(1);
+/// The period of the `live` event of a run outside the budget, which no sample sees.
+const LIVE_EVERY: Duration = Duration::from_secs(30);
 
 /// Runs `opts`. Its first act shields an inherited hold's descriptor, before anything can start
 /// a process. It builds the request reading what it needs of the state directory, and decides
@@ -74,19 +78,13 @@ pub fn run(opts: &RunOpts, io: &mut Io) -> ExitStatus {
         events,
     };
     let req = &asked.request;
-    match nested {
-        Nested::PassThrough { .. } => {
-            return nested::pass_through(io, &mut launch, None, req, &env);
-        }
-        Nested::Unbudgeted { reason } => {
-            return nested::pass_through(io, &mut launch, Some(&reason), req, &env);
-        }
-        Nested::Own { .. } => {}
+    if !matches!(nested, Nested::Own { .. }) {
+        return nested::pass_through(io, &mut launch, &nested, (seen.as_ref(), req), &env);
     }
     drop(seen);
     let engine = match Engine::open() {
         Ok(engine) => engine,
-        Err(e) => return failed(io, &mut launch, opts, e, None, req, &env),
+        Err(e) => return failed(io, &mut launch, opts, e, (None, None), req, &env),
     };
     if let Some(e) = request::restart_missing(opts, &asked) {
         return io.err(&e.text()).map_or_else(|s| s, |()| ExitStatus::Usage);
@@ -104,12 +102,13 @@ pub(super) fn failed(
     launch: &mut Launch<'_>,
     opts: &RunOpts,
     e: Open,
-    engine: Option<&Engine>,
+    (engine, rec): (Option<&Engine>, Option<&mut Record<'_>>),
     req: &Request,
     env: &[(OsString, OsString)],
 ) -> ExitStatus {
     if !opts.strict {
-        return failopen::run_outside(io, launch, Outside::Failed(e), engine, req, env);
+        let why = Outside::Failed(e);
+        return failopen::run_outside(io, launch, why, (engine, rec), req, env);
     }
     let r = match e {
         Open::State(e) => Refusal::Strict(e),
@@ -122,16 +121,17 @@ pub(super) fn failed(
 /// `asked` with `opts` after `stops` memory stops, releases the grant and records the attempt in
 /// `rec`, and returns how the command ended. A release that finds the hold's name no longer names
 /// its file has written nothing into the state directory as it now exists, and neither does the
-/// run, not even its run-log line.
+/// run, not even its run-log line; the release's other failures leave its hold to reconciliation.
 pub(super) fn run_granted(
     io: &mut Io,
     launch: &mut Launch<'_>,
     (engine, grant): (&Engine, Grant<'_>),
     inherited: &[(OsString, OsString)],
     (opts, asked): (&RunOpts, &Asked),
-    (rec, stops): (&Record, usize),
+    (rec, stops): (&mut Record<'_>, usize),
 ) -> Ended {
-    let env = child_env(Some(&grant.name), None, false, inherited);
+    let env = child_env(Some(&grant.name), None, rec.on(), inherited);
+    let emit = &mut |e, f: Fields| rec.emit(e, &f);
     let attempt = Attempt {
         engine,
         hold: &grant.hold,
@@ -141,48 +141,56 @@ pub(super) fn run_granted(
         pinned: matches!(asked.source, NeedSource::Flag | NeedSource::Pin),
         stoppable: opts.restart == Some(true) && !asked.no_restart,
         stops: u64::try_from(stops).unwrap_or(u64::MAX),
+        emit,
     };
-    let e = start_ticking(io, launch, &env, Some(grant.hold.as_fd()), Some(attempt));
+    let e = start_ticking(
+        io,
+        launch,
+        &env,
+        Some(grant.hold.as_fd()),
+        (Some(attempt), None),
+    );
     let stopped = e.measured.as_ref().is_some_and(|m| m.stopped.is_some());
     if e.killed() && !stopped {
         let _ = io.err("coreslot: ended by SIGKILL from outside coreslot; not restarted");
     }
-    let need = grant.need;
-    if let Err(err) = grant.release() {
+    let (name, need) = (grant.name.clone(), grant.need);
+    if let Err(err @ (StateError::NotLinked { .. } | StateError::OtherInode { .. })) =
+        grant.release()
+    {
         let line = format!(
             "coreslot: state error at release: {}; nothing more was written into the state \
              directory, not even the run log",
             err.text()
         );
         let _ = io.err(&line);
+        rec.stop();
         return e;
     }
     let stops = u32::try_from(stops).unwrap_or(u32::MAX).saturating_add(1);
-    rec.ended((io, engine), &e, (&asked.request.label, need, stops));
+    let of = Of {
+        hold: Some(&name),
+        need,
+        stops,
+        outside: None,
+        log: true,
+    };
+    rec.ended(io, &e, of);
     e
 }
 
 /// Starts the command of `launch` with the environment `env` and `hold` at its descriptor 3, else
-/// the inherited descriptor 3 the run kept, and returns the run's status once the command has
-/// ended: its own, or 127, 126 or 70, said, for a command that did not start. A signal that
-/// arrived before the start ends the run with 128 and its number, the command not started.
-fn start_command(
+/// the inherited descriptor 3 the run kept, with `attempt`, a granted run's, its tick every second
+/// while the command runs, or with `live`, a run's outside the budget, its `live` event every 30 s,
+/// and returns how the command ended: its own status, or 127, 126 or 70, said, for a command that
+/// did not start. A signal that arrived before the start ends the run with 128 and its number, the
+/// command not started.
+pub(super) fn start_ticking(
     io: &mut Io,
     launch: &mut Launch<'_>,
     env: &[(OsString, OsString)],
     hold: Option<BorrowedFd<'_>>,
-) -> ExitStatus {
-    start_ticking(io, launch, env, hold, None).status
-}
-
-/// [`start_command`], and with `attempt`, a granted run's, its tick every second while the
-/// command runs; how the command ended.
-fn start_ticking(
-    io: &mut Io,
-    launch: &mut Launch<'_>,
-    env: &[(OsString, OsString)],
-    hold: Option<BorrowedFd<'_>>,
-    attempt: Option<Attempt<'_>>,
+    (attempt, live): (Option<Attempt<'_>>, Option<Emit<'_>>),
 ) -> Ended {
     let ended = |status| Ended {
         status,
@@ -201,10 +209,19 @@ fn start_ticking(
         Err(e) => return ended(io.err(&e.notice).map_or_else(|s| s, |()| e.status)),
     };
     let mut tick = attempt.and_then(|a| Tick::start(a, &child, started, terminal));
-    if tick.is_some() && launch.events.arm_timer(LISTING_EVERY).is_err() {
-        tick = None;
+    let mut live = live.map(|emit| (emit, Sampler::new()));
+    let every = if live.is_some() {
+        LIVE_EVERY
+    } else {
+        LISTING_EVERY
+    };
+    if (tick.is_some() || live.is_some()) && launch.events.arm_timer(every).is_err() {
+        (tick, live) = (None, None);
     }
-    let on_timer = &mut |c: &Child| second(&mut tick, c, io);
+    let on_timer = &mut |c: &Child| match &mut live {
+        Some((emit, sampler)) => live_line(emit, sampler, c, started),
+        None => second(&mut tick, c, io),
+    };
     let status = child::supervise(&child, &mut launch.events, terminal, on_timer);
     let usage = child.try_reap().ok().flatten().map(|(_, u)| u);
     Ended {
@@ -225,6 +242,23 @@ fn second(tick: &mut Option<Tick<'_>>, child: &Child, io: &mut Io) {
         let line =
             "coreslot: the watchdog stopped on an internal error; the command runs on unwatched";
         let _ = io.err(line);
+    }
+}
+
+/// Writes the `live` event of a run outside the budget: the footprint of `child`'s tree, started
+/// at `started`, at this listing. A listing that fails writes none.
+fn live_line(emit: Emit<'_>, sampler: &mut Sampler, child: &Child, started: WallNs) {
+    let Some(pid) = Pid::new(i64::from(child.pid())) else {
+        return;
+    };
+    if let Reading::Measured(t) = sampler.tree(ProcRoot {
+        pid,
+        start: started,
+    }) {
+        emit(
+            Event::Live,
+            Fields::default().with("footprint_mib", t.footprint.0),
+        );
     }
 }
 

@@ -25,7 +25,7 @@ use coreslot_core::store::holds::LiveHold;
 use coreslot_core::store::layout::Entry;
 use coreslot_core::store::publish::HoldLock;
 use coreslot_core::store::side::hold_id;
-use coreslot_core::telemetry::{Recorder, SampleInputs};
+use coreslot_core::telemetry::{Event, Fields, Recorder, SampleInputs};
 use coreslot_core::watch::{self, Detector, Level, NoRound, RunningHold};
 use coreslot_core::wire::bodies::Hold;
 use coreslot_core::wire::escape::escape_human;
@@ -65,15 +65,22 @@ pub struct Attempt<'a> {
     pub stoppable: bool,
     /// The run's memory stops before this attempt.
     pub stops: u64,
+    /// Writes an event of the run.
+    pub emit: Emit<'a>,
 }
 
+/// Where a run writes its events.
+pub type Emit<'a> = &'a mut dyn FnMut(Event, Fields);
+
 /// What a run's ticks measured of an attempt, for its record: the listings, the stop that ended
-/// it, and its time over the ticks whose paging gate was closed.
+/// it, its time over the ticks whose paging gate was closed, and the tree's user and system time
+/// over all its ticks, `None` before the first.
 pub struct Measured {
     pub peak: Peak,
     pub stopped: Option<Stopped>,
     pub closed: (Ns, Ns, Ns),
     pub container: bool,
+    pub cpu_ns: Option<u64>,
 }
 
 /// What a run's ticks carry from one to the next for the attempt of one grant.
@@ -170,6 +177,7 @@ impl<'a> Tick<'a> {
                 stopped: None,
                 closed: (Ns(0), Ns(0), Ns(0)),
                 container: false,
+                cpu_ns: None,
             },
         };
         let no_stop = t.watch.no_stop.update(marked(t.a.engine.store(), t.a.name));
@@ -203,6 +211,8 @@ impl<'a> Tick<'a> {
             Reading::Measured(t) => deltas(&mut self.prev, &t.times),
             Reading::Failed | Reading::Exited => (NO_TIME, true),
         };
+        let cpu = self.m.cpu_ns.get_or_insert(0);
+        *cpu = cpu.saturating_add(d.user_ns).saturating_add(d.sys_ns);
         // A child born and reaped between two ticks leaves no time a tick sees: a tree that keeps
         // making processes never counts as quiet.
         let active = read.is_none() || fresh;
@@ -267,7 +277,11 @@ impl<'a> Tick<'a> {
         let marked = || marked(store, name);
         let kill = || self.a.stoppable && child.signal_group(SIGKILL).unwrap_or(false);
         let say = &mut |line: String| _ = io.err(&format!("coreslot: {line}"));
-        if let Some(s) = self.watch.act(det.as_ref(), &seen, marked, kill, say) {
+        let emit = &mut *self.a.emit;
+        if let Some(s) = self
+            .watch
+            .act(det.as_ref(), &seen, marked, kill, (say, emit))
+        {
             self.m.stopped = Some(s);
         }
     }
@@ -289,11 +303,20 @@ impl<'a> Tick<'a> {
             && self.a.hold.rewrite(store, &self.body).is_ok()
     }
 
-    /// Says what the hold now reserves at the first write of a trim and of each new target.
+    /// Says what the hold now reserves at the first write of a trim, which the record writes,
+    /// and of each new target.
     fn say_trimmed(&mut self, io: &mut Io) {
         let b = &self.body;
         if !b.trimmed || self.said_target == Some(b.target) {
             return;
+        }
+        if self.said_target.is_none() {
+            let f = Fields::default()
+                .with("hold", &self.hold)
+                .with("asked_mib", b.asked.0)
+                .with("need_mib", b.need.0)
+                .with("footprint_mib", b.footprint.0);
+            (self.a.emit)(Event::Trim, f);
         }
         self.said_target = Some(b.target);
         let how = match b.target.map(format_mib) {
