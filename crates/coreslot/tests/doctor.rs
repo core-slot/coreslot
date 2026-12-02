@@ -98,11 +98,14 @@ fn has(out: &str, wants: &[&str]) {
 const FIX: &str = "`coreslot doctor --clear` removes the record";
 
 /// Each exit status with the lines that go with it: 0 healthy; 3 for a degraded record alone, the
-/// section's holder named; 75 for a clear while another client is inside the section; 1 for an
-/// invalid configuration, another or a malformed `FORMAT` and a directory open to group or others,
-/// which is named with the `chmod` that fixes it; 75 for a clear under another format, which
-/// changes nothing; and a reset that went ahead exits 0 though the report after it finds a
-/// problem. Mutations: leave the `chmod` out, and the mode row reddens; exit with the report's
+/// section's holder named; 70 for a clear while another client is inside the section, as the Go
+/// client's; 1 for an invalid configuration, another or a malformed `FORMAT` and a directory open
+/// to group or others, which is named with the `chmod` that fixes it; 75 for a clear under another
+/// or a malformed format, in doctor's own words, which changes nothing; 1 for a clear or a reset
+/// of a directory that cannot be used, and a reset that went ahead exits 0 though the report after
+/// it finds a problem. Mutations: leave the `chmod` out, and the mode row reddens; map the unusable
+/// directory's state error back to 75, and its rows read 75; give a held section 75, or print the
+/// malformed `FORMAT` as the engine's state error, and their rows redden; exit with the report's
 /// status after a reset, and the reset row reads 1.
 #[test]
 fn each_exit_status_says_why() {
@@ -149,15 +152,9 @@ fn each_exit_status_says_why() {
         ],
     );
     let (code, _, err) = doctor(&s.state(), &["--clear"]);
-    assert_eq!(code, 75, "{err}");
-    has(
-        &err,
-        &[
-            "coreslot: doctor --clear refused: the admission section stayed held for 1s; it \
-                 is held by pid ",
-            "; nothing was changed\n",
-        ],
-    );
+    let held = "coreslot: doctor --clear: cannot enter the admission section: another client \
+                held it for 2s\n";
+    assert_eq!((code, err.as_str()), (70, held));
     drop(sec);
     let (code, out, _) = doctor(&s.state(), &["--clear"]);
     assert_eq!(code, 0, "{out}");
@@ -206,7 +203,7 @@ fn each_exit_status_says_why() {
     }
     ok(st.record_degraded(b"test"));
     for (format, why) in [
-        ("x", "refused: state error: malformed FORMAT "),
+        ("x", "refused: FORMAT is malformed (malformed FORMAT "),
         (
             "9",
             "refused: state format 9 is not supported; run coreslot doctor --reset\n",
@@ -239,6 +236,49 @@ fn each_exit_status_says_why() {
             " (not checked)\n1 problem found\n",
         ],
     );
+    for state in [s.state(), PathBuf::from("relative/state")] {
+        mode(0o750);
+        for (args, want) in [
+            (&["--clear"][..], "coreslot: doctor --clear: state error: "),
+            (&["--reset"], "coreslot: doctor --reset: state error: "),
+            (&[], ""),
+        ] {
+            let (code, _, err) = doctor(&state, args);
+            assert!(code == 1 && err.starts_with(want), "{args:?} {code} {err}");
+        }
+        mode(0o700);
+    }
+}
+
+/// Go's rows for an entry that cannot be read: `doctor --reset` and `--clear` exit 1 with the I/O
+/// error's own text (`TestUnreadableStateEntryExitStatuses`).
+#[test]
+#[ignore = "the I/O error's own text (`open …`) arrives with a later engine change"]
+fn an_unreadable_entry_is_a_problem() {
+    let s = Scratch::new("unreadable");
+    let st = ok(Store::open(&s.state()));
+    let sec = st.enter(Duration::from_secs(5)).ok().unwrap();
+    ok(sec.bump_gen());
+    drop(sec);
+    ok(st.record_degraded(b"fail-open: test"));
+    s.write("queue/.keep", "");
+    s.write("holds/.keep", "");
+    for (entry, arg) in [
+        ("queue", "--reset"),
+        ("holds", "--reset"),
+        ("gen", "--clear"),
+        ("degraded", "--clear"),
+        ("FORMAT", "--clear"),
+    ] {
+        let p = s.state().join(entry);
+        let mode = |m| std::fs::set_permissions(&p, PermissionsExt::from_mode(m)).unwrap();
+        mode(0);
+        let (code, _, err) = doctor(&s.state(), &[arg]);
+        mode(0o700);
+        let want = format!("coreslot: doctor {arg}: open ");
+        let read = err.starts_with(&want) && err.contains("permission denied");
+        assert!(code == 1 && read, "{entry} {arg}: {code} {err}");
+    }
 }
 
 /// A hold of this process started now, labelled `label`.
