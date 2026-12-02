@@ -54,10 +54,9 @@ var (
 	bins      struct{ coreslot, child string }
 )
 
-// Build builds the coreslot CLI and the helper child with the coreslot_testhooks tag, once per
-// test binary, and returns the CLI's path. When CORESLOT_BIN names a coreslot binary built with
-// its test hooks, the suite runs that binary instead of building the CLI; the child is built
-// either way.
+// Build returns the path of the coreslot binary the suite runs, which CORESLOT_BIN must name: the
+// Rust binary built with its test hooks (`cargo build -p coreslot --features testhooks`). It
+// builds the helper child with the coreslot_testhooks tag, once per test binary.
 func Build(t *testing.T) (bin string) {
 	t.Helper()
 	buildOnce.Do(func() {
@@ -66,18 +65,20 @@ func Build(t *testing.T) (bin string) {
 			buildErr = err
 			return
 		}
+		given := os.Getenv("CORESLOT_BIN")
+		if given == "" {
+			buildErr = fmt.Errorf("CORESLOT_BIN is not set: build the binary with " +
+				"`cargo build -p coreslot --features testhooks` and set CORESLOT_BIN to target/debug/coreslot")
+			return
+		}
+		if bins.coreslot, buildErr = filepath.Abs(given); buildErr != nil {
+			return
+		}
 		builds := []struct {
 			out       *string
 			pkg, name string
 		}{
-			{&bins.coreslot, "./cmd/coreslot", "coreslot"},
 			{&bins.child, "./conformance/child", "child"},
-		}
-		if given := os.Getenv("CORESLOT_BIN"); given != "" {
-			if bins.coreslot, buildErr = filepath.Abs(given); buildErr != nil {
-				return
-			}
-			builds = builds[1:]
 		}
 		for _, b := range builds {
 			out := filepath.Join(buildDir, b.name)

@@ -1,26 +1,29 @@
 name: release
 
-# A v* tag on a commit of main builds the release archives with GoReleaser, attests their build
-# provenance, and only then publishes the GitHub release. Tags are pushed by the maintainer only.
+# A v* tag on a commit of main builds the release archives, attests their build provenance, and
+# only then publishes the GitHub release. Tags are pushed by the maintainer only. A manual run is a
+# dry run: it builds, checksums, attests and verifies the archives of the commit it runs on, and
+# publishes nothing.
 #
-#   on-main -> ci -> build (read-only) -> attest (the only job that can sign) -> publish (the only
-#   job that writes)
+#   tag -> ci -> build (one runner per target, read-only) -> checksums (read-only) -> attest (the
+#   only job that can sign) -> publish (the only job that writes)
 #
-# GoReleaser builds with --skip=publish: the open-source GoReleaser cannot split building from
-# publishing, so the publish job creates the release itself, from the archives the attest job
-# attested, after checking them against checksums.txt and, with `gh attestation verify`, each
-# against its attestation.
+# The publish job creates the release itself, from the archives the attest job attested, after
+# checking them against checksums.txt and, with `gh attestation verify`, each against its
+# attestation.
 
 on:
   push:
     tags:
       - "v*"
+  workflow_dispatch:
 
 permissions: {}
 
 jobs:
-  # A tag on a commit that is not on main (a feature branch, a fork's commit) releases nothing.
-  on-main:
+  # A tag on a commit that is not on main (a feature branch, a fork's commit), or one that names
+  # another version than the crates', releases nothing.
+  tag:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
@@ -30,58 +33,114 @@ jobs:
         with:
           fetch-depth: 0 # every branch's history, so origin/main exists
           persist-credentials: false
-      - name: The tagged commit is on main
+      - name: The tagged commit is on main and the tag names the crate version
+        if: github.event_name == 'push'
         run: |
           if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
             echo "::error::$GITHUB_REF_NAME ($GITHUB_SHA) is not on main; tag a commit of main"
             exit 1
           fi
+          version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')
+          if [ "$GITHUB_REF_NAME" != "v$version" ]; then
+            echo "::error::$GITHUB_REF_NAME does not name the crate version $version"
+            exit 1
+          fi
 
   # The release is built only from a commit that passes every check a pull request gets.
   ci:
-    needs: on-main
+    needs: tag
     uses: ./.github/workflows/ci.yml
     permissions:
       contents: read
 
   build:
     needs: ci
-    runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    name: build (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
     permissions:
       contents: read
+    strategy:
+      matrix:
+        include:
+          - { os: macos-latest, target: aarch64-apple-darwin, system: darwin_arm64 }
+          - { os: ubuntu-24.04, target: x86_64-unknown-linux-musl, system: linux_amd64 }
+          - { os: ubuntu-24.04-arm, target: aarch64-unknown-linux-musl, system: linux_arm64 }
+    env:
+      TARGET: ${{ matrix.target }}
+      # No AppleDouble files in a macOS archive.
+      COPYFILE_DISABLE: "1"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          fetch-depth: 0
           persist-credentials: false
-      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+      - name: Toolchain from rust-toolchain.toml, and the target
+        run: |
+          rustup toolchain install
+          rustup target add "$TARGET"
+      - name: cargo build --release
+        run: cargo build --release --locked --target "$TARGET"
+      - name: The binary runs and names the crate version and the protocol format
+        run: |
+          version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')
+          got=$("target/$TARGET/release/coreslot" version)
+          want="coreslot $version (protocol formats: 8)"
+          if [ "$got" != "$want" ]; then
+            echo "::error::coreslot version printed '$got', want '$want'"
+            exit 1
+          fi
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+      - name: The archive
+        env:
+          SYSTEM: ${{ matrix.system }}
+        run: |
+          archive="coreslot_${VERSION}_$SYSTEM.tar.gz"
+          mkdir -p "$RUNNER_TEMP/stage" dist
+          cp "target/$TARGET/release/coreslot" LICENSE README.md PROTOCOL.md CHANGELOG.md \
+            THIRD_PARTY_LICENSES.md "$RUNNER_TEMP/stage/"
+          tar -czf "dist/$archive" -C "$RUNNER_TEMP/stage" \
+            coreslot LICENSE README.md PROTOCOL.md CHANGELOG.md THIRD_PARTY_LICENSES.md
+          tar -tzvf "dist/$archive"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          # The toolchain CI tests and scans with, so the released binaries carry the standard
-          # library fixes govulncheck saw; no cache a pull request could have written.
-          go-version: stable
-          cache: false
-      - name: Install GoReleaser, attestation verified
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: scripts/install-goreleaser.sh
-      - name: GoReleaser
-        run: goreleaser release --clean --skip=publish
-        env:
-          # The tag that started this run. Without it GoReleaser picks one of the tags on the
-          # commit, and a release candidate tagged on the same commit names the archives.
-          GORELEASER_CURRENT_TAG: ${{ github.ref_name }}
+          name: archive-${{ matrix.system }}
+          path: dist/*.tar.gz
+          if-no-files-found: error
+
+  # checksums.txt names every archive with its digest.
+  checksums:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: archive-*
+          merge-multiple: true
+          path: ${{ runner.temp }}/dist
+      - name: checksums.txt
+        working-directory: ${{ runner.temp }}/dist
+        run: |
+          set -- ./*.tar.gz
+          if [ "$#" -ne 3 ]; then
+            echo "::error::want 3 archives, found: $*"
+            exit 1
+          fi
+          sha256sum -- *.tar.gz > checksums.txt
+          cat checksums.txt
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: dist
           path: |
-            dist/*.tar.gz
-            dist/checksums.txt
+            ${{ runner.temp }}/dist/*.tar.gz
+            ${{ runner.temp }}/dist/checksums.txt
           if-no-files-found: error
 
   # The one job that signs. It runs no build and nothing from the checkout.
   attest:
-    needs: build
+    needs: checksums
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -101,9 +160,10 @@ jobs:
         with:
           subject-checksums: ${{ runner.temp }}/dist/checksums.txt
 
-  # The one job that writes, and only after the archives were attested.
+  # The one job that writes, and only after the archives were attested. A dry run verifies and
+  # stops before the release is created.
   publish:
-    needs: [build, attest]
+    needs: attest
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -130,6 +190,7 @@ jobs:
               --source-ref "$GITHUB_REF"
           done
       - name: Publish the GitHub release
+        if: github.event_name == 'push'
         working-directory: ${{ runner.temp }}/dist
         env:
           GH_TOKEN: ${{ github.token }}
