@@ -17,16 +17,18 @@ use coreslot_core::memsample::{self, Reading, Sampler};
 use coreslot_core::spec::{FORMAT, Mib, Pid, ProcRoot, Untrusted, format_mib};
 use coreslot_core::store::degraded::DegradedRecord;
 use coreslot_core::store::format::FormatState;
+use coreslot_core::store::section::Busy;
 use coreslot_core::wire::escape::escape_human;
 use coreslot_sys::fs::{Dir, FsKind};
 
 use crate::cli::DoctorOpts;
 use crate::cmd::status::{degraded_since, unread};
 use crate::exit::{ExitStatus, Io};
-use crate::support::{
-    CANCEL_WAIT, RealClock, ignored_text, open_engine, refusal, section_holder_text,
-};
+use crate::support::{RealClock, ignored_text, refusal, section_holder_text};
 use crate::text::{duration_text, label_text, plural};
+
+/// How long `--clear` waits to enter the admission section, as the Go client's side writes did.
+const CLEAR_WAIT: Duration = Duration::from_secs(2);
 
 /// Acts on `--clear` or `--reset`, then reports. Exits 1 when the report found a problem, else 3
 /// while degraded mode is recorded, else 0; a refused clear or reset exits 75, and a state error
@@ -54,7 +56,9 @@ fn act(reset: bool, io: &mut Io) -> Result<bool, ExitStatus> {
     } else {
         "doctor --clear"
     };
-    let Some(engine) = open_engine(io, what, true).map_err(as_problem)? else {
+    let opened = Engine::open_read_only();
+    let opened = opened.map_err(|e| refusal(io, what, &Refusal::DoctorState(e), None))?;
+    let Some(engine) = opened else {
         // Nothing has run: there is nothing to clear or reset, and nothing to create.
         let said = match reset {
             true => "reset: nothing to reset, no state directory yet (nothing has run)",
@@ -68,29 +72,12 @@ fn act(reset: bool, io: &mut Io) -> Result<bool, ExitStatus> {
     }
 }
 
-/// A state error that keeps `--clear` or `--reset` from acting is a problem doctor found, 1, not
-/// a refusal.
-fn as_problem(s: ExitStatus) -> ExitStatus {
-    match s {
-        ExitStatus::Refusal => ExitStatus::DoctorProblem,
-        s => s,
-    }
-}
-
-/// Prints `r` as `what`'s refusal and gives its status: 1 for a state error, else 75.
-fn refuse(io: &mut Io, what: &str, r: &Refusal, engine: &Engine) -> ExitStatus {
-    let s = refusal(io, what, r, Some(engine));
-    match r {
-        Refusal::Strict(_) => as_problem(s),
-        _ => s,
-    }
-}
-
 /// The reset, and what it removed and kept. One that could not remove every entry removed the
 /// rest all the same and exits 1.
 fn reset_dir(io: &mut Io, engine: &Engine) -> Result<bool, ExitStatus> {
     let what = "doctor --reset";
-    let done = engine.reset().map_err(|r| refuse(io, what, &r, engine))?;
+    let done = engine.reset();
+    let done = done.map_err(|r| refusal(io, what, &r, Some(engine)))?;
     if let Some(e) = done.left.first() {
         let (removed, left) = (done.removed, done.left.len());
         let said = io.err(&format!(
@@ -112,29 +99,43 @@ fn reset_dir(io: &mut Io, engine: &Engine) -> Result<bool, ExitStatus> {
 }
 
 /// Removes the degraded record inside the section. A `FORMAT` this client does not implement, or
-/// a malformed one, keeps it (75): a client never writes into a directory whose format it has not
-/// understood. A `FORMAT` that cannot be read at all is a state error.
+/// a malformed one, keeps it (75, in doctor's own words, which point at the reset): a client never
+/// writes into a directory whose format it has not understood. A state error that keeps it from
+/// acting is a problem (1); a section held past its wait is not a state error (70).
 fn clear(io: &mut Io, engine: &Engine) -> Result<(), ExitStatus> {
     let (what, st) = ("doctor --clear", engine.store());
-    match st.read_format() {
-        FormatState::Other(n) => return Err(refuse(io, what, &Refusal::OtherFormat(n), engine)),
-        FormatState::Malformed(e @ StateError::MalformedFormat { .. }) => {
-            return Err(refusal(io, what, &Refusal::Strict(e), Some(engine)));
-        }
-        FormatState::Malformed(e) => return Err(refuse(io, what, &e.into(), engine)),
-        FormatState::Absent | FormatState::Ours => {}
+    let failed = |io: &mut Io, e| refusal(io, what, &Refusal::DoctorState(e), Some(engine));
+    let why = match st.read_format() {
+        FormatState::Other(n) => Refusal::OtherFormat(n).text(),
+        FormatState::Malformed(e @ StateError::MalformedFormat { .. }) => format!(
+            "FORMAT is malformed ({}); `coreslot doctor --reset` rewrites it when nothing is live",
+            e.text()
+        ),
+        FormatState::Malformed(e) => return Err(failed(io, e)),
+        FormatState::Absent | FormatState::Ours => String::new(),
+    };
+    if !why.is_empty() {
+        let said = io.err(&format!("coreslot: {what} refused: {}", escaped(&why)));
+        return Err(said.err().unwrap_or(ExitStatus::Refusal));
     }
-    let record = st
-        .degraded()
-        .map_err(|e| refuse(io, what, &e.into(), engine))?;
-    if record.is_none() {
+    if st.degraded().map_err(|e| failed(io, e))?.is_none() {
         return io.out("clear: no degraded record");
     }
-    let sec = st.enter(CANCEL_WAIT);
-    let sec = sec.map_err(|b| refuse(io, what, &b.into(), engine))?;
+    let sec = match st.enter(CLEAR_WAIT) {
+        Ok(sec) => sec,
+        Err(Busy::State(e)) => return Err(failed(io, e)),
+        Err(Busy::OtherFormat(n)) => {
+            return Err(refusal(io, what, &Refusal::OtherFormat(n), Some(engine)));
+        }
+        Err(Busy::Held) => {
+            let held = "cannot enter the admission section: another client held it for 2s";
+            let said = io.err(&format!("coreslot: {what}: {held}"));
+            return Err(said.err().unwrap_or(ExitStatus::Internal));
+        }
+    };
     let cleared = sec.clear_degraded();
     drop(sec);
-    cleared.map_err(|e| refuse(io, what, &e.into(), engine))?;
+    cleared.map_err(|e| failed(io, e))?;
     io.out("clear: removed the degraded record")
 }
 
