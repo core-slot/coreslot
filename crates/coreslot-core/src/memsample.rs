@@ -93,6 +93,7 @@ impl Sampler {
             self.failed += 1;
             return Err(ListingFailed);
         }
+        crate::store::count(crate::store::Count::ProcTable);
         self.table.refresh().map_err(|_| ListingFailed)
     }
 
@@ -120,6 +121,12 @@ impl Sampler {
     /// more than 1 s after the root's. A pid that started later was reused by another process.
     pub fn alive(&mut self, root: ProcRoot) -> Result<bool, ListingFailed> {
         Ok(alive_in(self.list()?, &root))
+    }
+
+    /// For each root, from one listing, whether it is still listed, as [`Sampler::alive`] says.
+    pub fn alive_each(&mut self, roots: &[ProcRoot]) -> Result<Vec<bool>, ListingFailed> {
+        let procs = self.list()?;
+        Ok(roots.iter().map(|r| alive_in(procs, r)).collect())
     }
 
     /// Whether `root` or a process below it is container work: a program named `docker`,

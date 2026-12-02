@@ -419,12 +419,16 @@ impl Engine {
         };
         let total = reading.map_or(Mib(0), |(_, m)| m.total);
         let marked = |m: &[TicketId], id: Option<TicketId>| id.is_some_and(|id| m.contains(&id));
-        let holds = live.iter().map(|h| {
-            let root = ProcRoot {
+        let roots: Vec<ProcRoot> = (live.iter())
+            .map(|h| ProcRoot {
                 pid: h.name.pid,
                 start: h.name.start_ns,
-            };
-            let alive = sampler.as_mut().and_then(|s| s.alive(root).ok());
+            })
+            .collect();
+        // One listing of the process table for every hold: on Linux a listing reads all of /proc.
+        let alive = sampler.as_mut().and_then(|s| s.alive_each(&roots).ok());
+        let holds = live.iter().enumerate().map(|(i, h)| {
+            let alive = alive.as_ref().and_then(|a| a.get(i).copied());
             let (id, exited) = (hold_id(&h.name), owner_exited(h.name.pid, alive));
             hold_view(
                 h,
@@ -757,8 +761,9 @@ mod tests {
 
     /// A store's snapshot lists the holds in name order and the tickets in queue order, an
     /// override ahead of the names and a dead ticket at position 0; a victim of this process is
-    /// stoppable, one at pid 1 is not. Mutation: leave the overrides out of the queue order, and
-    /// the first ticket is the wrong one.
+    /// stoppable, one at pid 1 is not; the process table is listed once for the three holds.
+    /// Mutations: leave the overrides out of the queue order, and the first ticket is the wrong
+    /// one; list the process table for each hold (3 listings).
     #[test]
     fn a_snapshot_orders_holds_by_name_and_tickets_by_queue() {
         if !alone("engine::report::tests::a_snapshot_orders_holds_by_name_and_tickets_by_queue") {
@@ -793,7 +798,9 @@ mod tests {
             mono: crate::spec::MonoNs(0),
             host: HostNs(0),
         };
+        crate::store::counted();
         let snap = ok(e.snapshot(Some(&mut Sampler::new()), || clock));
+        assert_eq!(crate::store::counted()[4], 1, "process-table listings");
         let starts: Vec<i64> = snap.holds.iter().map(|h| h.start_ns.0 - now.0).collect();
         assert_eq!(starts, [0, 1, 2]);
         let stoppable: Vec<bool> = snap.holds.iter().map(|h| h.stoppable).collect();

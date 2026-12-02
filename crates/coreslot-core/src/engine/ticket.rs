@@ -1239,8 +1239,8 @@ pub(crate) mod tests {
             waiting(step(&mut third, 1_000)),
             (3, WaitReason::BehindTicket)
         );
-        assert_eq!(counted(), [2, 0, 0, 0], "the waiter's step");
+        assert_eq!(counted(), [2, 0, 0, 0, 0], "the waiter's step");
         assert_eq!(waiting(step(&mut head, 250)), (1, WaitReason::Quiet));
-        assert_eq!(counted(), [4, 0, 1, 1], "the head's step");
+        assert_eq!(counted(), [4, 0, 1, 1, 0], "the head's step");
     }
 }
