@@ -1,14 +1,16 @@
 //! The run log (PROTOCOL.md section 20): one JSON line per attempt in `log/runs.jsonl`, appended
 //! outside the section with one write, and its one older generation, `log/runs.1.jsonl`.
 
+use std::cell::Cell;
 use std::ffi::OsStr;
 use std::fs::File;
 use std::io::ErrorKind::NotFound;
 use std::io::{Read, Seek, SeekFrom};
 use std::ops::RangeInclusive;
 use std::os::fd::AsFd;
+use std::path::PathBuf;
 
-use coreslot_sys::fs::{OpenHow, write_once};
+use coreslot_sys::fs::{OpenHow, Stat, write_once};
 use serde::Deserialize;
 
 use crate::errors::{Op, StateError};
@@ -96,6 +98,8 @@ fn known<T: PartialOrd>(v: Option<T>, r: RangeInclusive<T>) -> Option<Option<T>>
 /// decode, and one with a value out of its range. A reader skips and counts such a line, so that
 /// no extreme value reaches the figures learned from the log.
 fn decode(line: &[u8]) -> Option<RunRecord> {
+    #[cfg(test)]
+    DECODED.set(DECODED.get() + 1);
     if line.len() > MAX_RUN_LINE {
         return None;
     }
@@ -118,6 +122,33 @@ fn decode(line: &[u8]) -> Option<RunRecord> {
         container: l.container,
     })
 }
+
+/// [`decode`] for a line of `label`; `None` for any other line. A line without a backslash has
+/// its strings between quotes as they are: one with no such piece equal to the label is skipped.
+fn decode_of(line: &[u8], label: &Label) -> Option<RunRecord> {
+    let plain = !label.as_bytes().is_empty() && !line.contains(&b'\\');
+    if plain && !line.split(|&b| b == b'"').any(|s| s == label.as_bytes()) {
+        return None;
+    }
+    decode(line).filter(|r| r.label == *label)
+}
+
+/// One generation as this thread last read it for one label: its inode, the end of its last
+/// whole line read, and the label's records before that end.
+struct Kept {
+    ino: u64,
+    end: u64,
+    runs: Vec<RunRecord>,
+}
+
+/// The state directory and the label of a [`Store::read_runs_of`], and what it kept of each
+/// generation.
+type Last = (PathBuf, Label, [Option<Kept>; 2]);
+
+thread_local!(static LAST: Cell<Option<Last>> = const { Cell::new(None) });
+
+#[cfg(test)]
+thread_local!(static DECODED: Cell<u32> = const { Cell::new(0) });
 
 impl RunRecord {
     /// Whether every figure is within the range `decode` reads; a NaN or an infinity is in none.
@@ -225,7 +256,7 @@ impl Store {
         let (mut runs, mut skipped) = (Vec::new(), 0);
         for name in [RUN_LOG_OLD, RUN_LOG] {
             let path = self.path.join(Entry::Log.row().name).join(name);
-            let Some((mut f, size)) = self.open_log(name, false)? else {
+            let Some((mut f, Stat { size, .. })) = self.open_log(name, false)? else {
                 continue;
             };
             // One byte before the bound, which says whether a line starts at it.
@@ -248,9 +279,55 @@ impl Store {
         Ok((runs, skipped))
     }
 
-    /// The log file `name` through the filesystem policy, and its size: for appending, created
+    /// [`Store::read_runs`]' records of `label` alone, read as a run reads them: a generation
+    /// this thread read last for the same directory and label is read only from the end of its
+    /// last whole line when it is the same file, no shorter, and within the bound. Bytes past the
+    /// last LF, a torn line, are read again until a later append makes them a line.
+    pub fn read_runs_of(&self, label: &Label) -> Result<Vec<RunRecord>, StateError> {
+        let last = LAST.take().filter(|l| l.0 == self.path && l.1 == *label);
+        let mut gens = last.map(|l| l.2).unwrap_or_default();
+        let mut runs = Vec::new();
+        for (name, kept) in [RUN_LOG_OLD, RUN_LOG].into_iter().zip(&mut gens) {
+            let path = self.path.join(Entry::Log.row().name).join(name);
+            let Some((mut f, st)) = self.open_log(name, false)? else {
+                *kept = None;
+                continue;
+            };
+            let from = st.size.saturating_sub(MAX_READ + 1);
+            let same = |k: &Kept| k.ino == st.ino && k.end <= st.size && from == 0;
+            let new = || Kept {
+                ino: st.ino,
+                end: from,
+                runs: Vec::new(),
+            };
+            let k = kept.take().filter(same).unwrap_or_else(new);
+            let k = kept.insert(k);
+            let mut data = Vec::with_capacity(usize::try_from(st.size - k.end).unwrap_or(0));
+            let read = f.seek(SeekFrom::Start(k.end));
+            let read =
+                read.and_then(|_| f.take(from + MAX_READ + 1 - k.end).read_to_end(&mut data));
+            read.map_err(|e| Op::Read.at(&path, e))?;
+            // The line the bound cuts is no line.
+            let (mut cut, mut torn) = (from > 0, None);
+            for line in data.split_inclusive(|&b| b == b'\n') {
+                let r = (!std::mem::take(&mut cut)).then(|| decode_of(line, label));
+                let r = r.flatten();
+                if line.ends_with(b"\n") {
+                    k.end += line.len() as u64;
+                    k.runs.extend(r);
+                } else {
+                    torn = r;
+                }
+            }
+            runs.extend(k.runs.iter().cloned().chain(torn));
+        }
+        LAST.set(Some((self.path.clone(), label.clone(), gens)));
+        Ok(runs)
+    }
+
+    /// The log file `name` through the filesystem policy, and its status: for appending, created
     /// with `log/` when absent; for reading, `None` when absent.
-    fn open_log(&self, name: &str, write: bool) -> Result<Option<(File, u64)>, StateError> {
+    fn open_log(&self, name: &str, write: bool) -> Result<Option<(File, Stat)>, StateError> {
         for create_excl in [false, write, false] {
             let (append, mode) = (write, FILE_MODE);
             let how = OpenHow {
@@ -260,7 +337,7 @@ impl Store {
                 mode,
             };
             match self.open_entry(Entry::Log, OsStr::new(name), how) {
-                Ok(o) => return Ok(Some((o.file, o.stat.size))),
+                Ok(o) => return Ok(Some((o.file, o.stat))),
                 Err(Stray::State(e)) => return Err(e),
                 Err(_) => {}
             }
@@ -495,6 +572,40 @@ mod tests {
         assert_eq!(ok(store.read_runs()), (vec![r; 400], 0));
     }
 
+    /// A run decodes whole only the lines that can be its label's, and a later read, by another
+    /// `Store` of the same directory, only what was appended since: nothing when nothing was, and
+    /// a torn last line again with what is appended to it. A replaced generation is read in full.
+    /// Each read equals a whole read kept to the label. Mutations: decode every line whole; skip
+    /// a line with a backslash; read the whole log at every read; keep a torn line's record; keep
+    /// a generation of another inode.
+    #[test]
+    fn a_run_reads_only_what_its_label_has_not_read() {
+        let s = Scratch::new();
+        let store = open(&s);
+        let x = Label::new(b"x".to_vec()).unwrap();
+        let check = |more: &[&str], torn: &str, want: u32| {
+            for l in more {
+                ok(store.append_run(&record(l, "")));
+            }
+            let f = OpenOptions::new().append(true).open(log(&s, RUN_LOG));
+            std::io::Write::write_all(&mut f.unwrap(), torn.as_bytes()).unwrap();
+            DECODED.take();
+            let got = ok(open(&s).read_runs_of(&x));
+            assert_eq!(DECODED.take(), want);
+            let all = ok(store.read_runs()).0.into_iter();
+            assert_eq!(got, all.filter(|r| r.label == x).collect::<Vec<_>>());
+        };
+        check(&["x", "y", "z", "w"].repeat(10), "", 10);
+        check(&[], "", 0);
+        // A label spelled with an escape is decoded; the last line is torn.
+        let more = format!("{}\n{}", line(r"\u0078", ""), line("x", ""));
+        check(&["y", "x"], &more, 3);
+        check(&["x"], "", 1); // the torn line and the next are one line, which does not decode
+        std::fs::rename(log(&s, RUN_LOG), log(&s, RUN_LOG_OLD)).unwrap();
+        // The new runs.jsonl is longer than the old one was.
+        check(&["x", "y", "z", "w"].repeat(12), "", 25);
+    }
+
     /// A generation larger than the bound is read from its end, from the first whole line.
     /// Mutation: read the whole file, which reads the oversized first line and skips it.
     #[test]
@@ -507,6 +618,7 @@ mod tests {
         ok(store.append_run(&failed("y", 4000)));
         let last = record("last", "");
         ok(store.append_run(&last));
+        assert_eq!(ok(store.read_runs_of(&last.label)), vec![last.clone()]);
         assert_eq!(ok(store.read_runs()), (vec![last], 0));
     }
 }

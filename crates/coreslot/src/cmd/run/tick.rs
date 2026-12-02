@@ -146,7 +146,7 @@ impl<'a> Tick<'a> {
         let mut body = Hold::decode(buf.get(..n)?, a.name).ok()?;
         body.stops = a.stops;
         let store = a.engine.store();
-        let runs = store.read_runs().map(|r| r.0).unwrap_or_default();
+        let runs = store.read_runs_of(&body.label).unwrap_or_default();
         let stats = runstats::of(&body.label, &runs);
         let share = runstats::normal_share(&stats);
         (body.normal_share, body.learned) = (share.unwrap_or(0.0), share.is_some());

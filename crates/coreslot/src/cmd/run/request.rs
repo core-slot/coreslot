@@ -66,8 +66,9 @@ pub fn request(opts: &RunOpts, paths: Option<&Paths>, store: Option<&Store>, io:
         (true, Some(paths)) => entry_of(&label, &paths.needs_file, io),
         _ => Entry::default(),
     };
-    let runs = store.filter(|_| labelled).and_then(|s| s.read_runs().ok());
-    let stats = runs.map(|(runs, _)| runstats::of(&label, &runs));
+    let read = |s: &Store| s.read_runs_of(&label).ok();
+    let runs = store.filter(|_| labelled).and_then(read);
+    let stats = runs.map(|runs| runstats::of(&label, &runs));
     let learned = stats.as_ref().and_then(runstats::need_of);
     let typical_s = stats.as_ref().and_then(runstats::typical_s).unwrap_or(0);
     let container = opts
