@@ -125,6 +125,9 @@ impl<'s> Recorder<'s> {
         self.write(event, fields, true)
     }
 
+    /// The per-tick line of `samples.jsonl`. Not written yet: it is filled by the run's tick, which
+    /// holds what the line needs (the detector after its step, the stop round, the room and the
+    /// admission section the rotation of both telemetry files runs under). Nothing calls it before.
     pub fn sample(
         &mut self,
         _host: &HostSample,
