@@ -9,6 +9,7 @@ use coreslot_core::config;
 use coreslot_core::engine::Engine;
 use coreslot_core::engine::decide::{Clock, How};
 use coreslot_core::engine::grant::Grant;
+use coreslot_core::engine::nested::NestedMiss;
 use coreslot_core::engine::report::{HoldView, Snapshot, WaitReason};
 use coreslot_core::engine::ticket::Waiting;
 use coreslot_core::engine::tunables::{calm_s, post_kill_s};
@@ -133,8 +134,15 @@ impl<'s> Record<'s> {
     }
 
     /// The attempt's ticket for `req`, whose need came from `source`, was published by the run
-    /// of `opts` on `engine`.
-    pub fn enqueued(&mut self, engine: &Engine, req: &Request, source: &str, opts: &RunOpts) {
+    /// of `opts` on `engine`; `miss` says why an inherited `CORESLOT_HOLD` did not make the run a
+    /// pass-through.
+    pub fn enqueued(
+        &mut self,
+        engine: &Engine,
+        req: &Request,
+        (source, miss): (&str, Option<NestedMiss>),
+        opts: &RunOpts,
+    ) {
         self.queued = true;
         if !self.on {
             return;
@@ -156,6 +164,9 @@ impl<'s> Record<'s> {
             .with("on_timeout", on_timeout(opts.on_timeout))
             .with("version", env!("CARGO_PKG_VERSION"))
             .with("mem_mib", total.0);
+        if let Some(miss) = miss {
+            f = f.with("nested_miss", miss.name());
+        }
         if let Some(c) = cfg {
             let observe = matches!(c.mode, config::Mode::Observe);
             let mode = if observe { "observe" } else { "enforce" };

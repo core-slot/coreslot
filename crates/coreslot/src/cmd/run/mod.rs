@@ -75,12 +75,13 @@ pub fn run(opts: &RunOpts, io: &mut Io) -> ExitStatus {
         argv: &opts.argv,
         oom: !asked.no_restart && opts.restart != Some(false),
         kept: at3.as_ref().map(AsFd::as_fd),
+        same_group: matches!(nested, Nested::PassThrough { .. }),
         events,
     };
     let req = &asked.request;
-    if !matches!(nested, Nested::Own { .. }) {
+    let Nested::Own { miss } = nested else {
         return nested::pass_through(io, &mut launch, &nested, (seen.as_ref(), req), &env);
-    }
+    };
     drop(seen);
     let engine = match Engine::open() {
         Ok(engine) => engine,
@@ -92,7 +93,7 @@ pub fn run(opts: &RunOpts, io: &mut Io) -> ExitStatus {
     if let Some(Err(s)) = request::over(req, &engine).map(|l| io.err(&l)) {
         return s;
     }
-    restart::queued(io, &mut launch, &engine, &asked, opts, &env)
+    restart::queued(io, &mut launch, &engine, (&asked, miss), opts, &env)
 }
 
 /// A state error or another format `e` of the run of `req`: under `--strict` a refusal,
@@ -201,7 +202,7 @@ pub(super) fn start_ticking(
     if let Some(sig) = signals::pending(&mut launch.events) {
         return ended(ExitStatus::ChildSignal(sig));
     }
-    let terminal = stdin_is_foreground_terminal();
+    let terminal = launch.same_group || stdin_is_foreground_terminal();
     // The kernel's clock, unshifted: the tree is found by the start time the kernel lists.
     let (started, at) = (WallNs(coreslot_sys::host::wall_ns()), RealClock.now().mono);
     let child = match child::start(launch, env, hold.or(launch.kept), terminal) {

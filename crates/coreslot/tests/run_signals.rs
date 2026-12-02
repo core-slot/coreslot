@@ -346,3 +346,61 @@ fn a_stop_while_waiting_for_the_section_leaves_it_free() {
     run.signal(SIGCONT);
     assert_eq!(run.finish_past(POINT), 0);
 }
+
+/// A run inside a live hold of its parent passes through, and its command stays in the process
+/// group it inherited whatever its stdin, here not a terminal: a SIGKILL to that group, as a stop
+/// round sends to its parent's command's, ends the command too, which would otherwise keep the
+/// parent's descriptor. The run leads a group of its own, the caller's for its command; the test
+/// holds the parent's hold. Mutation: start a pass-through's command in a group of its own (it
+/// lives on).
+#[test]
+fn a_pass_through_command_stays_in_the_group_it_inherited() {
+    let dir = Scratch::new("nested");
+    let (name, lock) = dir.publish_hold(&dir.store(), b"parent");
+    let pid = dir.path("pid");
+    let mut env = dir.env();
+    env.push(("CORESLOT_HOLD".into(), name.format().unwrap().into()));
+    let run = ["run", "--restart=yes", "--mem", "1M", "--", "/bin/sh", "-c"];
+    let script = "echo $$ > \"$0\"; exec sleep 20";
+    let argv = run.into_iter().chain([script]).map(OsString::from);
+    let argv: Vec<OsString> = argv.chain([pid.clone().into_os_string()]).collect();
+    let null = File::open("/dev/null").unwrap();
+    let pass = [(0, null.as_fd()), (1, null.as_fd()), (2, null.as_fd())];
+    let pass = [&pass[..], &[(3, lock.as_fd())]].concat();
+    let spec = SpawnSpec {
+        program: OsStr::new(BIN),
+        args: &argv,
+        env: &env,
+        pass: &pass,
+        group: Group::Own,
+        close_others: true,
+        search: Search::NoRelativeEntries,
+    };
+    let run = Killed(Child::spawn(&spec).unwrap());
+    let read = || std::fs::read_to_string(&pid).ok()?.trim().parse().ok();
+    soon("the command's pid", || read().is_some());
+    let cmd = Sleeper(read().unwrap());
+    assert!(run.signal_group(9).unwrap(), "the run had ended");
+    soon("the command's end", || !alive(cmd.0));
+}
+
+/// Polls `cond` every 20 ms until it holds; the test fails after 5 s.
+fn soon(what: &str, cond: impl Fn() -> bool) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while !cond() {
+        assert!(std::time::Instant::now() < deadline, "no {what} after 5 s");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// A command the test's run started, killed by its pid when the test lets go of it.
+struct Sleeper(i32);
+
+impl Drop for Sleeper {
+    fn drop(&mut self) {
+        if alive(self.0) {
+            let pid = self.0.to_string();
+            let _ = Command::new("kill").args(["-9", &pid]).status();
+        }
+    }
+}
