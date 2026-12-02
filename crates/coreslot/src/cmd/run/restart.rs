@@ -121,7 +121,7 @@ pub fn queued(
         ));
         if asked.source == NeedSource::Learned && n == 1 {
             // A learned need comes back with the label's bursts reserved.
-            let runs = engine.store().read_runs().map(|r| r.0).unwrap_or_default();
+            let runs = engine.store().read_runs_of(&req.label).unwrap_or_default();
             least = runstats::peak_need_of(&runstats::of(&req.label, &runs)).unwrap_or(Mib(0));
         }
         let need = restart_need(m.peak.max, asked.request.need.max(least));
