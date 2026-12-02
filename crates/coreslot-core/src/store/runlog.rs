@@ -8,7 +8,7 @@ use std::io::{Read, Seek, SeekFrom};
 use std::ops::RangeInclusive;
 use std::os::fd::AsFd;
 
-use coreslot_sys::fs::{OpenHow, write_once};
+use coreslot_sys::fs::{Dir, OpenHow, write_once};
 use serde::Deserialize;
 
 use crate::errors::{Op, StateError};
@@ -314,21 +314,23 @@ impl Section<'_> {
     /// Renames `log/runs.jsonl` to `runs.1.jsonl`, replacing the older generation, when it is
     /// still at or above 10 MiB.
     pub fn rotate_run_log(&self) -> Result<(), StateError> {
-        self.rotate(Entry::Log, RUN_LOG, RUN_LOG_OLD, ROTATE_RUN_LOG_AT)
+        let Some(d) = self.store.existing_dir(Entry::Log)? else {
+            return Ok(());
+        };
+        self.rotate(&d, Entry::Log, RUN_LOG, RUN_LOG_OLD, ROTATE_RUN_LOG_AT)
     }
 
-    /// Renames the file `name` of the directory `e` to `old`, replacing the older generation,
-    /// when it is at or above `bound` bytes; an absent directory or file rotates nothing.
+    /// Renames the file `name` of `d`, the directory `e` as the store checked it, to `old`,
+    /// replacing the older generation, when it is at or above `bound` bytes; an absent file
+    /// rotates nothing.
     pub(crate) fn rotate(
         &self,
+        d: &Dir,
         e: Entry,
         name: &str,
         old: &str,
         bound: u64,
     ) -> Result<(), StateError> {
-        let Some(d) = self.store.existing_dir(e)? else {
-            return Ok(());
-        };
         let dir = self.store.path.join(e.row().name);
         let (name, old) = (OsStr::new(name), OsStr::new(old));
         let st = match d.stat_at(name) {

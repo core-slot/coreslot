@@ -6,11 +6,11 @@ use std::fs::File;
 use std::io::ErrorKind::{Interrupted, NotFound};
 use std::os::fd::AsFd;
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{FileExt, MetadataExt};
-use std::path::Path;
+use std::os::unix::fs::FileExt;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use coreslot_sys::fs::{OpenHow, try_lock_exclusive};
+use coreslot_sys::fs::{Dir, OpenHow, stat_fd, try_lock_exclusive};
 
 use crate::errors::{Op, StateError};
 use crate::hooks::point;
@@ -48,7 +48,12 @@ fn how(write: bool) -> OpenHow {
 /// Probes the ticket or hold `f`, opened afresh: `true`, dead, when this description takes its
 /// lock, so that no other holds it. The lock is released when the caller drops `f`.
 pub(crate) fn probe(f: &File, path: &Path) -> Result<bool, StateError> {
-    let dead = try_lock_exclusive(f.as_fd()).map_err(|e| Op::Flock.at(path, e))?;
+    probe_named(f, || path.to_owned())
+}
+
+/// `probe`, with the path built only for an error.
+pub(crate) fn probe_named(f: &File, path: impl FnOnce() -> PathBuf) -> Result<bool, StateError> {
+    let dead = try_lock_exclusive(f.as_fd()).map_err(|e| Op::Flock.at(&path(), e))?;
     if dead {
         // A test pauses here, holding the lock, to stop the process in the middle of a probe.
         point("probe.locked");
@@ -92,7 +97,7 @@ impl Store {
             };
             let body = o.read_body(MAX_BODY_BYTES);
             let body = body.map_err(|e| Op::Read.at(&dir.join(&file), e))?;
-            if probe(&o.file, &dir.join(&file))? {
+            if probe_named(&o.file, || dir.join(&file))? {
                 dead.push(name);
                 continue;
             }
@@ -106,11 +111,21 @@ impl Store {
     /// when the probe takes it, trying up to `tries` times; `false` when another description
     /// kept it locked.
     pub(crate) fn remove_if_dead(&self, e: Entry, name: &OsStr, tries: u32) -> Result<bool, Stray> {
-        let path = || self.path.join(e.row().name).join(name);
         let d = self.existing_dir(e).map_err(Stray::State)?;
-        let d = d.ok_or(Stray::Absent)?;
+        self.remove_if_dead_in(&d.ok_or(Stray::Absent)?, e, name, tries)
+    }
+
+    /// `remove_if_dead` through `d`, the directory `e` as `existing_dir` checked it.
+    pub(crate) fn remove_if_dead_in(
+        &self,
+        d: &Dir,
+        e: Entry,
+        name: &OsStr,
+        tries: u32,
+    ) -> Result<bool, Stray> {
+        let path = || self.path.join(e.row().name).join(name);
         for t in 1..=tries {
-            let o = self.open_in(&d, e, name, how(false))?;
+            let o = self.open_in(d, e, name, how(false))?;
             let dead = try_lock_exclusive(o.file.as_fd());
             if dead.map_err(|err| Stray::State(Op::Flock.at(&path(), err)))? {
                 point("remove.before-unlink");
@@ -161,13 +176,8 @@ impl HoldLock {
     /// The hold's name opened afresh, which must be the held file: still linked, and the same
     /// device and inode.
     fn named(&self, store: &Store, path: &Path, write: bool) -> Result<Opened, StateError> {
-        let held = self
-            .fd
-            .try_clone()
-            .map(File::from)
-            .and_then(|f| f.metadata());
-        let held = held.map_err(|e| Op::Fstat.at(path, e))?;
-        if held.nlink() == 0 {
+        let (held, held_dev) = stat_fd(self.fd.as_fd()).map_err(|e| Op::Fstat.at(path, e))?;
+        if held.nlink == 0 {
             return Err(StateError::NotLinked {
                 path: bytes_of(path),
             });
@@ -185,8 +195,8 @@ impl HoldLock {
             }
             Err(_) => return Err(other()),
         };
-        let dev = o.file.metadata().map_err(|e| Op::Fstat.at(path, e))?.dev();
-        if (dev, o.stat.ino) != (held.dev(), held.ino()) {
+        let (_, dev) = stat_fd(o.file.as_fd()).map_err(|e| Op::Fstat.at(path, e))?;
+        if (dev, o.stat.ino) != (held_dev, held.ino) {
             return Err(other());
         }
         Ok(o)
