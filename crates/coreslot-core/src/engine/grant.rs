@@ -32,9 +32,6 @@ pub struct Grant<'e> {
     pub(crate) engine: &'e Engine,
 }
 
-/// How the run ended. Release reads none of it: the run's log line is its command's.
-pub struct RunEnd {}
-
 impl Grant<'_> {
     /// Releases the hold after its run (PROTOCOL.md section 12.3). A hold whose name no longer
     /// names the held file is a state error: its lock is dropped and nothing is written into the
@@ -42,7 +39,7 @@ impl Grant<'_> {
     /// within 2 s, after reconciling when that is due, the hold's marks go, the hold goes while no
     /// descendant holds it, and `gen` is bumped; a section held that long leaves them to
     /// reconciliation.
-    pub fn release(self, _end: &RunEnd) -> Result<(), StateError> {
+    pub fn release(self) -> Result<(), StateError> {
         let store = self.engine.store();
         let file = self.hold.name().to_owned();
         held(store, &self.hold, &file)?;
@@ -119,7 +116,7 @@ mod tests {
                 std::fs::create_dir(s.state()).unwrap();
             }
             let before = listing(&s.0);
-            let got = g.release(&RunEnd {});
+            let got = g.release();
             assert!(
                 matches!(got, Err(StateError::NotLinked { .. })),
                 "{recreate}"
@@ -144,7 +141,7 @@ mod tests {
         let new = path.with_extension("new");
         std::fs::write(&new, b"").unwrap();
         std::fs::rename(&new, &path).unwrap();
-        let got = g.release(&RunEnd {});
+        let got = g.release();
         assert!(matches!(got, Err(StateError::OtherInode { .. })));
         assert!(path.exists(), "the replaced hold was removed");
     }

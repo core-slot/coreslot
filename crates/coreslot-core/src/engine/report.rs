@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use coreslot_sys::fs::{OpenHow, try_lock_exclusive};
 
-use crate::config::{self, Mode};
+use crate::config::{self, Config, Machine, Mode};
 use crate::engine::Engine;
 use crate::engine::decide::Clock;
 use crate::engine::gate::{GateReason, calm_left};
@@ -286,6 +286,19 @@ pub(crate) fn hold_view(
     }
 }
 
+/// The memory of a machine `m` with the live holds `live` at `now`, under the configuration `c`.
+pub(crate) fn mem_view(c: &Config, m: &Machine, live: &[LiveHold], now: WallNs) -> MemView {
+    let (total, reserved) = (m.total, live.iter().map(|h| reserve(h, now, m.total)));
+    MemView {
+        reserved: reserved.fold(Mib(0), Mib::saturating_add),
+        reserve: c.reserve,
+        total,
+        headroom: m.headroom,
+        room: (m.headroom).map(|hr| room(hr, c.reserve, live, now, total)),
+        real_room: (m.headroom).map(|hr| room_of(hr, c.reserve, std::iter::empty())),
+    }
+}
+
 /// A ticket of `queue/` as the snapshot read it: its body, its mtime and whether it is dead.
 struct Queued {
     name: TicketName,
@@ -307,12 +320,23 @@ impl Engine {
     /// lock but a probe's, released at once. It reads no clock: a sample written after `now` reads
     /// as not fresh. Only a directory that cannot be read is an error; a malformed `FORMAT`, an
     /// invalid configuration and malformed or stray entries are reported in the snapshot.
-    pub fn snapshot(&self, sampler: &mut Sampler, now: Clock) -> Result<Snapshot, StateError> {
-        let st = self.store();
+    ///
+    /// Without a `sampler` it is a waiter's view of the queue: it lists no hold and no process,
+    /// counts no ignored entry and reads no memory (`mem` is `None`).
+    pub fn snapshot(
+        &self,
+        mut sampler: Option<&mut Sampler>,
+        now: Clock,
+    ) -> Result<Snapshot, StateError> {
+        let (st, full) = (self.store(), sampler.is_some());
         let (format, r#gen) = (st.read_format(), st.r#gen()?);
         let cfg = self.config();
-        let machine = cfg.as_ref().map(|_| config::machine());
-        let mut ignored = st.count_ignored();
+        let machine = cfg.as_ref().map(|_| full.then(config::machine));
+        let mut ignored = if full {
+            st.count_ignored()
+        } else {
+            Ignored::default()
+        };
         let (orders, bad_orders) = st.orders()?;
         ignored.order = bad_orders;
         let mut queue = queue(st, &mut ignored.queue)?;
@@ -323,7 +347,11 @@ impl Engine {
                 .map_or(id.order_key, |o| o.1)
         };
         queue.sort_by_key(|q| (order_key(q.name.id), q.name.id.pid, q.name.id.seq));
-        let live = st.live_holds_unlocked()?;
+        let live = if full {
+            st.live_holds_unlocked()?
+        } else {
+            Vec::new()
+        };
         let watch = st.read_watch();
         let (quiet, no_stop) = (st.marks(Entry::Quiet)?, st.marks(Entry::NoStop)?);
         let cancel_requests = st.sound_entries(Entry::Cancel)?;
@@ -335,22 +363,25 @@ impl Engine {
         let degraded = st.degraded()?;
         let over = st.watch_mode();
 
-        let reading = cfg
-            .as_ref()
-            .ok()
-            .zip(machine.as_ref().ok().and_then(|m| m.as_ref().ok()));
+        let reading = cfg.as_ref().ok().zip(
+            machine
+                .as_ref()
+                .ok()
+                .and_then(|m| m.as_ref()?.as_ref().ok()),
+        );
         let config_error = match (&cfg, &machine) {
-            (Err(e), _) | (_, Ok(Err(e))) => Some(e.text()),
+            (Err(e), _) | (_, Ok(Some(Err(e)))) => Some(e.text()),
             _ => None,
         };
         let total = reading.map_or(Mib(0), |(_, m)| m.total);
         let marked = |m: &[TicketId], id: Option<TicketId>| id.is_some_and(|id| m.contains(&id));
         let holds = live.iter().map(|h| {
-            let alive = sampler.alive(ProcRoot {
+            let root = ProcRoot {
                 pid: h.name.pid,
                 start: h.name.start_ns,
-            });
-            let (id, exited) = (hold_id(&h.name), owner_exited(h.name.pid, alive.ok()));
+            };
+            let alive = sampler.as_mut().and_then(|s| s.alive(root).ok());
+            let (id, exited) = (hold_id(&h.name), owner_exited(h.name.pid, alive));
             hold_view(
                 h,
                 now.wall,
@@ -359,21 +390,7 @@ impl Engine {
                 (marked(&quiet, id), marked(&no_stop, id)),
             )
         });
-        let mem = reading.map(|(c, m)| MemView {
-            reserved: live
-                .iter()
-                .map(|h| reserve(h, now.wall, total))
-                .fold(Mib(0), Mib::saturating_add),
-            reserve: c.reserve,
-            total: m.total,
-            headroom: m.headroom,
-            room: m
-                .headroom
-                .map(|hr| room(hr, c.reserve, &live, now.wall, total)),
-            real_room: m
-                .headroom
-                .map(|hr| room_of(hr, c.reserve, std::iter::empty())),
-        });
+        let mem = reading.map(|(c, m)| mem_view(c, m, &live, now.wall));
         // The head's expected wait, as the passing rule judges it: 0 with no hold live; unknown
         // with the headroom unread; a restart's at least the calm it still needs.
         let head_wait = |t: &Ticket| {
@@ -732,7 +749,7 @@ mod tests {
             mono: crate::spec::MonoNs(0),
             host: HostNs(0),
         };
-        let snap = ok(e.snapshot(&mut Sampler::new(), clock));
+        let snap = ok(e.snapshot(Some(&mut Sampler::new()), clock));
         let starts: Vec<i64> = snap.holds.iter().map(|h| h.start_ns.0 - now.0).collect();
         assert_eq!(starts, [0, 1, 2]);
         let stoppable: Vec<bool> = snap.holds.iter().map(|h| h.stoppable).collect();

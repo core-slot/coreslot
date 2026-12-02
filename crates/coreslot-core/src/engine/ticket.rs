@@ -3,10 +3,11 @@
 //! withdrawal. The decision itself is `decide`'s: a step reads what it needs and acts on it.
 
 use std::ffi::OsString;
+use std::io::Read;
 use std::os::fd::AsFd;
 use std::time::Duration;
 
-use coreslot_sys::fs::touch;
+use coreslot_sys::fs::{OpenHow, touch};
 
 use crate::config;
 use crate::engine::Engine;
@@ -15,19 +16,23 @@ use crate::engine::decide::{Clock, Decision, History, How, Observer, STALL_AFTER
 use crate::engine::errors::Refusal;
 use crate::engine::gate::{AdmissionPath, Gate, calm_left, machine_gate};
 use crate::engine::grant::Grant;
-use crate::engine::report::{HoldView, Snapshot, WaitReason};
+use crate::engine::report::{Snapshot, WaitReason, hold_view, mem_view};
 use crate::errors::StateError;
 use crate::hooks::{self, point};
 use crate::memsample::Sampler;
-use crate::spec::{Mib, MonoNs, Ns, Pid, Request, WallNs};
+use crate::spec::{Mib, MonoNs, Ns, Pid, Request, TicketId, WallNs};
+use crate::store::Store;
+use crate::store::holds::LiveHold;
 use crate::store::layout::Entry;
-use crate::store::policy::unusable;
+use crate::store::policy::{FILE_MODE, Stray, unusable};
 use crate::store::publish::TicketLock;
 use crate::store::section::{Busy, Section};
-use crate::store::side::Job;
+use crate::store::side::{Job, hold_id};
 use crate::store::watch::WatchState;
 use crate::wire::bodies::{Hold, Ticket as Body};
+use crate::wire::files::Cancel;
 use crate::wire::names::{TicketName, order_key};
+use crate::wire::strict::MAX_BODY_BYTES;
 
 /// The longest a waiter goes between two refreshes of its ticket. A step refreshes once half of
 /// it has passed, and the head again before an entry that may wait once a quarter has.
@@ -64,11 +69,13 @@ pub struct Ticket<'e> {
     last: (WaitReason, Option<Duration>),
 }
 
+/// A ticket still waiting: its position by its last election, why its last step did not admit
+/// it, and the head's expected wait when the passing rule knew it. The holders are not listed: a
+/// caller that shows them reads `Engine::snapshot`.
 pub struct Waiting {
     pub position: u32,
     pub reason: WaitReason,
     pub expected: Option<Duration>,
-    pub holders: Vec<HoldView>,
 }
 
 pub enum Step<'e> {
@@ -118,49 +125,54 @@ impl Engine {
 }
 
 impl<'e> Ticket<'e> {
-    /// One step of waiting at `clock` (PROTOCOL.md section 10). It refreshes the ticket when half
-    /// of `REFRESH_EVERY` has passed, bumping `gen` after a gap above the stall time, and reads a
-    /// snapshot. A cancel request refuses; a start request enters the section for a forced start.
-    /// Otherwise, once its election is due, it elects; a waiter behind a live ticket without a
-    /// typical run time or a container request waits a second, and any other enters the section
-    /// and attempts admission there: the head within `SECTION_WAIT`, backing off from 0.25 s to
-    /// 0.5 s while it is not admitted, a waiter that may pass it once per election, at once.
-    /// Once the ticket left the queue every step refuses as cancelled.
-    pub fn step(&mut self, clock: Clock, sampler: &mut Sampler) -> Result<Step<'e>, Refusal> {
-        self.stepped = clock.mono;
+    /// One step of waiting (PROTOCOL.md section 10), reading `clock` once for its election and
+    /// again once inside the section. It refreshes the ticket when half of `REFRESH_EVERY` has
+    /// passed, bumping `gen` after a gap above the stall time, and reads the queue. A
+    /// well-formed cancel request refuses; a start request enters the section for a forced
+    /// start. Otherwise, once its election is due, it elects; a waiter behind a live ticket
+    /// without a typical run time or a container request waits a second, and any other enters
+    /// the section and attempts admission there: the head within `SECTION_WAIT`, backing off from
+    /// 0.25 s to 0.5 s while it is not admitted, a waiter that may pass it once per election, at
+    /// once. Once the ticket left the queue every step refuses as cancelled.
+    pub fn step(
+        &mut self,
+        clock: &mut dyn FnMut() -> Clock,
+        sampler: &mut Sampler,
+    ) -> Result<Step<'e>, Refusal> {
+        let now = clock();
+        self.stepped = now.mono;
         if self.lock.is_none() {
             return Err(Refusal::Cancelled);
         }
-        if since(clock.mono, self.refreshed.0) >= REFRESH_EVERY / 2 {
-            self.refresh(clock)?;
+        if since(now.mono, self.refreshed.0) >= REFRESH_EVERY / 2 {
+            self.refresh(now)?;
             if self.need_bump {
                 self.bump()?;
             }
         }
-        let snap = (self.engine.snapshot(sampler, clock)).map_err(Refusal::Strict)?;
-        let id = self.name.id;
-        let forced = snap.start_requests.iter().any(|r| r.id == id);
-        if !forced && !snap.cancel_requests.contains(&id) && clock.mono < self.next_election {
-            return Ok(Step::Waiting(self.waiting(snap.holds)));
+        let (snap, forced) = self.queue(now)?;
+        let cancelled = snap.cancel_requests.contains(&self.name.id);
+        if !forced && !cancelled && now.mono < self.next_election {
+            return Ok(Step::Waiting(self.waiting()));
         }
-        let obs = self.observer(&snap, forced, None, clock.wall);
+        let obs = self.observer(&snap, forced, None, now.wall);
         let (d, history) = decide(&snap, &obs, std::mem::take(&mut self.history));
         self.history = history;
         let head = !forced && self.history.position() == 1;
         if !head && !forced {
             self.backoff = Duration::ZERO;
-            self.next_election = after(clock.mono, ELECT_EVERY);
+            self.next_election = after(now.mono, ELECT_EVERY);
         }
         match d {
             Decision::Cancelled => return Err(self.cancelled(None)),
             Decision::Wait(WaitReason::BehindTicket, w) => {
                 self.last = (WaitReason::BehindTicket, w);
-                return Ok(Step::Waiting(self.waiting(snap.holds)));
+                return Ok(Step::Waiting(self.waiting()));
             }
             _ => {}
         }
-        if head && since(clock.mono, self.refreshed.0) >= REFRESH_EVERY / 4 {
-            self.refresh(clock)?;
+        if head && since(now.mono, self.refreshed.0) >= REFRESH_EVERY / 4 {
+            self.refresh(now)?;
         }
         let busy = if head {
             WaitReason::SectionBusy
@@ -179,7 +191,9 @@ impl<'e> Ticket<'e> {
         };
         match entered {
             Ok(sec) => {
-                if let Some(g) = self.attempt(&sec, forced, clock, sampler)? {
+                let inside = clock();
+                self.stepped = inside.mono;
+                if let Some(g) = self.attempt(&sec, forced, inside, sampler)? {
                     return Ok(Step::Admitted(g));
                 }
             }
@@ -188,9 +202,9 @@ impl<'e> Ticket<'e> {
         }
         if head {
             self.backoff = (self.backoff * 2).clamp(HEAD_FIRST_BACKOFF, HEAD_MAX_BACKOFF);
-            self.next_election = after(clock.mono, self.backoff);
+            self.next_election = after(now.mono, self.backoff);
         }
-        Ok(Step::Waiting(self.waiting(snap.holds)))
+        Ok(Step::Waiting(self.waiting()))
     }
 
     /// How long after the last step's clock the ticket next has work due: its next election or
@@ -211,9 +225,10 @@ impl<'e> Ticket<'e> {
         self.close()
     }
 
-    /// The attempt in the section `sec` (PROTOCOL.md section 12.1) on a snapshot read there: the
+    /// The attempt in the section `sec` (PROTOCOL.md section 12.1) at `clock`: the queue read
+    /// there and, but for a forced start, the configuration, the machine and the live holds; the
     /// decision, with the room confirmed only once it would admit where the reference client
-    /// measures, then step 7 when it admits.
+    /// measures; then step 7 when it admits.
     fn attempt(
         &mut self,
         sec: &Section<'_>,
@@ -221,12 +236,25 @@ impl<'e> Ticket<'e> {
         clock: Clock,
         sampler: &mut Sampler,
     ) -> Result<Option<Grant<'e>>, Refusal> {
+        let (mut snap, _) = self.queue(clock)?;
         if !forced {
             // An invalid configuration or an unknown memory is the attempt's state error.
-            let reading = self.engine.config().and_then(|_| config::machine());
-            reading.map_err(Refusal::Strict)?;
+            let reading = self
+                .engine
+                .config()
+                .and_then(|c| Ok((c, config::machine()?)));
+            let (cfg, m) = reading.map_err(Refusal::Strict)?;
+            let live = sec.live_holds().map_err(Refusal::Strict)?.0;
+            let quiet = self.engine.store().marks(Entry::Quiet);
+            let quiet = quiet.map_err(Refusal::Strict)?;
+            let view = |h: &LiveHold| {
+                let marked = hold_id(&h.name).is_some_and(|id| quiet.contains(&id));
+                hold_view(h, clock.wall, m.total, None, (marked, false))
+            };
+            snap.holds = live.iter().map(view).collect();
+            snap.mem = Some(mem_view(&cfg, &m, &live, clock.wall));
+            snap.live = live;
         }
-        let snap = (self.engine.snapshot(sampler, clock)).map_err(Refusal::Strict)?;
         let watch = self.engine.store().read_watch();
         let mut obs = self.observer(&snap, forced, Some(&watch), clock.wall);
         let (mut d, mut h) = decide(&snap, &obs, self.history.clone());
@@ -248,6 +276,18 @@ impl<'e> Ticket<'e> {
             }
             Decision::Admit(how) => self.admit(sec, how, obs.gate, watch, clock.wall).map(Some),
         }
+    }
+
+    /// The queue as a waiter reads it at `clock`, with only a well-formed cancel request for
+    /// this ticket kept, and whether a well-formed start request names it: a malformed one is
+    /// never trusted (PROTOCOL.md section 7.2).
+    fn queue(&self, clock: Clock) -> Result<(Snapshot, bool), Refusal> {
+        let (st, id) = (self.engine.store(), self.name.id);
+        let mut snap = (self.engine.snapshot(None, clock)).map_err(Refusal::Strict)?;
+        let cancelled = requested(st, Entry::Cancel, &id).map_err(Refusal::Strict)?;
+        snap.cancel_requests.retain(|c| *c != id || cancelled);
+        let forced = requested(st, Entry::Start, &id).map_err(Refusal::Strict)?;
+        Ok((snap, forced))
     }
 
     /// What `decide` reads besides the snapshot. Outside the section (`watch` is `None`) only
@@ -419,13 +459,12 @@ impl<'e> Ticket<'e> {
         Ok(())
     }
 
-    fn waiting(&self, holders: Vec<HoldView>) -> Waiting {
+    fn waiting(&self) -> Waiting {
         let (reason, expected) = self.last;
         Waiting {
             position: self.history.position(),
             reason,
             expected,
-            holders,
         }
     }
 }
@@ -437,6 +476,30 @@ fn leave(sec: &Section<'_>, name: &TicketName, job: Job<'_>) -> Result<(), State
     let removed = sec.remove(Entry::Queue, &OsString::from(name.format()));
     let side = sec.remove_side_files(job);
     removed.and(side).and(sec.bump_gen())
+}
+
+/// Whether a well-formed request of `e`, a cancel or a start request, names the ticket `id`; a
+/// missing, stray or malformed one does not.
+fn requested(st: &Store, e: Entry, id: &TicketId) -> Result<bool, StateError> {
+    let name = OsString::from(id.format());
+    let how = OpenHow {
+        write: false,
+        create_excl: false,
+        append: false,
+        mode: FILE_MODE,
+    };
+    let mut f = match st.open_entry(e, &name, how) {
+        Ok(o) => o.file,
+        Err(Stray::State(err)) => return Err(err),
+        Err(_) => return Ok(false),
+    };
+    let mut body = Vec::new();
+    let limit = u64::try_from(MAX_BODY_BYTES)
+        .unwrap_or(u64::MAX)
+        .saturating_add(1);
+    let read = (&mut f).take(limit).read_to_end(&mut body);
+    read.map_err(|err| unusable(&st.path().join(e.row().name).join(&name), err))?;
+    Ok(Cancel::decode(&body).is_ok())
 }
 
 /// The refusal of an entry that found no section.
@@ -527,7 +590,8 @@ pub(crate) mod tests {
     }
 
     pub(crate) fn step<'e>(t: &mut Ticket<'e>, ms: u64) -> Result<Step<'e>, String> {
-        t.step(at(ms), &mut Sampler::new()).map_err(|r| r.text())
+        t.step(&mut || at(ms), &mut Sampler::new())
+            .map_err(|r| r.text())
     }
 
     pub(crate) fn admitted(s: Result<Step<'_>, String>) -> Grant<'_> {
@@ -655,7 +719,7 @@ pub(crate) mod tests {
             "the mark is not the hold's"
         );
         assert_eq!(generation(&e), g0 + 2, "the admission bumps gen");
-        ok(g.release(&crate::engine::grant::RunEnd {}));
+        ok(g.release());
         assert_eq!(
             names(&e, Entry::Holds),
             [] as [OsString; 0],
@@ -744,19 +808,79 @@ pub(crate) mod tests {
     }
 
     /// A waiter without a typical run time behind a live ticket, stepped when due, steps once per
-    /// second and waits behind it, second in the queue; the election of the next second finds
-    /// the ticket ahead withdrawn and starts. Mutation: elect every 2 s.
+    /// second and waits behind it, second in the queue, reading no hold and entering no section:
+    /// with `holds/` unreadable it still waits, and `admit.lock` names no new entry. The election
+    /// of the next second finds the ticket ahead withdrawn and starts. Mutations: elect every 2 s;
+    /// list the holds in the election.
     #[test]
-    fn a_waiter_behind_a_live_ticket_elects_once_per_second() {
+    fn a_waiter_behind_a_live_ticket_elects_once_per_second_and_reads_no_hold() {
+        use std::os::unix::fs::PermissionsExt;
         let s = Scratch::new();
         let e = engine(&s, "");
+        drop(other_hold(&e, 128, false)); // holds/ exists, its one hold dead
         let ahead = enqueue(&e, 128, 0);
         let mut w = enqueue(&e, 128, 0);
-        let behind = (2, WaitReason::BehindTicket);
-        let want: Vec<_> = (0..5).map(|i| (i * 1_000, behind)).collect();
-        assert_eq!(drive(&mut w, 0, 5_000), want);
+        let (holds, lock) = (s.state().join("holds"), s.state().join("admit.lock"));
+        let mode = |m| std::fs::set_permissions(&holds, std::fs::Permissions::from_mode(m));
+        let entered = std::fs::read(&lock).unwrap();
+        mode(0).unwrap();
+        let steps = drive(&mut w, 0, 5_000);
+        mode(0o700).unwrap();
+        let want: Vec<_> = (0..5)
+            .map(|i| (i * 1_000, (2, WaitReason::BehindTicket)))
+            .collect();
+        assert_eq!(steps, want);
+        assert_eq!(
+            std::fs::read(&lock).unwrap(),
+            entered,
+            "a section was entered"
+        );
         ok(ahead.withdraw());
         assert_eq!(admitted(step(&mut w, 5_000)).how, How::Idle);
+    }
+
+    /// Known defect, kept on purpose as the reference client has it: a waiter stopped between its
+    /// election and its section counts the stop as time it watched the head. The clock moves 30 s
+    /// between the step's two readings, the head ahead never refreshed, and the waiter, watching
+    /// it for 39 s, calls it STALLED and starts. Mutation: read the clock once per step, and the
+    /// waiter waits behind the head.
+    #[test]
+    fn known_defect_a_stop_between_the_election_and_the_section_counts_as_watched() {
+        let s = Scratch::new();
+        let e = engine(&s, "");
+        let _ahead = enqueue(&e, 128, 0);
+        let req = Request {
+            typical_s: 5,
+            ..request(128)
+        };
+        let Ok(mut w) = e.enqueue(&req, at(0), WAIT) else {
+            panic!("not enqueued");
+        };
+        for ms in (0..=8).map(|s| s * 1_000) {
+            assert_eq!(
+                waiting(step(&mut w, ms)),
+                (2, WaitReason::BehindHead),
+                "{ms}"
+            );
+        }
+        let mut reads = [at(9_000), at(39_000)].into_iter().cycle();
+        let stopped = w.step(&mut || reads.next().unwrap(), &mut Sampler::new());
+        assert_eq!(admitted(stopped.map_err(|r| r.text())).how, How::Idle);
+    }
+
+    /// A malformed cancel or start request naming the ticket is ignored: it neither refuses the
+    /// waiter nor starts it past a quiet job. Mutations: trust the listed cancel request; trust
+    /// the listed start request.
+    #[test]
+    fn a_malformed_cancel_or_start_request_is_ignored() {
+        let s = Scratch::new();
+        let e = engine(&s, "");
+        let _quiet = other_hold(&e, 128, true);
+        let mut t = enqueue(&e, 128, 0);
+        for d in [Entry::Cancel, Entry::Start] {
+            ok(e.store().publish_request(d, &t.name.id, b"{}"));
+        }
+        assert_eq!(waiting(step(&mut t, 0)), (1, WaitReason::Quiet));
     }
 
     /// The head held back by a quiet job retries on its backoff, 0.25 s after its first attempt
