@@ -5,7 +5,7 @@
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
 use std::io::ErrorKind::AlreadyExists;
-use std::io::{Read, Write};
+use std::io::Write;
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
@@ -17,7 +17,7 @@ use crate::errors::{Op, StateError};
 use crate::hooks::point;
 use crate::spec::{Pid, TicketId};
 use crate::store::Store;
-use crate::store::layout::{Entry, MAX_ENTRIES};
+use crate::store::layout::{Entry, MAX_ENTRIES, read_names};
 use crate::store::policy::{FILE_MODE, Stray, name_matches};
 use crate::wire::bodies::Ticket;
 use crate::wire::names::{TicketName, next_seq};
@@ -166,7 +166,7 @@ impl Store {
     /// `MAX_ENTRIES` is a state error.
     fn dir_with_room(&self, e: Entry) -> Result<(Dir, PathBuf), StateError> {
         let (d, path) = (self.dir(e)?, self.path.join(e.row().name));
-        let entries = self.names(e)?.len();
+        let entries = read_names(&d, &path)?.len();
         if entries >= MAX_ENTRIES {
             let path = crate::store::policy::bytes_of(&path);
             return Err(StateError::Full { path, entries });
@@ -267,18 +267,15 @@ impl Store {
     /// The file `e` of the state directory through the filesystem policy, at most `limit + 1`
     /// bytes of it; `None` when it does not exist.
     pub(crate) fn read_small(&self, e: Entry, limit: usize) -> Result<Option<Vec<u8>>, StateError> {
-        let path = self.path.join(e.row().name);
-        let mut f = match self.open_entry(e, OsStr::new(""), create(false)) {
-            Ok(o) => o.file,
+        let path = || self.path.join(e.row().name);
+        let mut o = match self.open_entry(e, OsStr::new(""), create(false)) {
+            Ok(o) => o,
             Err(Stray::Absent) => return Ok(None),
             Err(Stray::State(err)) => return Err(err),
-            Err(_) => return Err(Op::Open.at(&path, "not a file of the layout")),
+            Err(_) => return Err(Op::Open.at(&path(), "not a file of the layout")),
         };
-        let mut body = Vec::new();
-        let limit = u64::try_from(limit).unwrap_or(u64::MAX).saturating_add(1);
-        let read = (&mut f).take(limit).read_to_end(&mut body);
-        read.map_err(|err| Op::Read.at(&path, err))?;
-        Ok(Some(body))
+        let body = o.read_body(limit);
+        Ok(Some(body.map_err(|err| Op::Read.at(&path(), err))?))
     }
 }
 

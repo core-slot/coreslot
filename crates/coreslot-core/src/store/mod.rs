@@ -34,7 +34,7 @@ use crate::errors::{Op, StateError};
 use crate::store::layout::{Entry, LAYOUT, read_names};
 use crate::store::policy::{
     DIR_MODE, ENTRY_CLOSED, FILE_MODE, Opened, STATE_DIR_CLOSED, Stray, bytes_of, check, fault,
-    is_entry_name, is_ignored, stat_of, stat_of_file,
+    is_entry_name, is_ignored, stat_of,
 };
 
 /// An opened state directory: the descriptor it was checked on, which every entry below is
@@ -117,6 +117,8 @@ impl Store {
         };
         let st = d.stat().map_err(|err| Op::Fstat.at(&path, err))?;
         check(&path, &st, true, ENTRY_CLOSED)?;
+        #[cfg(test)]
+        DIRS.with(|n| n.set(n.get() + 1));
         Ok(Some(d))
     }
 
@@ -133,28 +135,42 @@ impl Store {
     /// checked before it is opened and again on what was opened. A file is created with mode
     /// 0600 whatever `how` says. In a directory named for jobs an entry that fails the checks
     /// is a stray, never opened; anywhere else it is a state error.
-    pub fn open_entry(&self, e: Entry, name: &OsStr, mut how: OpenHow) -> Result<Opened, Stray> {
-        let row = e.row();
-        how.mode = FILE_MODE;
-        let in_dir;
-        let (dir, name, path) = if row.dir && is_entry_name(name) {
-            let found = match how.create_excl {
-                true => self.dir(e).map(Some),
-                false => self.existing_dir(e),
-            };
-            in_dir = found.map_err(Stray::State)?.ok_or(Stray::Absent)?;
-            (&in_dir, name, self.path.join(row.name).join(name))
-        } else if !row.dir && name.is_empty() {
-            (&self.root, OsStr::new(row.name), self.path.join(row.name))
-        } else {
-            let path = self.path.join(row.name).join(name);
-            return Err(Stray::State(Op::Open.at(&path, "not an entry name")));
+    /// A descriptor opened to write is blocking, as the section keeps its lock; one opened only
+    /// to read is used once and closed, and stays non-blocking.
+    pub fn open_entry(&self, e: Entry, name: &OsStr, how: OpenHow) -> Result<Opened, Stray> {
+        let found = match (e.row().dir && is_entry_name(name), how.create_excl) {
+            (false, _) => return self.open_in(&self.root, e, name, how),
+            (true, true) => self.dir(e).map(Some),
+            (true, false) => self.existing_dir(e),
         };
+        let d = found.map_err(Stray::State)?.ok_or(Stray::Absent)?;
+        self.open_in(&d, e, name, how)
+    }
+
+    /// `open_entry` through `d`, the directory `e` as `existing_dir` or `dir` checked it (the
+    /// state directory for a file), so that a loop over a directory's entries opens it once.
+    pub(crate) fn open_in(
+        &self,
+        d: &Dir,
+        e: Entry,
+        name: &OsStr,
+        mut how: OpenHow,
+    ) -> Result<Opened, Stray> {
+        let row = e.row();
+        let (name, path) = match (row.dir && is_entry_name(name), name.is_empty()) {
+            (true, _) => (name, self.path.join(row.name).join(name)),
+            (false, true) if !row.dir => (OsStr::new(row.name), self.path.join(row.name)),
+            _ => {
+                let path = self.path.join(row.name).join(name);
+                return Err(Stray::State(Op::Open.at(&path, "not an entry name")));
+            }
+        };
+        how.mode = FILE_MODE;
         let failed = |err| match e.holds_strays() {
             true => Stray::Stray,
             false => Stray::State(err),
         };
-        match dir.stat_at(name) {
+        match d.stat_at(name) {
             Ok(st) => {
                 check(&path, &st, false, ENTRY_CLOSED).map_err(failed)?;
                 if how.create_excl {
@@ -165,15 +181,17 @@ impl Store {
             Err(_) if !how.create_excl => return Err(Stray::Absent),
             Err(_) => {}
         }
-        let file = dir.open_at(name, how).map_err(|err| match err.kind() {
+        let blocking = how.write;
+        let opened = d.open_stat_at(name, how, blocking);
+        let (file, stat) = opened.map_err(|err| match err.kind() {
             NotFound => Stray::Absent,
             AlreadyExists => Stray::Exists,
-            _ => match fault(&path, dir.stat_at(name), false, ENTRY_CLOSED) {
+            _ => match fault(&path, d.stat_at(name), false, ENTRY_CLOSED) {
                 Some(f) => failed(f),
                 None => Stray::State(Op::Open.at(&path, &err)),
             },
         })?;
-        let stat = stat_of_file(&file).map_err(|err| Stray::State(Op::Fstat.at(&path, err)))?;
+        let stat = stat.map_err(|err| Stray::State(Op::Fstat.at(&path, err)))?;
         check(&path, &stat, false, ENTRY_CLOSED).map_err(failed)?;
         count(Count::Open);
         Ok(Opened { file, stat })
@@ -214,6 +232,7 @@ pub(crate) enum Count {
 #[cfg(test)]
 thread_local! {
     static COUNTS: std::cell::Cell<[u32; 5]> = const { std::cell::Cell::new([0; 5]) };
+    pub(crate) static DIRS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 
 /// Counts `c` for this thread in a test build; elsewhere it does nothing.

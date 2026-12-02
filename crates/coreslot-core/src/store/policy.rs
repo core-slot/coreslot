@@ -3,7 +3,7 @@
 
 use std::ffi::OsStr;
 use std::fs::{File, Metadata};
-use std::io;
+use std::io::{self, Read};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
@@ -30,6 +30,16 @@ pub struct Opened {
     pub stat: Stat,
 }
 
+impl Opened {
+    /// The file's body, at most `limit + 1` bytes, read into a buffer sized from `stat`.
+    pub(crate) fn read_body(&mut self, limit: usize) -> io::Result<Vec<u8>> {
+        let bound = u64::try_from(limit).unwrap_or(u64::MAX).saturating_add(1);
+        let mut body = Vec::with_capacity(usize::try_from(self.stat.size.min(bound)).unwrap_or(0));
+        (&mut self.file).take(bound).read_to_end(&mut body)?;
+        Ok(body)
+    }
+}
+
 /// Why an entry was not opened.
 pub enum Stray {
     /// No entry has the name.
@@ -51,19 +61,22 @@ pub enum Stray {
 /// are correctness (a file of the superuser's, left by a `sudo` run, is one this user cannot lock
 /// or rewrite), and the group and world write bits are refused as PROTOCOL.md section 4.2 has it.
 pub(crate) fn check(path: &Path, st: &Stat, want_dir: bool, closed: u32) -> Result<(), StateError> {
-    let (path, uid, want) = (bytes_of(path), st.uid, real_uid());
+    let (uid, want) = (st.uid, real_uid());
     let mode = st.mode & 0o7777;
+    let p = || bytes_of(path);
     Err(match (&st.kind, want_dir) {
-        (Kind::Symlink, _) => StateError::Symlink { path },
-        (Kind::Dir, true) | (Kind::File, false) if uid != want => {
-            StateError::WrongOwner { path, uid, want }
-        }
+        (Kind::Symlink, _) => StateError::Symlink { path: p() },
+        (Kind::Dir, true) | (Kind::File, false) if uid != want => StateError::WrongOwner {
+            path: p(),
+            uid,
+            want,
+        },
         (Kind::Dir, true) | (Kind::File, false) if mode & closed != 0 => {
-            StateError::Mode { path, mode }
+            StateError::Mode { path: p(), mode }
         }
         (Kind::Dir, true) | (Kind::File, false) => return Ok(()),
         _ => StateError::WrongType {
-            path,
+            path: p(),
             want_dir,
             mode: st.mode,
         },
@@ -100,10 +113,6 @@ pub(crate) fn stat_of(m: &Metadata) -> io::Result<Stat> {
         mtime_ns: mtime_ns.ok_or(io::ErrorKind::InvalidData)?,
         size: m.size(),
     })
-}
-
-pub(crate) fn stat_of_file(f: &File) -> io::Result<Stat> {
-    stat_of(&f.metadata()?)
 }
 
 /// One component of a path: not empty, no `/`, not `.` or `..`.
