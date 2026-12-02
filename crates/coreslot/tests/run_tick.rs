@@ -237,7 +237,9 @@ fn restart_no_a_mark_and_observe_stop_nothing() {
 fn a_failed_listing_is_written_as_the_holder_says() {
     let s = Scratch::new("fail");
     s.readings("FailListing 1000000\n");
-    let busy = "while [ ! -e \"$0\" ] && [ $SECONDS -lt 30 ]; do :; done";
+    // Busy until released, at most 30 s by `date`: dash, Linux's `/bin/sh`, has no `$SECONDS`.
+    let busy = "end=$(($(date +%s) + 30)); while [ ! -e \"$0\" ] && [ $(date +%s) -lt $end ]; \
+                do i=0; while [ $i -lt 20000 ]; do i=$((i+1)); done; done";
     let r = s.start("F", &["--restart=yes"], busy, &[]);
     let mut body = None;
     until("a sampled hold", || {
