@@ -45,7 +45,6 @@ pub struct Watch {
 
 /// Why a round stopped the command: what the watchdog saw, and whether it was a floor round.
 #[derive(Debug, PartialEq)]
-#[allow(dead_code, reason = "the restart reads it")]
 pub struct Stopped {
     pub why: String,
     pub floor: bool,

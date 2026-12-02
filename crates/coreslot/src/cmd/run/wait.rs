@@ -8,7 +8,7 @@ use std::time::Duration;
 use coreslot_core::engine::Engine;
 use coreslot_core::engine::errors::Refusal;
 use coreslot_core::engine::grant::Grant;
-use coreslot_core::engine::ticket::{Step, Ticket};
+use coreslot_core::engine::ticket::{Step, Ticket, Waiting};
 use coreslot_core::memsample::Sampler;
 use coreslot_core::spec::{MonoNs, Request};
 use coreslot_sys::event::{Event, EventLoop};
@@ -37,18 +37,32 @@ pub enum Waited<'e> {
     Interrupted(i32),
 }
 
-/// Waits for `req`'s grant on `engine`, with `opts`'s `--timeout` and `--no-wait`, and the
-/// signals `events` watches ending it. A ticket that leaves the wait without a grant is withdrawn
-/// first. `--no-wait` makes one attempt once its ticket is published, within 1 s.
+/// What a run does around the steps of its wait, such as a restart's own tick; each does nothing
+/// unless it is given.
+pub trait Around {
+    /// Once the ticket is published.
+    fn enqueued(&mut self) {}
+    /// Just before each step.
+    fn before_step(&mut self) {}
+    /// After each step, with what left the ticket waiting; `None` when it did not wait.
+    fn stepped(&mut self, _w: Option<&Waiting>) {}
+    /// With each waiting line a person reads.
+    fn line(&mut self, _w: &Waiting) {}
+}
+
+/// Waits for `req`'s grant on `engine` until `end`, the run's `--timeout`, with `opts`'s
+/// `--no-wait`, and the signals `events` watches ending it; `around` is told of each step. A
+/// ticket that leaves the wait without a grant is withdrawn first. `--no-wait` makes one attempt
+/// once its ticket is published, within 1 s.
 pub fn wait<'e>(
     engine: &'e Engine,
-    req: &Request,
+    (req, end): (&Request, Option<MonoNs>),
     opts: &RunOpts,
     events: &mut EventLoop,
     io: &mut Io,
+    around: &mut dyn Around,
 ) -> Waited<'e> {
     let start = RealClock.now().mono;
-    let end = opts.timeout.map(|t| after(start, t));
     let not_at_once = Waited::Refused(Refusal::NotAdmittedAtOnce {
         container: req.real_memory,
     });
@@ -71,9 +85,10 @@ pub fn wait<'e>(
             Err(r) => return Waited::Refused(r),
         }
     };
-    let (mut sampler, mut clock) = (Sampler::new(), || RealClock.now());
+    around.enqueued();
+    let mut sampler = Sampler::new();
     if opts.no_wait {
-        return match ticket.step(&mut clock, &mut sampler) {
+        return match step(&mut ticket, around, &mut sampler) {
             Ok(Step::Admitted(g)) => Waited::Granted(g),
             Ok(Step::Waiting(_)) => leave(ticket, not_at_once),
             Err(r) => leave(ticket, Waited::Refused(r)),
@@ -87,7 +102,7 @@ pub fn wait<'e>(
         if left == Some(Duration::ZERO) {
             return leave(ticket, Waited::TimedOut);
         }
-        let w = match ticket.step(&mut clock, &mut sampler) {
+        let w = match step(&mut ticket, around, &mut sampler) {
             Ok(Step::Admitted(g)) => return Waited::Granted(g),
             Ok(Step::Waiting(w)) => w,
             Err(r) => return leave(ticket, Waited::Refused(r)),
@@ -96,6 +111,7 @@ pub fn wait<'e>(
         if now >= next_line {
             let text = line.render(engine, req, &w, gap(now, waiting), &mut sampler);
             let _ = io.err(&text);
+            around.line(&w);
             next_line = after(now, LINE_EVERY);
         }
         let pause = left.map_or(ticket.due(), |l| l.min(ticket.due()));
@@ -103,6 +119,21 @@ pub fn wait<'e>(
             return leave(ticket, Waited::Interrupted(sig));
         }
     }
+}
+
+/// One step of `ticket`, `around` told before and after.
+fn step<'e>(
+    ticket: &mut Ticket<'e>,
+    around: &mut dyn Around,
+    sampler: &mut Sampler,
+) -> Result<Step<'e>, Refusal> {
+    around.before_step();
+    let step = ticket.step(&mut || RealClock.now(), sampler);
+    around.stepped(match &step {
+        Ok(Step::Waiting(w)) => Some(w),
+        _ => None,
+    });
+    step
 }
 
 /// Withdraws `ticket`, which leaves the wait as `how`.
@@ -125,7 +156,7 @@ fn signal(events: &mut EventLoop, pause: Duration) -> Option<i32> {
     }
 }
 
-fn after(t: MonoNs, d: Duration) -> MonoNs {
+pub fn after(t: MonoNs, d: Duration) -> MonoNs {
     MonoNs(t.0.saturating_add(u64::try_from(d.as_nanos()).unwrap_or(u64::MAX)))
 }
 

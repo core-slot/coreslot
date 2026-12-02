@@ -17,7 +17,7 @@ use coreslot_core::engine::tunables::{post_kill_s, trim_window_s};
 use coreslot_core::hooks;
 use coreslot_core::memsample::{self, HostSample, PERIOD_NS, Reading, Sampler, TreeTimes};
 use coreslot_core::runstats;
-use coreslot_core::spec::{HoldName, Mib, Pid, ProcRoot, Untrusted, WallNs, format_mib};
+use coreslot_core::spec::{HoldName, Label, Mib, Ns, Pid, ProcRoot, Untrusted, WallNs, format_mib};
 use coreslot_core::state::tail::TAIL_DEFAULT_S;
 use coreslot_core::state::{Tail, fresh};
 use coreslot_core::store::format::FormatState;
@@ -26,7 +26,7 @@ use coreslot_core::store::layout::Entry;
 use coreslot_core::store::publish::HoldLock;
 use coreslot_core::store::side::hold_id;
 use coreslot_core::telemetry::{Recorder, SampleInputs};
-use coreslot_core::watch::{self, Detector, NoRound, RunningHold};
+use coreslot_core::watch::{self, Detector, Level, NoRound, RunningHold};
 use coreslot_core::wire::bodies::Hold;
 use coreslot_core::wire::escape::escape_human;
 use coreslot_core::wire::strict::MAX_BODY_BYTES;
@@ -63,6 +63,17 @@ pub struct Attempt<'a> {
     /// Its command may be stopped and run again: `--restart=yes` and no `no_restart` label. One
     /// started in the caller's process group never is.
     pub stoppable: bool,
+    /// The run's memory stops before this attempt.
+    pub stops: u64,
+}
+
+/// What a run's ticks measured of an attempt, for its record: the listings, the stop that ended
+/// it, and its time over the ticks whose paging gate was closed.
+pub struct Measured {
+    pub peak: Peak,
+    pub stopped: Option<Stopped>,
+    pub closed: (Ns, Ns, Ns),
+    pub container: bool,
 }
 
 /// What a run's ticks carry from one to the next for the attempt of one grant.
@@ -78,18 +89,23 @@ pub struct Tick<'a> {
     prev: Vec<(Pid, TreeTimes)>,
     no_cpu: NoCpu,
     listings: u64,
-    running: Vec<RunningHold>,
-    /// Writes the sample line, which names no run; and the last sample this run took with its
-    /// readings, which the next one's CPU rates are taken against.
-    rec: Recorder<'a>,
-    last: Option<(HostSample, TelemetryReadings)>,
+    shared: Shared<'a>,
     /// The hold's name, label and command as the watchdog's lines name them.
     hold: String,
     label: String,
     command: String,
     watch: Watch,
-    pub peak: Peak,
-    pub stopped: Option<Stopped>,
+    m: Measured,
+}
+
+/// A run's part in the shared watch tick: its buffer of running holds, the recorder of the sample
+/// line, which names no run, and the last sample this run took with its readings, which the next
+/// one's CPU rates are taken against.
+pub struct Shared<'a> {
+    engine: &'a Engine,
+    running: Vec<RunningHold>,
+    rec: Recorder<'a>,
+    last: Option<(HostSample, TelemetryReadings)>,
 }
 
 impl<'a> Tick<'a> {
@@ -113,6 +129,7 @@ impl<'a> Tick<'a> {
         let file = File::from(a.hold.as_fd().try_clone_to_owned().ok()?);
         let n = file.read_at(&mut buf, 0).ok()?;
         let mut body = Hold::decode(buf.get(..n)?, a.name).ok()?;
+        body.stops = a.stops;
         let store = a.engine.store();
         let runs = store.read_runs().map(|r| r.0).unwrap_or_default();
         let stats = runstats::of(&body.label, &runs);
@@ -130,7 +147,7 @@ impl<'a> Tick<'a> {
             false => trim_window_s,
         };
         let label = escape_human(&Untrusted::new(body.label.as_bytes().to_vec()));
-        let rec = Recorder::new(store, "", &body.label, true);
+        let shared = Shared::new(a.engine, &body.label);
         let mut t = Tick {
             tail: Tail::new(a.need, usize::try_from(window).unwrap_or(usize::MAX)),
             command: command_text(a.argv),
@@ -145,13 +162,15 @@ impl<'a> Tick<'a> {
             prev: Vec::new(),
             no_cpu: NoCpu::default(),
             listings: 0,
-            running: Vec::new(),
-            rec,
-            last: None,
+            shared,
             label,
             watch: Watch::default(),
-            peak: Peak::default(),
-            stopped: None,
+            m: Measured {
+                peak: Peak::default(),
+                stopped: None,
+                closed: (Ns(0), Ns(0), Ns(0)),
+                container: false,
+            },
         };
         let no_stop = t.watch.no_stop.update(marked(t.a.engine.store(), t.a.name));
         t.body.victim = t.a.stoppable && !no_stop && !t.body.container;
@@ -169,17 +188,17 @@ impl<'a> Tick<'a> {
             Reading::Measured(t) => Some(t.footprint),
             Reading::Failed | Reading::Exited => None,
         };
-        self.peak.listing(read);
+        self.m.peak.listing(read);
         if let Some(m) = read.filter(|_| self.a.need > Mib(0)) {
             self.tail.push(m);
-            self.peak.readings.push(m);
+            self.m.peak.readings.push(m);
         }
         self.body.container |=
             !self.body.container && self.sampler.container_client(again(&self.root));
         if !self.listings.is_multiple_of(2) {
             return;
         }
-        self.peak.tick(read);
+        self.m.peak.tick(read);
         let (d, fresh) = match &tree {
             Reading::Measured(t) => deltas(&mut self.prev, &t.times),
             Reading::Failed | Reading::Exited => (NO_TIME, true),
@@ -221,7 +240,18 @@ impl<'a> Tick<'a> {
             return;
         }
         self.say_trimmed(io);
-        let det = self.shared(now);
+        let det = self.shared.tick(now, false);
+        // The tick's time counts toward the run's share over the ticks whose paging gate was
+        // closed in a sample whose pair was compared: only then is the level green or yellow.
+        let compared = |d: &Detector| matches!(d.level, Level::Green | Level::Yellow);
+        if det
+            .as_ref()
+            .is_some_and(|x| !x.window.is_empty() && compared(x) && !x.gate)
+        {
+            let (u, s, p) = &mut self.m.closed;
+            (u.0, s.0) = (u.0.saturating_add(d.user_ns), s.0.saturating_add(d.sys_ns));
+            p.0 = p.0.saturating_add(d.page_wait_ns.unwrap_or(0));
+        }
         let b = &self.body;
         let seen = Seen {
             hold: &self.hold,
@@ -238,14 +268,17 @@ impl<'a> Tick<'a> {
         let kill = || self.a.stoppable && child.signal_group(SIGKILL).unwrap_or(false);
         let say = &mut |line: String| _ = io.err(&format!("coreslot: {line}"));
         if let Some(s) = self.watch.act(det.as_ref(), &seen, marked, kill, say) {
-            self.stopped = Some(s);
+            self.m.stopped = Some(s);
         }
     }
 
-    /// Writes `child_exited` once the command has been reaped.
-    pub fn ended(&mut self) {
+    /// Writes `child_exited` once the command has been reaped, and returns what the ticks
+    /// measured.
+    pub fn ended(mut self) -> Measured {
         self.body.child_exited = true;
         self.write();
+        self.m.container = self.body.container;
+        self.m
     }
 
     /// Rewrites the hold with the body, only while the state directory's format is this
@@ -271,21 +304,37 @@ impl<'a> Tick<'a> {
         let line = format!("the reservation of {cmd} was {how}, up to the {asked} it asked for");
         let _ = io.err(&format!("coreslot: {line} ({now} now)"));
     }
+}
+
+impl<'a> Shared<'a> {
+    /// The part of a run of `label` on `engine`, before its first tick.
+    pub fn new(engine: &'a Engine, label: &Label) -> Shared<'a> {
+        Shared {
+            engine,
+            running: Vec::new(),
+            rec: Recorder::new(engine.store(), "", label, true),
+            last: None,
+        }
+    }
 
     /// The run's part in the shared watch tick at `now`: inside the section, entered within its
     /// bound, a new machine sample when the stored one is 1.5 s old or from the future, the
-    /// detector advanced on it and a stop round chosen when one is due, then written. It returns
-    /// the detector, `None` when the section stayed held or the state could not be read or written.
-    fn shared(&mut self, now: Clock) -> Option<Detector> {
-        let store = self.a.engine.store();
+    /// detector advanced on it and a stop round chosen when one is due, then written; with
+    /// `live_only`, only while a hold is live. It returns the detector, `None` when the section
+    /// stayed held, the state could not be read or written, or no hold was live to tick for.
+    pub fn tick(&mut self, now: Clock, live_only: bool) -> Option<Detector> {
+        let store = self.engine.store();
         let sec = store.enter(SECTION_BOUND).ok()?;
         let mut w = store.read_watch();
         let age = now.wall.0.saturating_sub(w.sampled_ns.0);
         if w.sampled_ns <= now.wall && age < SAMPLE_AGE_NS {
             return Some(w.detector);
         }
-        let (cfg, m) = (self.a.engine.config().ok()?, config::machine().ok()?);
+        let (cfg, m) = (self.engine.config().ok()?, config::machine().ok()?);
         let live = sec.live_holds().map(|l| l.0);
+        if live_only && live.as_ref().is_ok_and(Vec::is_empty) {
+            return None;
+        }
         // A listing that cannot be read is no reading: unknown, and the next sample starts afresh.
         let host = live.as_ref().ok().and_then(|_| memsample::read_host());
         let live = live.unwrap_or_default();

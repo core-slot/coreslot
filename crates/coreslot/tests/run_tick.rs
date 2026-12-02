@@ -178,13 +178,17 @@ fn floor_round(
     (got, b.stderr())
 }
 
-/// Go's watchdog table, the stop row: a floor round kills the newest victim's command group,
-/// and the run exits as its command did, killed (128 + SIGKILL); the oldest run is never listed.
-/// Mutation: send signal 0 in place of the kill, and B's command lives.
+/// Go's watchdog table, the stop row: a floor round kills the newest victim's command group, and
+/// the run, which `--no-wait` keeps from coming back, refuses naming the stop; the oldest run is
+/// never listed. Mutation: send signal 0 in place of the kill, and B's command lives.
 #[test]
 fn a_floor_round_stops_the_newest_victim() {
-    let (b, err) = floor_round("stop", &["--restart=yes"], |_, _| {});
-    assert_eq!(b, Some(137), "{err}");
+    let (b, err) = floor_round("stop", &["--restart=yes", "--no-wait"], |_, _| {});
+    assert_eq!(b, Some(75), "{err}");
+    assert!(
+        err.contains("was stopped for memory (swap room under the floor, at "),
+        "{err}"
+    );
 }
 
 /// The rows that stop nothing: `--restart=no`, a do-not-stop mark and observe mode, which says

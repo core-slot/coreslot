@@ -12,7 +12,6 @@ const SUSTAIN_TICKS: usize = 5;
 /// row, of their least, `None` while no such row has been seen; and the attempt's footprints, one
 /// per listing that succeeded, kept only for a hold that reserves memory.
 #[derive(Debug, Default)]
-#[allow(dead_code, reason = "the run's record reads it")]
 pub struct Peak {
     pub max: Option<Mib>,
     pub sum_mib: u64,

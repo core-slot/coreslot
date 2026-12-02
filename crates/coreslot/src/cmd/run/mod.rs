@@ -33,15 +33,14 @@ use coreslot_core::store::Store;
 use coreslot_sys::event::EventLoop;
 use coreslot_sys::spawn::{Child, shield_inherited_hold, stdin_is_foreground_terminal};
 
-use crate::cli::{OnTimeout, RunOpts};
+use crate::cli::RunOpts;
 use crate::exit::{ExitStatus, Io};
-use crate::support;
+use crate::support::{self, RealClock};
 use child::Launch;
 use failopen::Outside;
+use record::{Ended, Record};
 use request::{Asked, NeedSource};
-use signals::SIGINT;
 use tick::{Attempt, Tick};
-use wait::Waited;
 
 /// The period of a granted run's timer: its command's tree is listed every second.
 const LISTING_EVERY: Duration = Duration::from_secs(1);
@@ -95,37 +94,12 @@ pub fn run(opts: &RunOpts, io: &mut Io) -> ExitStatus {
     if let Some(Err(s)) = request::over(req, &engine).map(|l| io.err(&l)) {
         return s;
     }
-    let failure = match wait::wait(&engine, req, opts, &mut launch.events, io) {
-        Waited::Granted(grant) => {
-            return run_granted(io, &mut launch, (&engine, grant), &env, (opts, &asked));
-        }
-        Waited::Interrupted(sig) => {
-            if sig == SIGINT {
-                let _ = io.err("coreslot: interrupted while waiting");
-            }
-            return ExitStatus::ChildSignal(sig);
-        }
-        Waited::TimedOut if opts.on_timeout == OnTimeout::Run => {
-            let why = Outside::TimedOut(opts.timeout.unwrap_or_default());
-            return failopen::run_outside(io, &mut launch, why, Some(&engine), req, &env);
-        }
-        Waited::TimedOut => Refusal::Timeout(opts.timeout.unwrap_or_default()),
-        Waited::Refused(Refusal::Strict(e)) => {
-            let e = Open::State(e);
-            return failed(io, &mut launch, opts, e, Some(&engine), req, &env);
-        }
-        Waited::Refused(Refusal::OtherFormat(n)) => {
-            let e = Open::OtherFormat(n);
-            return failed(io, &mut launch, opts, e, Some(&engine), req, &env);
-        }
-        Waited::Refused(r) => r,
-    };
-    support::refusal(io, "run", &failure, Some(&engine))
+    restart::queued(io, &mut launch, &engine, &asked, opts, &env)
 }
 
 /// A state error or another format `e` of the run of `req`: under `--strict` a refusal,
 /// otherwise the run fails open.
-fn failed(
+pub(super) fn failed(
     io: &mut Io,
     launch: &mut Launch<'_>,
     opts: &RunOpts,
@@ -145,14 +119,18 @@ fn failed(
 }
 
 /// Runs the command inside the grant of `engine`, its hold at 3, with the tick of the run
-/// `asked` with `opts`, and returns the run's status.
-fn run_granted(
+/// `asked` with `opts` after `stops` memory stops, releases the grant and records the attempt in
+/// `rec`, and returns how the command ended. A release that finds the hold's name no longer names
+/// its file has written nothing into the state directory as it now exists, and neither does the
+/// run, not even its run-log line.
+pub(super) fn run_granted(
     io: &mut Io,
     launch: &mut Launch<'_>,
     (engine, grant): (&Engine, Grant<'_>),
     inherited: &[(OsString, OsString)],
     (opts, asked): (&RunOpts, &Asked),
-) -> ExitStatus {
+    (rec, stops): (&Record, usize),
+) -> Ended {
     let env = child_env(Some(&grant.name), None, false, inherited);
     let attempt = Attempt {
         engine,
@@ -162,10 +140,26 @@ fn run_granted(
         argv: &opts.argv,
         pinned: matches!(asked.source, NeedSource::Flag | NeedSource::Pin),
         stoppable: opts.restart == Some(true) && !asked.no_restart,
+        stops: u64::try_from(stops).unwrap_or(u64::MAX),
     };
-    let status = start_ticking(io, launch, &env, Some(grant.hold.as_fd()), Some(attempt));
-    let _ = grant.release();
-    status
+    let e = start_ticking(io, launch, &env, Some(grant.hold.as_fd()), Some(attempt));
+    let stopped = e.measured.as_ref().is_some_and(|m| m.stopped.is_some());
+    if e.killed() && !stopped {
+        let _ = io.err("coreslot: ended by SIGKILL from outside coreslot; not restarted");
+    }
+    let need = grant.need;
+    if let Err(err) = grant.release() {
+        let line = format!(
+            "coreslot: state error at release: {}; nothing more was written into the state \
+             directory, not even the run log",
+            err.text()
+        );
+        let _ = io.err(&line);
+        return e;
+    }
+    let stops = u32::try_from(stops).unwrap_or(u32::MAX).saturating_add(1);
+    rec.ended((io, engine), &e, (&asked.request.label, need, stops));
+    e
 }
 
 /// Starts the command of `launch` with the environment `env` and `hold` at its descriptor 3, else
@@ -178,28 +172,33 @@ fn start_command(
     env: &[(OsString, OsString)],
     hold: Option<BorrowedFd<'_>>,
 ) -> ExitStatus {
-    start_ticking(io, launch, env, hold, None)
+    start_ticking(io, launch, env, hold, None).status
 }
 
 /// [`start_command`], and with `attempt`, a granted run's, its tick every second while the
-/// command runs.
+/// command runs; how the command ended.
 fn start_ticking(
     io: &mut Io,
     launch: &mut Launch<'_>,
     env: &[(OsString, OsString)],
     hold: Option<BorrowedFd<'_>>,
     attempt: Option<Attempt<'_>>,
-) -> ExitStatus {
+) -> Ended {
+    let ended = |status| Ended {
+        status,
+        started: None,
+        measured: None,
+    };
     hooks::point("run.before-start");
     if let Some(sig) = signals::pending(&mut launch.events) {
-        return ExitStatus::ChildSignal(sig);
+        return ended(ExitStatus::ChildSignal(sig));
     }
     let terminal = stdin_is_foreground_terminal();
     // The kernel's clock, unshifted: the tree is found by the start time the kernel lists.
-    let started = WallNs(coreslot_sys::host::wall_ns());
+    let (started, at) = (WallNs(coreslot_sys::host::wall_ns()), RealClock.now().mono);
     let child = match child::start(launch, env, hold.or(launch.kept), terminal) {
         Ok(child) => child,
-        Err(e) => return io.err(&e.notice).map_or_else(|s| s, |()| e.status),
+        Err(e) => return ended(io.err(&e.notice).map_or_else(|s| s, |()| e.status)),
     };
     let mut tick = attempt.and_then(|a| Tick::start(a, &child, started, terminal));
     if tick.is_some() && launch.events.arm_timer(LISTING_EVERY).is_err() {
@@ -207,10 +206,12 @@ fn start_ticking(
     }
     let on_timer = &mut |c: &Child| second(&mut tick, c, io);
     let status = child::supervise(&child, &mut launch.events, terminal, on_timer);
-    if let Some(t) = &mut tick {
-        t.ended();
+    let usage = child.try_reap().ok().flatten().map(|(_, u)| u);
+    Ended {
+        status,
+        started: Some((at, usage)),
+        measured: tick.map(Tick::ended),
     }
-    status
 }
 
 /// One second of `tick` while `child` runs. A panic in it is caught here, at the run's
