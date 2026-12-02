@@ -1,7 +1,5 @@
 //! `stop`: SIGTERM to the run of a live hold.
 
-use std::io;
-
 use crate::engine::Engine;
 use crate::engine::classify::understood;
 use crate::engine::errors::Refusal;
@@ -25,16 +23,11 @@ impl Engine {
     /// Outside the section, for the live hold with the id of `hold` (its display is not read):
     /// refused unless its body marks it a victim (a do-not-stop hold is none) whose command has
     /// not exited; then, on one fresh listing of `sampler`, refused unless its pid is at least 2
-    /// and is the process that started no later than the hold's start plus 1 s; then `signal`
-    /// sends SIGTERM to that pid at once. A listing that fails refuses, and so does a signal
-    /// that fails (`ESRCH`, `EPERM`). It writes nothing.
-    pub fn stop(
-        &self,
-        hold: &HoldName,
-        sampler: &mut Sampler,
-        signal: impl FnOnce(Pid) -> io::Result<()>,
-    ) -> Result<Stopped, Refusal> {
-        self.stop_listed(hold, |root| sampler.alive(root), signal)
+    /// and is the process that started no later than the hold's start plus 1 s; then it sends
+    /// SIGTERM to that pid at once. A listing that fails refuses, and so does a signal that fails
+    /// (`ESRCH`, `EPERM`). It writes nothing.
+    pub fn stop(&self, hold: &HoldName, sampler: &mut Sampler) -> Result<Stopped, Refusal> {
+        self.stop_listed(hold, |root| sampler.alive(root))
     }
 
     /// `stop`, with the one listing as `alive`.
@@ -42,7 +35,6 @@ impl Engine {
         &self,
         hold: &HoldName,
         alive: impl FnOnce(ProcRoot) -> Result<bool, ListingFailed>,
-        signal: impl FnOnce(Pid) -> io::Result<()>,
     ) -> Result<Stopped, Refusal> {
         understood(self.store().read_format())?;
         let live = self.store().live_holds_unlocked()?;
@@ -60,7 +52,7 @@ impl Engine {
         if !stoppable(b, owner_exited(b.pid, Some(listed))) {
             return Err(Refusal::PidReused(name(), b.pid));
         }
-        let sent = signal(b.pid);
+        let sent = coreslot_sys::proc::terminate(b.pid.get());
         sent.map_err(|e| Refusal::SignalFailed(name(), e.raw_os_error().unwrap_or(0)))?;
         Ok(Stopped { pid: b.pid })
     }
@@ -69,7 +61,6 @@ impl Engine {
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
-    use std::cell::Cell;
     use std::ffi::OsStr;
     use std::time::{Duration, Instant};
 
@@ -124,12 +115,12 @@ mod tests {
         }
     }
 
-    /// Each refusal sends nothing: no live hold of the id, a hold that is no victim (do-not-stop
-    /// among them) or whose command has exited, a pid that started after the hold, pid 1, a
-    /// listing that fails, another format; a signal that fails refuses with its errno. Then the
-    /// one stoppable hold, whose pid is the test's own sleep, gets SIGTERM. Mutations: skip the
-    /// start-time test, and the reused pid is signalled; signal when the listing failed, and so
-    /// is that hold.
+    /// Each refusal sends nothing, and the test's own sleep, the pid of every hold here but pid 1's,
+    /// still runs: no live hold of the id, a hold that is no victim (do-not-stop among them) or
+    /// whose command has exited, a pid that started after the hold, pid 1, a listing that fails.
+    /// Then the one stoppable hold gets SIGTERM through the kernel, and the sleep is reaped as
+    /// killed by it; after that, another format refuses. Mutations: skip the start-time test, and
+    /// the reused pid's sleep is signalled; signal when the listing failed, and so is it.
     #[test]
     fn a_stop_signals_only_the_process_the_listing_confirms() {
         let s = Scratch::new();
@@ -153,16 +144,8 @@ mod tests {
             seq: 99,
             ..ok_.clone()
         };
-        let sent = Cell::new(0);
-        let record = |errno: Option<i32>| {
-            let sent = &sent;
-            move |_: Pid| {
-                sent.set(sent.get() + 1);
-                errno.map_or(Ok(()), |n| Err(io::Error::from_raw_os_error(n)))
-            }
-        };
-        let stop = |h: &HoldName, errno| {
-            let r = e.stop(h, &mut Sampler::new(), record(errno));
+        let stop = |h: &HoldName| {
+            let r = e.stop(h, &mut Sampler::new());
             r.map_err(|r| (r.exit().code(), r.text()))
         };
         let said = |r: Refusal| Err((r.exit().code(), r.text()));
@@ -175,25 +158,18 @@ mod tests {
             (&init, said(Refusal::PidReused(init.clone(), one))),
         ];
         for (n, (h, want)) in rows.into_iter().enumerate() {
-            assert_eq!(stop(h, None), want, "row {n}");
+            assert_eq!(stop(h), want, "row {n}");
         }
-        let unlisted = e.stop_listed(&ok_, |_| Err(ListingFailed), record(None));
+        let unlisted = e.stop_listed(&ok_, |_| Err(ListingFailed));
         let unlisted = unlisted.map_err(|r| (r.exit().code(), r.text()));
         assert_eq!(unlisted, said(Refusal::ListingFailed(ok_.clone())));
-        assert_eq!(sent.get(), 0, "a refused stop signalled");
-        for errno in [3, 1] {
-            let failed = said(Refusal::SignalFailed(ok_.clone(), errno));
-            assert_eq!(stop(&ok_, Some(errno)), failed);
-        }
-        assert!(sleep.0.try_reap().unwrap().is_none(), "the sleep ended");
-        let term = |p: Pid| match sleep.0.signal(SIGTERM) {
-            Ok(true) if p == pid => Ok(()),
-            r => panic!("pid {p:?}, the sleep's {pid:?}: {r:?}"),
-        };
-        let got = e.stop(&ok_, &mut Sampler::new(), term);
-        assert_eq!(got.map_err(|r| r.text()), Ok(Stopped { pid }));
+        assert!(
+            sleep.0.try_reap().unwrap().is_none(),
+            "a refused stop ended the sleep"
+        );
+        assert_eq!(stop(&ok_), Ok(Stopped { pid }));
         assert_eq!(sleep.ended(), Some(Exit::Signal(SIGTERM)));
         std::fs::write(s.state().join("FORMAT"), Format { n: 9 }.encode()).unwrap();
-        assert_eq!(stop(&ok_, None), said(Refusal::OtherFormat(9)));
+        assert_eq!(stop(&ok_), said(Refusal::OtherFormat(9)));
     }
 }

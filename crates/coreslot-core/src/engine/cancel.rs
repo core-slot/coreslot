@@ -209,7 +209,7 @@ pub(crate) mod tests {
                 e.move_ticket(TicketRef::Id(id), Place::First, at(0), zero)
                     .map(drop)
             },
-            &|| e.start_now(TicketRef::Id(id), at(0), zero).map(drop),
+            &|| e.start_now(&id, at(0), zero).map(drop),
             &|| {
                 e.mark(Target(id), MarkKind::Quiet, true, at(0), zero)
                     .map(drop)

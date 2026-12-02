@@ -8,13 +8,13 @@ use crate::engine::errors::Refusal;
 
 impl Engine {
     /// Sets this machine's override of the watchdog's mode to `mode` in the section, entered
-    /// within `bound`, until it is set again; every reader of the mode reads it through
-    /// `Engine::config`. It bumps no `gen`. A section held for the whole bound and another format
-    /// refuse, having written nothing.
-    pub fn set_watch_mode(&self, mode: Mode, bound: Duration) -> Result<(), Refusal> {
+    /// within `bound`, until it is set again, or removes it for `None` (`watch config`); every
+    /// reader of the mode reads it through `Engine::config`. It bumps no `gen`. A section held
+    /// for the whole bound and another format refuse, having written nothing.
+    pub fn set_watch_mode(&self, mode: Option<Mode>, bound: Duration) -> Result<(), Refusal> {
         let sec = self.store().enter(bound)?;
         sec.reconcile()?;
-        Ok(sec.set_watch_mode(Some(mode))?)
+        Ok(sec.set_watch_mode(mode)?)
     }
 }
 
@@ -28,27 +28,37 @@ mod tests {
     use crate::wire::files::Format;
 
     /// The override the verb writes is the mode every reader gets, over the configuration's, in
-    /// either direction, with no `gen` bump; a held section and another format refuse and leave
-    /// the mode as it was. Mutation: write no override (remove it), and the configuration's mode
-    /// is read.
+    /// either direction, and its removal returns to the configuration's, with no `gen` bump; a
+    /// held section and another format refuse and leave the mode as it was. Mutations: write no
+    /// override, and the enforce rows read observe; leave the file on a removal, and the removal
+    /// row reads enforce.
     #[test]
     fn the_override_is_the_mode_every_reader_gets() {
         let s = Scratch::new();
         let e = engine(&s, "[watch]\nmode = \"observe\"\n");
         let generation = ok(e.store().r#gen());
         let mode = || e.config().map(|c| c.mode).map_err(|e| e.text());
-        for want in [Mode::Enforce, Mode::Observe, Mode::Enforce] {
-            e.set_watch_mode(want, WAIT).map_err(|r| r.text()).unwrap();
-            assert_eq!(mode(), Ok(want));
+        use Mode::{Enforce, Observe};
+        let rows = [
+            (Some(Enforce), Enforce),
+            (None, Observe),
+            (Some(Enforce), Enforce),
+        ];
+        for (set, want) in rows
+            .into_iter()
+            .chain([(Some(Observe), Observe), (Some(Enforce), Enforce)])
+        {
+            e.set_watch_mode(set, WAIT).map_err(|r| r.text()).unwrap();
+            assert_eq!(mode(), Ok(want), "{set:?}");
         }
         assert_eq!(ok(e.store().r#gen()).n, generation.n);
         let sec = entered(e.store().enter(WAIT));
-        let held = e.set_watch_mode(Mode::Observe, Duration::ZERO);
+        let held = e.set_watch_mode(Some(Observe), Duration::ZERO);
         assert!(matches!(held, Err(Refusal::SectionHeld)));
         drop(sec);
         std::fs::write(s.state().join("FORMAT"), Format { n: 9 }.encode()).unwrap();
-        let other = e.set_watch_mode(Mode::Observe, WAIT);
+        let other = e.set_watch_mode(None, WAIT);
         assert!(matches!(other, Err(Refusal::OtherFormat(9))));
-        assert_eq!(mode(), Ok(Mode::Enforce));
+        assert_eq!(mode(), Ok(Enforce));
     }
 }
