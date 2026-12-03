@@ -7,7 +7,10 @@ were chosen on its records; the paging gate is a round value the records cannot 
 neighbours, and no other default is calibrated ([what each rests
 on](#what-the-defaults-rest-on)).
 
-Needs macOS, Python 3 and Go. It reads nothing that needs privileges.
+Needs macOS, Python 3 and the Rust toolchain that [`rust-toolchain.toml`](../rust-toolchain.toml)
+names. It reads nothing that needs privileges. The committed records were taken on 2026-11-02 with
+the Go client of that time ([`records/README.md`](records/README.md) says which builds); `run.sh`
+now builds the Rust client, and no pass of it is committed yet.
 
 ## What is here
 
@@ -15,7 +18,7 @@ Needs macOS, Python 3 and Go. It reads nothing that needs privileges.
 |---|---|
 | `hog.py` | Grows hot memory in steps (`--step-mib` every `--hold-s`), rewrites a byte in a random page of all it holds from `--threads` worker processes (not threads, which would contend on the interpreter lock), and logs the summed touches per second every second; the workers are its children, so the measured tree is the hog and its workers, and they die with it. Stops itself when its speed stays under 30 % of its first step's for 5 s, at `--max-gib`, or after `--seconds`. |
 | `cpu_control.py` | The control: busy loops (default twice the number of cores) for `--seconds` and no memory pressure. The watchdog must stay calm here. |
-| `run.sh` | One pass: builds `coreslot` from this checkout into a temporary directory, gives it a temporary state directory (`CORESLOT_STATE_DIR`) whose `config.toml` sets `[watch] mode = "observe"` and `[telemetry] enabled = true`, runs the hog or the control under it, stops the workload when swap used grows 6 GiB from the start, and writes the record. Every pass is preceded by a 30 s warm-up of its workload, and a ramp is accompanied by an observer job (below). |
+| `run.sh` | One pass: builds `coreslot` from this checkout (`cargo build --release --locked -p coreslot`, into the checkout's `target/`) and copies it into a temporary directory, gives it a temporary state directory (`CORESLOT_STATE_DIR`) whose `config.toml` sets `[watch] mode = "observe"` and `[telemetry] enabled = true`, runs the hog or the control under it, stops the workload when swap used grows 6 GiB from the start, and writes the record. Every pass is preceded by a 30 s warm-up of its workload, and a ramp is accompanied by an observer job (below). |
 | `analyse.py` | Joins the watchdog's `watch.jsonl` with the workload's `work.jsonl`, puts each sample into a speed band, and prints the per-band excess, the samples where its replay of the levels at the chosen values differs from the level the watchdog logged, and a scoring table per candidate value. |
 | `cost.py` | The watchdog's own CPU cost: N concurrent `coreslot run --restart=yes -- sleep S`, each run's own CPU time over the window, as a share of one core ([below](#the-watchdogs-own-cost)). |
 | `testdata/` | A tiny record for the tests. |
@@ -137,9 +140,10 @@ cargo build --release --locked
 python3 calibration/cost.py target/release/coreslot --seconds 120 --runs 1 4 8
 ```
 
-Measured on the Air (`Mac16,12`, 10 cores, not idle: its load average was about 3) on 2026-11-02, in
-the record `records/Mac16,12-27.2-2026-11-02-cost` (`cost.jsonl` has every run's reading, `meta.json`
-the checkout it was built from), over windows of 114 s in which all N runs ticked:
+Measured with the Go client of the day on the Air (`Mac16,12`, 10 cores, not idle: its load
+average was about 3) on 2026-11-02, in the record `records/Mac16,12-27.2-2026-11-02-cost`
+(`cost.jsonl` has every run's reading, `meta.json` the checkout it was built from), over windows of
+114 s in which all N runs ticked:
 
 | concurrent runs | CPU per run, share of one core |
 |---|---|
