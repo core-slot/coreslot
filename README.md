@@ -119,19 +119,46 @@ moderate run and 3 of 3 after the heavy one: the watchdog stopped hogs 2 and 3 o
 coreslot's own memory level read red, never hog 1, and both ran again to exit 0. In two of the
 first five, macOS's memory pressure never left normal.
 
-**On Linux, 0.15.1 against no coreslot**, on 2026-12-03: WSL2 (Ubuntu 24.04) on a Windows PC, with
-32 GiB of memory and 8 GiB of swap, both the VM's. Four synthetic gates of 7 to 10 GiB, 34 GiB
-together, start 1 s apart in ten fixed orders, each touching all its memory on every pass.
-Every claim, registered before the first pair, held in 10 of 10 pairs. Without coreslot the mix
-overloaded the machine: swap grew by 1.3 to 3.1 GiB in every pair. With 0.15.1 no gate failed, the
-mean time was a median 0.78 of no coreslot's (0.73 to 0.89), swap did not grow (median 0 MiB,
-against 2,912 MiB), the memory stall time (PSI `some`) was a median 0.0 s against 1.6 s, and the
-kernel killed nothing. 0.15.1 ran three gates at once and held the fourth until there was room;
-its watchdog never stopped anything. The limits: one synthetic mix on one virtual machine;
-without coreslot no gate was killed either, and its stalls were only 1 to 2 s per set, so this
-shows swap and time saved, not a kill prevented.
+**Nineteen agents on a 32 GiB Linux VM.** On 2026-12-03, in WSL2 (Ubuntu 24.04) on a Windows PC,
+with 12 CPUs, 32 GiB of memory and 8 GiB of swap, all the VM's, the published 0.15.1 and no
+coreslot took turns on ten sets of 19 agents arriving 3 s apart, in ten fixed orders. Each agent ran
+one real check of a public project at a pinned commit: eight kinds from six projects (a VS Code
+type check of 7.2 GiB alone, seven times; VS Code's oxlint three times; Vue's vitest three times;
+Prometheus's `go test` twice; SQLAlchemy's and FastAPI's test suites, mypy on FastAPI and ripgrep's
+`cargo test` once each). Their peaks alone add up to 78 GiB, against about 30 GiB available plus
+the swap. The 600 s limit and the alternation are as on the Mac; 0.15.1 learned each check's need
+from one alone run. Every claim, registered before the first pair, held in 10 of 10 pairs.
 
-**0.15.1 against Go 0.14.0**, in the moderate-load run, without containers, with 0.15.1's run log
+- **Without coreslot every set overloaded the VM:** swap grew by 8,064 to 8,096 MiB, all of it,
+  available memory reached 0, and the kernel's out-of-memory killer acted 16 times.
+- **Failed checks:** 49 of 190 without coreslot (2 to 9 a set), none of 190 with 0.15.1; fewer
+  failures held in 10 of 10 pairs (one-sided sign test, p = 0.001). Of the 49, 14 were killed by a
+  signal, 5 hit the time limit, 8 were test suites that exited non-zero, and 22 were ended by the
+  run's emergency guard: when available memory stayed under 128 MiB for 180 s, which happened in
+  the no-coreslot sets of 3 pairs, it ended the set so the VM would not freeze, and its unfinished
+  checks count as failed.
+- **With 0.15.1** swap did not grow, memory stall time (PSI `some`) was 0 s in every set against a
+  median 109 s without it (20 to 248 s), the kernel killed nothing, and the watchdog stopped
+  nothing. Its queue peaked at 6 to 11 waiting checks.
+- **Time:** the whole set finished in a median 402 s against 464 s, and the mean time to a verdict
+  was a median 176 s against 233 s; the checks that failed without coreslot end early, and an
+  agent would have to run them again.
+
+**The limits of that run.** One VM on a Windows PC that a person also uses, not native Linux; one
+mix, whose size was raised in smokes on the same host until no coreslot lost checks to the
+out-of-memory killer, before the run was registered. The emergency guard is the harness's, not
+coreslot's. CPU contention is in both arms, and there is no arm with a plain cap on concurrent
+jobs. The sampler itself paged in the no-coreslot sets, so its lowest readings may miss a moment;
+swap, stall and kill counts are counter differences. Default settings, the local record on in
+0.15.1's arm only.
+
+**At moderate load on Linux**, on the same VM the same day, four synthetic gates of 7 to 10 GiB,
+34 GiB together, started 1 s apart; every claim held in 10 of 10 pairs. Without coreslot swap grew
+by 1.3 to 3.1 GiB a pair and stalls were 1 to 2 s a set, with no gate killed; with 0.15.1 swap did
+not grow, the watchdog stopped nothing, and the mean time was a median 0.78 of no coreslot's (0.73
+to 0.89).
+
+**0.15.1 against Go 0.14.0**, in the Air's moderate-load run, without containers, with 0.15.1's run log
 seeded from 0.14.0's learn so that both started from the same learned needs: it held in 10 of 10
 pairs (p = 0.001), median ratio 0.999 (0.94 to 1.03); neither version failed a check, reached warn,
 grew swap or stopped a command. 0.15.0 had shown the same on 2026-12-02 (median 0.995).
@@ -425,11 +452,12 @@ between minor releases, the CLI, the configuration and `status --json` included,
 uses a state directory of another format.
 
 - **Platforms.** macOS on Apple silicon and Linux on x86_64 and arm64. No Intel Mac build, and it
-  does not build on Windows. Linux is experimental and its defaults are not calibrated: there most
-  labels never measure a normal, so red rounds stop almost nothing and only the floor acts, which
-  needs swap. On Linux a run raises its own `oom_score_adj` to 500, so the kernel's out-of-memory
-  killer takes a coreslot command before your desktop; a `--restart=no` run, a label with
-  `no_restart = true` and a command named `docker`, `docker-compose` or `podman` keep their score.
+  does not build on Windows. On Linux the watchdog's defaults are not calibrated: there most labels
+  never measure a normal, so red rounds stop almost nothing and only the floor acts, which needs
+  swap. In the Linux runs above it stopped nothing; the queue alone kept the checks within memory.
+  On Linux a run raises its own `oom_score_adj` to 500, so the kernel's out-of-memory killer takes
+  a coreslot command before your desktop; a `--restart=no` run, a label with `no_restart = true`
+  and a command named `docker`, `docker-compose` or `podman` keep their score.
 - **Not enforcement.** coreslot is cooperative admission control. It caps nothing: a command may use
   more than its need, and work you run outside it is neither queued nor stopped. A hostile process
   of the same user can corrupt the state ([SECURITY.md](SECURITY.md)).
