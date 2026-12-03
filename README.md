@@ -71,8 +71,8 @@ short paragraph in their instructions
 ## Measured
 
 **0.15.1 against no coreslot.** On a 16 GiB MacBook Air (Apple M4, `Mac16,12`), the published
-0.15.1 binary and no coreslot at all (every command run bare) took turns on the same sets, on
-TODO(run11): the run's dates, from the results record.
+0.15.1 binary and no coreslot at all (every command run bare) took turns on the same sets, from
+23:34 UTC on 2026-12-02 to 04:25 UTC on 2026-12-03.
 Four agents, arriving 1 s apart, start five real checks (a VS Code type check twice, FastAPI's ruff
 and its tests, SQLAlchemy's ORM tests), in ten fixed arrival orders, with the arm that goes first
 alternating and a rest before every set. 0.15.1 started from an empty state and learned each
@@ -83,24 +83,32 @@ needs at least 9 of 10 pairs.
 - **With containers** (six containers beside the checks, 2 s apart, each writing 1 GiB to memory
   and sleeping 20 s, on Docker Desktop): a pair holds when 0.15.1 had no more failed checks and
   failed containers than no coreslot, and its mean time over both was at most 1.04 times no
-  coreslot's. It held in
-  TODO(run11): B pairs held of 10, one-sided sign test p and median ratio, from the criteria7 C1 output and the results record.
-- **Without containers:** the same rule over the checks alone. It held in
-  TODO(run11): C pairs held of 10, p and median ratio, from the criteria11 C4 output and the results record.
-- TODO(run11): one sentence on what each arm left behind across B and C (failed checks and containers, swap growth), from the results record; if no coreslot failed checks, say so here and in the pain sentence at the top.
+  coreslot's. It held in 10 of 10 pairs (one-sided sign test, p = 0.001); 0.15.1's mean time was a
+  median 0.80 of no coreslot's (0.68 to 0.89).
+- **Without containers:** the same rule over the checks alone. It held in 10 of 10 pairs (p = 0.001), median
+  0.63 (0.46 to 0.77): the checks finished sooner one after another than side by side.
+- **What each arm left behind.** Neither arm failed a check or a container, and nothing was
+  stopped. With containers, no coreslot grew swap by 3,516 to 5,723 MiB in every pair and kept
+  macOS's memory pressure at warn or above for 27 to 48 s; 0.15.1 grew no swap in any pair and
+  reached warn in three, for 1, 1 and 12 s. Without containers neither arm grew swap; no coreslot
+  reached warn in 7 of 10 pairs, 0.15.1 in none.
 - **The watchdog.** Three memory hogs that each grow to 6 GiB start under a label that had learned
   256 MiB, so all three are admitted and the 16 GiB machine runs short, with Docker Desktop's VM
   idle in memory. A demo passes when the watchdog stopped at least one hog and never the oldest,
   every hog ran to its end with exit 0 (a stopped hog restarted), none gave up after 3 stops, and
-  the harness's own guard (swap grown by 6 GiB, or 600 s) never fired. Passed in
-  TODO(run11): D demos passed of 5, from the criteria11 D output.
+  the harness's own guard (swap grown by 6 GiB, or 600 s) never fired. Passed in 5 of 5: each time
+  the watchdog stopped hogs 2 and 3 once each at memory pressure red, never hog 1, and both ran
+  again to their full 90 s.
 
 **Not covered.** Linux under memory pressure (a separate run, later), other machines and other
-mixes of checks.
+mixes of checks. No check or container failed in either arm, no coreslot included, so this run
+shows swap and memory pressure avoided, not a killed or flaky test prevented. The local record was
+on in 0.15.1's arm only.
 
-0.15.0 was measured against Go 0.14.0 the same way on 2026-12-02 (no containers): it held in 10 of
-10 pairs, median ratio 0.995.
-TODO(run11): if part E ran (0.15.1 against 0.14.0, part E's criteria7 C3 output), give its result here instead; otherwise delete this marker.
+**0.15.1 against Go 0.14.0**, in the same run and the same way, without containers: it held in
+10 of 10 pairs (p = 0.001), median ratio 0.999 (0.94 to 1.03); neither version failed a check,
+reached warn, grew swap or stopped a command. 0.15.0 had shown the same on 2026-12-02 (median
+0.995).
 
 **What coreslot itself costs.** The same Air on 2026-12-02, a build of 0.15.1's code before its
 version bump (the release differs from it only in its version string, tests and documents)
