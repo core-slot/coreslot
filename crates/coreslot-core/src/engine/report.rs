@@ -28,7 +28,7 @@ use crate::store::layout::{Entry, read_names};
 use crate::store::policy::{FILE_MODE, Stray};
 use crate::store::side::hold_id;
 use crate::store::{Count, Ignored, Store, count};
-use crate::watch::{Level, stop_preview};
+use crate::watch::{Level, RunningHold, stop_preview};
 use crate::wire::admitlock::AdmitLock;
 use crate::wire::bodies::{Hold, Ticket};
 use crate::wire::files::Cancel;
@@ -510,6 +510,12 @@ impl Engine {
             .as_ref()
             .map_or(0, |s| s.wall_ns.0)
             .saturating_add_signed(age);
+        // A sample's job is a running hold only while its hold is live and its run still measures
+        // it (PROTOCOL.md section 23.3): a run that ended after the sample counts no more.
+        let running = |j: &RunningHold| {
+            (live.iter())
+                .any(|h| h.name == j.name && h.body.as_ref().is_some_and(|b| measured(b, now.wall)))
+        };
         let configured = match (&cfg, over) {
             (Ok(_), Some(_)) => config::read(self.paths()).ok().map(|c| c.mode),
             _ => None,
@@ -525,7 +531,9 @@ impl Engine {
             next_victim: fresh
                 .then(|| stop_preview(d, &watch.holds, Mib(1), HostNs(host_now)))
                 .and_then(|stop| stop.into_iter().next()),
-            learning: watch.holds.iter().filter(|h| fresh && !h.learned).count(),
+            learning: (watch.holds.iter())
+                .filter(|h| fresh && !h.learned && running(h))
+                .count(),
         };
         Ok(Snapshot {
             format,
@@ -916,6 +924,60 @@ mod tests {
         let gate = (snap.watch.level, snap.watch.fresh);
         assert_eq!((b.level, b.fresh), gate);
         assert_eq!(gate, (Level::Yellow, true));
+    }
+
+    /// `learning` counts the running holds that have no normal share: of a fresh sample's
+    /// learning jobs, only one whose hold is still live and running now. A run that ended after
+    /// the sample and one whose command has exited are no running hold. Mutations: count every
+    /// learning job of the sample, and the count is 3; drop the running check, and it is 2.
+    #[test]
+    fn learning_counts_only_the_running_holds_of_the_sample() {
+        let s = Scratch::new();
+        let Ok(e) = Engine::with_paths(paths_in(&s)) else {
+            panic!("the engine did not open");
+        };
+        let (st, now) = (e.store(), e.store().now_ns());
+        let sec = entered(st.enter(WAIT));
+        let own = Pid::new(i64::from(std::process::id())).unwrap();
+        let mut published = Vec::new();
+        for (dt, exited) in [(0, false), (1, false), (2, true)] {
+            let b = body(|b| {
+                (b.pid, b.start_ns, b.sampled_ns) = (own, WallNs(now.0 + dt), now);
+                (b.learned, b.child_exited) = (false, exited);
+            });
+            published.push(ok(sec.publish_hold(&b)));
+        }
+        let job = |name: &HoldName| crate::watch::RunningHold {
+            name: name.clone(),
+            arrival_ns: now,
+            footprint: Mib(512),
+            d_user_ns: crate::spec::Ns(0),
+            d_sys_ns: crate::spec::Ns(0),
+            d_page_wait_ns: crate::spec::Ns(0),
+            normal_share: 0.0,
+            learned: false,
+            victim: true,
+            cpu_ns: crate::spec::Ns(0),
+            typical_cpu_s: 0.0,
+            typical_s: 0,
+            stall_ewma: 0.0,
+        };
+        let w = crate::store::watch::WatchState {
+            sampled_ns: now,
+            holds: published.iter().map(|(n, _)| job(n)).collect(),
+            ..Default::default()
+        };
+        ok(sec.write_watch(&w));
+        drop(sec);
+        drop(published.remove(1).1); // this run has ended since the sample
+        let clock = || Clock {
+            wall: st.now_ns(),
+            mono: crate::spec::MonoNs(0),
+            host: HostNs(0),
+        };
+        let snap = ok(e.snapshot(Some(&mut Sampler::new()), clock));
+        assert_eq!((snap.live.len(), snap.watch.fresh), (2, true));
+        assert_eq!(snap.watch.learning, 1);
     }
 
     /// A listing of N tickets opens `queue/` once, not N + 1 times. Mutation: read each ticket
