@@ -64,7 +64,7 @@ cargo build --release --locked      # target/release/coreslot
 
 ## Test
 
-CI ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)) runs three jobs. `rust / <os>`, on
+CI ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)) runs three kinds of job. `rust / <os>`, on
 `macos-latest`, `ubuntu-24.04` and `ubuntu-24.04-arm`, runs in this order:
 
 ```sh
@@ -85,7 +85,9 @@ checksum, in the workflow. `conformance / <os>`, on the same three systems, runs
 the Claude Code hook's `python3 -m unittest` in `integrations/claude-code`. `repository checks`
 runs `go vet -tags coreslot_testhooks ./...`, `go test ./internal/repocheck/` (no local path, no
 Markdown name that resolves to nothing) and compares `THIRD_PARTY_LICENSES.md` with
-`scripts/licenses.py`'s output. The Go parts need a Go toolchain.
+`scripts/licenses.py`'s output. The Go parts need a Go toolchain. On a pull request, a job named
+`changes` first skips the Rust and conformance jobs when only documents, records or issue templates
+changed; every other event runs all of them.
 
 - **Test hooks.** Pause points for deterministic traces, a clock offset, machine readings and the
   other substitutes of `crates/coreslot-core/src/hooks.rs` compile only with the `testhooks`
@@ -142,3 +144,7 @@ fetch and the plugin cannot be installed. Claude Code takes the plugin's version
 the `ref` resolves to, so moving the `ref` is the whole step: do not set `version` in the plugin's
 `plugin.json` or in the entry, because a fixed `version` keeps every existing install on the copy
 it has.
+
+The quick install in [`README.md`](README.md) names the version in its URL, and the formula in
+`core-slot/homebrew-tap` names the archives and their checksums: both move to the new release once
+it is published.
