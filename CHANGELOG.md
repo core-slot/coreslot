@@ -8,6 +8,11 @@ current and the CLI surface.
 
 ## Unreleased
 
+### Changed
+
+- The Claude Code plugin is installed from the release tag `v0.15.1` instead of whatever `main` holds: the
+  marketplace entry names the tag, and each release moves it.
+
 ## v0.15.1 (2026-12-03)
 
 A speed release. Each change removes a read whose result was not used, or that repeated one made in the same step,

@@ -117,3 +117,8 @@ on `macos-latest`, `x86_64-unknown-linux-musl` on `ubuntu-24.04`, `aarch64-unkno
 writes `checksums.txt`, attests the archives' build provenance in a job of
 its own, verifies both, and only then publishes the GitHub release. A manual run of the workflow
 is a dry run: it does all of that but publish.
+
+The Claude Code plugin is served from the tag that `.claude-plugin/marketplace.json` names in its
+entry's `ref`, not from `main`. Once the release is published, move that `ref` to the new tag in a
+pull request of its own; not before, because until the tag exists the entry names nothing to
+fetch and the plugin cannot be installed.

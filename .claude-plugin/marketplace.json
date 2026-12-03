@@ -8,7 +8,12 @@
   "plugins": [
     {
       "name": "coreslot",
-      "source": "./integrations/claude-code",
+      "source": {
+        "source": "git-subdir",
+        "url": "https://github.com/core-slot/coreslot.git",
+        "path": "integrations/claude-code",
+        "ref": "v0.15.1"
+      },
       "description": "Routes heavy test and build commands through coreslot run, so parallel agent sessions start them when the machine has the memory for it.",
       "category": "development"
     }
