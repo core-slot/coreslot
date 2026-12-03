@@ -12,9 +12,9 @@ full and a load average of about 726
 
 **coreslot is a memory guard for those heavy commands**, on macOS (Apple silicon) and Linux. Put
 `coreslot run` in front of one, and it starts when the machine has the memory for it.
-On a 16 GiB Mac with 16 agents running real checks at once, none failed under coreslot where 43
-failed without it, over ten sets, with six CPU-timing tests counted apart
-([Measured](#measured)).
+On a 16 GiB Mac, 16 agents started real checks 2 s apart; coreslot queued them, and none failed
+where 43 failed without it. Counting six CPU-timing tests that it does not help with, 12 of its
+Vue runs failed, against 45 failed checks without it ([Measured](#measured)).
 
 <!-- DEMO: a 20-second recording of docs/demo/demo.sh goes here once the maintainer has approved it. -->
 
@@ -77,29 +77,34 @@ short paragraph in their instructions
 published 0.15.1 and no coreslot at all took turns on ten sets of 16 agents arriving 2 s apart.
 Each agent ran one real check of a public project at a pinned commit: ten commands of seven kinds
 (a VS Code type check, FastAPI's and SQLAlchemy's test suites, Vue's vitest suite, Caddy's
-`go test`, a container build of Caddy in Docker Desktop's VM, mypy and ruff), with a 600 s limit
-from the agent's arrival that includes its wait in coreslot's queue. The arm that went first
-alternated, a rest came before every set, and 0.15.1 learned each check's need from an empty
-state. The claims were registered before the first pair; each needed 9 of 10 pairs.
+`go test`, Caddy's `go build` in a `golang` container in Docker Desktop's VM, mypy and ruff), with
+a 600 s limit from the agent's arrival that includes its wait in coreslot's queue. 600 s is the
+largest timeout an agent's tool call allows; a shorter one, such as the 120 s default, would also
+fail some of 0.15.1's queued checks. The arm that went first alternated, a rest came before every
+set, and 0.15.1 learned each check's need from 42 alone runs before the sets. The claims were
+registered before the first pair; each needed 9 of 10 pairs.
 
-- **Without coreslot every set overloaded the Mac:** swap grew by 2.0 to 4.9 GiB and macOS's
+- **Without coreslot every set overloaded the Mac:** swap grew by 1.9 to 4.8 GiB and macOS's
   memory pressure sat at warn or above for 288 to 580 s of each set.
 - **Failed checks:** 43 without coreslot (35 non-zero exits, 8 at the time limit; 3 to 12 a set),
-  none with 0.15.1, Vue's six wall-clock tests counted apart (below). Fewer failures held in 10 of 10 pairs (one-sided sign test, p = 0.001).
+  none with 0.15.1, Vue's six wall-clock tests counted apart (below). Fewer failures held in 10 of
+  10 pairs (one-sided sign test, p = 0.001).
 - **Time:** the mean time from an agent's arrival to its verdict was a median 0.31 of no coreslot's
   (0.17 to 0.42), and the whole set finished in a median 0.41 of the time (185 to 193 s with
   0.15.1). 0.15.1's queue peaked at 6 to 13 waiting checks a set.
 - **Swap and kills:** with 0.15.1 swap did not grow and memory pressure never reached warn in any
   set; no check was killed.
 
-**The limits of that run.** The load was raised across the smokes before the run was registered,
-until no coreslot failed checks and 0.15.1 did not. Six of Vue's tests assert wall-clock times and
-fail under CPU contention in both arms (25 failures with 0.15.1, 85 without); coreslot gates
-memory, not CPU, so they are counted apart. Without coreslot the other failures are also timing
-under CPU and memory contention together (test timeouts, the 600 s limit), and the run has no arm
-with a plain cap on concurrent jobs, so it does not say how much of the result a job limit alone
-would give: coreslot's queue also cuts CPU concurrency. One machine, default settings, the local
-record on in 0.15.1's arm only.
+**The limits of that run.** The load was raised before the run was registered, until no coreslot
+failed checks and 0.15.1 did not (it last changed after the second smoke, and the last smoke still
+had one 0.15.1 failure). Six of Vue's tests assert wall-clock times and fail under CPU contention
+in both arms; coreslot gates memory, not CPU. They were set apart after the first smoke, when they
+were 0.15.1's only failures. Counting them, 12 of 0.15.1's 20 Vue runs failed (25 test failures)
+against 18 of 20 without coreslot (85), and 12 failed checks against 45 overall. Without coreslot
+the other failures are also timing under CPU and memory contention together (test timeouts, the
+600 s limit), and the run has no arm with a plain cap on concurrent jobs, so it does not say how
+much of the result a job limit alone would give: coreslot's queue also cuts CPU concurrency. One
+machine, one mix, no Rust check, default settings, the local record on in 0.15.1's arm only.
 
 **At moderate load**, on the same Air from 2026-12-02 to 03, four agents ran five checks, with and
 without six containers beside them; each rule held in 10 of 10 pairs (median time 0.80 and 0.63 of
@@ -109,11 +114,12 @@ no coreslot's). Neither arm failed a check there; with containers no coreslot gr
 **The watchdog.** Three memory hogs that each grow to 6 GiB start under a label that had learned
 256 MiB, so all three are admitted and the Air runs short. Each demo passed, 5 of 5 after the
 moderate run and 3 of 3 after the heavy one: the watchdog stopped hogs 2 and 3 once each when
-coreslot's own memory level read red, never hog 1, and both ran again to exit 0.
+coreslot's own memory level read red, never hog 1, and both ran again to exit 0. In two of the
+first five, macOS's memory pressure never left normal.
 
 **On Linux, 0.15.1 against no coreslot**, on 2026-12-03: WSL2 (Ubuntu 24.04) on a Windows PC, with
 32 GiB of memory and 8 GiB of swap, both the VM's. Four synthetic gates of 7 to 10 GiB, 34 GiB
-together, start 1 s apart in the same ten orders, each touching all its memory on every pass.
+together, start 1 s apart in ten fixed orders, each touching all its memory on every pass.
 Every claim, registered before the first pair, held in 10 of 10 pairs. Without coreslot the mix
 overloaded the machine: swap grew by 1.3 to 3.1 GiB in every pair. With 0.15.1 no gate failed, the
 mean time was a median 0.78 of no coreslot's (0.73 to 0.89), swap did not grow (median 0 MiB,
@@ -123,17 +129,16 @@ its watchdog never stopped anything. The limits: one synthetic mix on one virtua
 without coreslot no gate was killed either, and its stalls were only 1 to 2 s per set, so this
 shows swap and time saved, not a kill prevented.
 
-**0.15.1 against Go 0.14.0**, in the same run, without containers, with 0.15.1's run log seeded
-from 0.14.0's learn so that both started from the same learned needs: it held in
-10 of 10 pairs (p = 0.001), median ratio 0.999 (0.94 to 1.03); neither version failed a check,
-reached warn, grew swap or stopped a command. 0.15.0 had shown the same on 2026-12-02 (median
-0.995).
+**0.15.1 against Go 0.14.0**, in the moderate-load run, without containers, with 0.15.1's run log
+seeded from 0.14.0's learn so that both started from the same learned needs: it held in 10 of 10
+pairs (p = 0.001), median ratio 0.999 (0.94 to 1.03); neither version failed a check, reached warn,
+grew swap or stopped a command. 0.15.0 had shown the same on 2026-12-02 (median 0.995).
 
 **What coreslot itself costs.** The same Air on 2026-12-02, a build of 0.15.1's code before its
-version bump (the release differs from it only in its version string, tests and documents)
-against Go 0.14.0, two runs each, alternating. Long rows are per process over a 120 s window after
-a 15 s warm-up; one-shot rows are the median wall time of 200 runs. The local record was off in the watching and
-`run` rows and on in the waiting and `status --json` rows, the same for both versions.
+version bump (the release differs from it only in its version string, tests and documents) against
+Go 0.14.0, two runs each, alternating. Long rows are per process over a 120 s window after a 15 s
+warm-up; one-shot rows are the median wall time of 200 runs. The local record was off in the
+watching and `run` rows and on in the waiting and `status --json` rows, the same for both versions.
 
 | | 0.15.1 | 0.14.0 |
 |---|---|---|
@@ -144,7 +149,8 @@ a 15 s warm-up; one-shot rows are the median wall time of 200 runs. The local re
 | `coreslot run --restart=yes --mem 64M -- true`, start to exit, wall time | 4.19 to 4.22 ms | 6.62 to 6.70 ms |
 | `coreslot status --json` beside 5 running commands, wall time | 1.78 ms | 3.73 to 3.74 ms |
 
-On Linux (WSL2 on an AMD Ryzen 7 5700G, the same commit built for Linux, the same scenarios and evening), a watching run
+On Linux (WSL2 on an AMD Ryzen 7 5700G, the same commit built for Linux, the same scenarios and
+evening), a watching run
 used 1.17 to 1.26 ms of CPU per second and 0.25 MiB of private memory, against 0.14.0's 3.22 to
 3.30 ms and 6.91 to 6.93 MiB. The macOS binary is 1,448,464 bytes; each release archive is under
 900 kB.
