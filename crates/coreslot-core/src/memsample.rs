@@ -10,8 +10,8 @@ use std::io;
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 
+use coreslot_sys::host;
 use coreslot_sys::proc::{self, ProcEntry, ProcTable, ProcUsage};
-use coreslot_sys::{fs, host};
 
 use crate::hooks;
 use crate::spec::{HostNs, Mib, MonoNs, Pid, ProcRoot};
@@ -71,6 +71,9 @@ pub struct Sampler {
     table: ProcTable,
     fail_listing: fn() -> Option<i64>,
     failed: i64,
+    /// The tree the last [`Sampler::tree`] listed: its processes by ascending pid, and whether
+    /// one of them runs a container program. Empty when that listing failed or its root was gone.
+    last: (Vec<i32>, bool),
 }
 
 impl Default for Sampler {
@@ -85,6 +88,7 @@ impl Sampler {
             table: ProcTable::new(),
             fail_listing: || hooks::reading("FailListing"),
             failed: 0,
+            last: (Vec::new(), false),
         }
     }
 
@@ -99,12 +103,14 @@ impl Sampler {
 
     /// The footprint and times of `root` and every process below it, from one listing and one
     /// read of each process. A process that cannot be read (it exited after the listing) is
-    /// skipped.
+    /// skipped. The tree is kept for [`Sampler::container_client`].
     pub fn tree(&mut self, root: ProcRoot) -> Reading<Tree> {
-        match self.list() {
+        let (tree, last) = match self.list() {
             Ok(procs) => tree_in(procs, &root, |pid| proc::proc_usage(pid).ok()),
-            Err(ListingFailed) => Reading::Failed,
-        }
+            Err(ListingFailed) => (Reading::Failed, (Vec::new(), false)),
+        };
+        self.last = last;
+        tree
     }
 
     /// For each root, from one listing, the summed footprint of its descendants, the root itself
@@ -133,14 +139,12 @@ impl Sampler {
         Ok(roots.iter().map(|r| alive_in(procs, r)).collect())
     }
 
-    /// Whether `root` or a process below it is container work: a program named `docker`,
-    /// `docker-compose` or `podman`, or on macOS a process holding a unix socket connected to a
-    /// path whose last element is `docker.sock`. A failed listing or a gone root is none.
-    pub fn container_client(&mut self, root: ProcRoot) -> bool {
-        let Ok(procs) = self.list() else {
-            return false;
-        };
-        container_in(procs, &root, |pid| {
+    /// Whether the tree the last [`Sampler::tree`] listed is container work: a program named
+    /// `docker`, `docker-compose` or `podman`, or on macOS a process holding a unix socket
+    /// connected to a path whose last element is `docker.sock`. A failed listing or a gone root
+    /// is none. It lists nothing, so a process born since that listing is seen at the next.
+    pub fn container_client(&self) -> bool {
+        container_in(&self.last, |pid| {
             proc::holds_unix_socket_to(pid, b"docker.sock").unwrap_or(false)
         })
     }
@@ -184,17 +188,23 @@ fn descendants(root: i32, children: &HashMap<i32, Vec<i32>>) -> Vec<i32> {
 }
 
 /// The tree of `root` in `procs`, each process read once by `read`; `Failed` when not one of them
-/// could be read, as on macOS for a tree of another user's processes.
+/// could be read, as on macOS for a tree of another user's processes. With it come its processes
+/// and whether one runs a container program, found in one pass over the listing that looks each
+/// such program's pid up in the sorted processes.
 fn tree_in(
     procs: &[ProcEntry],
     root: &ProcRoot,
     read: impl Fn(i32) -> Option<ProcUsage>,
-) -> Reading<Tree> {
+) -> (Reading<Tree>, (Vec<i32>, bool)) {
     if !alive_in(procs, root) {
-        return Reading::Exited;
+        return (Reading::Exited, (Vec::new(), false));
     }
     let pids = descendants(root.pid.get(), &children(procs));
-    tree_sum(&pids, read).map_or(Reading::Failed, Reading::Measured)
+    let named = procs
+        .iter()
+        .any(|p| container_program(name(p)) && pids.binary_search(&p.pid).is_ok());
+    let tree = tree_sum(&pids, read).map_or(Reading::Failed, Reading::Measured);
+    (tree, (pids, named))
 }
 
 /// The tree of `pids`, each read once by `read`; `None` when not one of them could be read.
@@ -252,17 +262,8 @@ fn container_program(name: &[u8]) -> bool {
     matches!(name, b"docker" | b"docker-compose" | b"podman")
 }
 
-fn container_in(procs: &[ProcEntry], root: &ProcRoot, socket: impl Fn(i32) -> bool) -> bool {
-    let named = |pid| {
-        procs
-            .iter()
-            .find(|p| p.pid == pid)
-            .is_some_and(|p| container_program(name(p)))
-    };
-    alive_in(procs, root)
-        && descendants(root.pid.get(), &children(procs))
-            .into_iter()
-            .any(|pid| named(pid) || socket(pid))
+fn container_in((pids, named): &(Vec<i32>, bool), socket: impl Fn(i32) -> bool) -> bool {
+    *named || pids.iter().any(|&pid| socket(pid))
 }
 
 /// The host readings of a machine sample (PROTOCOL.md section 23.2) and its two clocks. The
@@ -453,11 +454,16 @@ pub fn docker_vm_state(s: &mut Sampler) -> DockerVmState {
 /// The processes of this user that run either program, with their coalitions, or that may run one
 /// and could not be read; `None` when the table cannot be listed.
 fn vm_procs(s: &mut Sampler) -> Option<Vec<VmProc>> {
-    let uid = fs::real_uid();
     let procs = s.list().ok()?;
+    // Only macOS's listing reads the owner, and only macOS looks for the VM.
+    #[cfg(target_os = "macos")]
+    let procs = {
+        let uid = coreslot_sys::fs::real_uid();
+        procs.iter().filter(move |p| p.uid == uid)
+    };
     let mut path = vec![0; 4096];
     let mut out = Vec::new();
-    for p in procs.iter().filter(|p| p.uid == uid) {
+    for p in procs {
         let exe = match proc::proc_path(p.pid, &mut path) {
             Ok(Some(n)) => path.get(..n).unwrap_or_default().to_vec(),
             _ => {
@@ -575,6 +581,7 @@ mod tests {
         ProcEntry {
             pid,
             ppid,
+            #[cfg(target_os = "macos")]
             uid: 0,
             start_ns,
             name: n,
@@ -599,13 +606,15 @@ mod tests {
         }
     }
 
-    // Mutation: stop the walk at the root's children (no grandchildren), and 6 is missing.
+    // The pids come sorted, as the container check's binary search needs, here where the walk
+    // meets 7 before 5, a child of 7's lower sibling. Mutations: stop the walk at the root's
+    // children (no grandchildren), and 6 is missing; drop the sort, and 5 follows 7.
     #[test]
     fn descendants_walk_the_whole_tree() {
-        let procs: Vec<_> = [(2, 1), (3, 2), (4, 2), (5, 1), (6, 3)]
+        let procs: Vec<_> = [(2, 1), (3, 2), (4, 2), (5, 3), (6, 3), (7, 2), (8, 1)]
             .map(|(pid, ppid)| entry(pid, ppid, 0, b"x"))
             .into();
-        assert_eq!(descendants(2, &children(&procs)), [2, 3, 4, 6]);
+        assert_eq!(descendants(2, &children(&procs)), [2, 3, 4, 5, 6, 7]);
     }
 
     // A process that exited after the listing cannot be read: it is skipped, and the rest still
@@ -710,10 +719,13 @@ mod tests {
     #[test]
     fn an_unreadable_live_tree_is_failed() {
         let (procs, live) = (table(), root(10, 1000 * S));
-        assert_eq!(tree_in(&procs, &live, |_| None), Reading::Failed);
-        assert_eq!(tree_in(&procs, &root(99, 0), table_usage), Reading::Exited);
+        assert_eq!(tree_in(&procs, &live, |_| None).0, Reading::Failed);
+        assert_eq!(
+            tree_in(&procs, &root(99, 0), table_usage).0,
+            Reading::Exited
+        );
         assert!(matches!(
-            tree_in(&procs, &live, table_usage),
+            tree_in(&procs, &live, table_usage).0,
             Reading::Measured(_)
         ));
     }
@@ -743,7 +755,8 @@ mod tests {
 
     // The walk goes below the root, a process holding Docker's socket counts, and a reused root
     // is none. Mutations: test the root's name alone, and root 10 reddens; ignore the socket, and
-    // root 30 does; drop the start test, and the reused root does.
+    // root 30 does; drop the start test, and the reused root does; match a name anywhere in the
+    // listing, not only among the members, and root 20 does.
     #[test]
     fn container_client_walks_the_tree() {
         let procs = [
@@ -763,7 +776,7 @@ mod tests {
             (root(10, 5 * S), false),
         ] {
             assert_eq!(
-                container_in(&procs, &r, socket),
+                container_in(&tree_in(&procs, &r, |_| None).1, socket),
                 want,
                 "root {}",
                 r.pid.get()
@@ -1152,6 +1165,20 @@ mod tests {
                 .iter()
                 .any(|(p, _)| p.get() == i32::try_from(me).unwrap())
         );
+    }
+
+    // A tick's tree and its container checks read one listing of the process table. Mutation:
+    // list the table again in the container check, and two or three listings count.
+    #[test]
+    fn a_tick_lists_the_table_once() {
+        let me = listed(std::process::id());
+        let mut s = Sampler::new();
+        crate::store::counted();
+        let tree = s.tree(ProcRoot { ..me });
+        let client = (s.container_client(), s.container_client());
+        assert_eq!(crate::store::counted()[4], 1, "process-table listings");
+        assert!(matches!(tree, Reading::Measured(_)));
+        assert_eq!(client, (false, false));
     }
 
     // A reaped child is gone, not measured at zero. Mutation: measure a root the listing does not

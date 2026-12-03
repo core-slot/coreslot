@@ -327,7 +327,10 @@ fn a_stop_while_the_section_is_held_waits_until_it_is_left() {
 /// nothing then: once the holder lets go, the section is free while the run stays stopped. The
 /// test holds the section; the run pauses after a busy try and is sent SIGTSTP there. Go stopped
 /// the run inside that pause; here the stop waits for the end of the try (at most 250 ms), as
-/// every try is one step. Mutation: the wait ignores a stop signal (the run never stops).
+/// every try is one step. The test's lock is free once no description holds it, and a child
+/// another test forks holds a copy until its exec: the stopped run, which can neither take nor
+/// leave the section, must find it free within the bound. Mutation: the wait ignores a stop
+/// signal (the run never stops).
 #[cfg(feature = "testhooks")]
 #[test]
 fn a_stop_while_waiting_for_the_section_leaves_it_free() {
@@ -342,7 +345,8 @@ fn a_stop_while_waiting_for_the_section_leaves_it_free() {
     run.go(POINT);
     until("the waiting run stopped", || stopped(run.child.pid()));
     drop(lock);
-    assert!(!held(&dir), "the stopped run holds the section");
+    until("the section free", || !held(&dir));
+    assert!(stopped(run.child.pid()), "the run went on while stopped");
     run.signal(SIGCONT);
     assert_eq!(run.finish_past(POINT), 0);
 }

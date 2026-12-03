@@ -20,8 +20,7 @@ import (
 
 // Run-log limits (PROTOCOL.md section 20).
 const (
-	MaxRunLine     = 4096     // one line, LF included
-	RotateRunLogAt = 10 << 20 // 10 MiB
+	MaxRunLine = 4096 // one line, LF included
 )
 
 // RunRecord is one run-log line, its keys in the order of the fields. It has no field for argv or
@@ -122,8 +121,7 @@ func EncodeJSON(v any) ([]byte, error) {
 // AppendRun appends r to log/runs.jsonl with one O_APPEND write of at most 4 KiB, outside the
 // section. It recreates log/ when a reset removed it. It never rotates, so a pass-through run
 // (a record with Nested set, PROTOCOL.md sections 18 and 20) can call it without entering the
-// section. Rotation is separate: a caller that finds RunLogNeedsRotation rotates first with
-// RotateLog.
+// section. Rotation is separate.
 func (s *Store) AppendRun(r RunRecord) error {
 	line, err := r.line()
 	if err != nil {
@@ -150,15 +148,6 @@ func AppendFile(dir, name string, line []byte) error {
 	return err
 }
 
-// OpenStamp opens the stamp file name in dir, creating the directory and the file as AppendFile
-// does; the caller touches it through the descriptor.
-func OpenStamp(dir, name string) (*os.File, error) {
-	if err := ensureDir(dir); err != nil {
-		return nil, err
-	}
-	return OpenFile(filepath.Join(dir, name), os.O_RDWR|os.O_CREATE)
-}
-
 // writeOnce issues exactly one write(2) of b on f (repeated only when it was interrupted before
 // writing anything), so an O_APPEND line is never split across two writes. os.File.Write would
 // loop on a short write and append the rest separately.
@@ -183,22 +172,6 @@ func writeOnce(f *os.File, b []byte) (int, error) {
 		return 0, &os.PathError{Op: "write", Path: f.Name(), Err: werr}
 	}
 	return n, nil
-}
-
-// RunLogNeedsRotation reports whether log/runs.jsonl is at or above 10 MiB.
-func (s *Store) RunLogNeedsRotation() bool {
-	fi, err := os.Lstat(s.path(LogDir, RunLog))
-	return err == nil && fi.Size() >= RotateRunLogAt
-}
-
-// RotateLog rotates the run log (PROTOCOL.md section 20) for a caller that is not inside the
-// section: it enters the section (giving up after 2 s), reads FORMAT, refuses when the format is
-// not understood, reconciles if due (section 10.4), and renames log/runs.jsonl to runs.1.jsonl
-// when it is still at or above 10 MiB. A section it cannot enter is a *NotEnteredError, and a
-// FORMAT that is not understood, malformed or unreadable a *FormatError; it rotates nothing
-// then. It must not be called while this process holds the section: entering again would fail.
-func (s *Store) RotateLog() error {
-	return s.inSideSection(func(sec *Section) error { return sec.rotateLogIfNeeded(LogDir, RunLog, RunLogOld, RotateRunLogAt) })
 }
 
 // rotateLogIfNeeded rotates the file name of dir inside the section: when it is at or above bound

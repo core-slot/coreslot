@@ -79,6 +79,18 @@ impl Dir {
     /// regular file; anything else is returned still non-blocking, for the caller's own check
     /// to refuse.
     pub fn open_at(&self, name: &OsStr, how: OpenHow) -> io::Result<File> {
+        self.open_stat_at(name, how, true).map(|(file, _)| file)
+    }
+
+    /// `open_at` with its `fstat`, restoring blocking mode only when `blocking`: on the local
+    /// filesystems `fs_kind` admits, `O_NONBLOCK` changes no `read`, `write` or `flock` of a
+    /// regular file, so a descriptor used once and closed may keep it.
+    pub fn open_stat_at(
+        &self,
+        name: &OsStr,
+        how: OpenHow,
+        blocking: bool,
+    ) -> io::Result<(File, io::Result<Stat>)> {
         let access = if how.write {
             OFlags::RDWR
         } else {
@@ -88,10 +100,11 @@ impl Dir {
         flags.set(OFlags::CREATE | OFlags::EXCL, how.create_excl);
         flags.set(OFlags::APPEND, how.append);
         let fd = rfs::openat(&self.0, name, flags, raw_mode(how.mode)?)?;
-        if FileType::from_raw_mode(rfs::fstat(&fd)?.st_mode) == FileType::RegularFile {
+        let st = rfs::fstat(&fd)?;
+        if blocking && FileType::from_raw_mode(st.st_mode) == FileType::RegularFile {
             rfs::fcntl_setfl(&fd, rfs::fcntl_getfl(&fd)? - OFlags::NONBLOCK)?;
         }
-        Ok(File::from(fd))
+        Ok((File::from(fd), stat_of(&st)))
     }
 
     /// Moves `from` to `to`, failing with `EEXIST` when `to` exists: `renameatx_np(RENAME_EXCL)`
@@ -127,8 +140,13 @@ impl Dir {
 
     /// The directory's names without `.` and `..`, reading at most `max + 1` of them, so that a
     /// caller sees a directory over its limit without reading all of it.
+    ///
+    /// It reads a duplicate of the descriptor from its start, not a reopen of `.`: no other call
+    /// moves the shared offset, and no two threads list one `Dir` at once.
     pub fn names(&self, max: usize) -> io::Result<Vec<OsString>> {
-        let mut dir = rfs::Dir::read_from(&self.0)?;
+        let fd = rustix::io::fcntl_dupfd_cloexec(&self.0, 0)?;
+        rfs::seek(&fd, rfs::SeekFrom::Start(0))?;
+        let mut dir = rfs::Dir::new(fd)?;
         let mut names = Vec::new();
         while names.len() <= max {
             let Some(entry) = dir.read() else { break };
@@ -224,6 +242,13 @@ fn raw_mode(mode: u32) -> io::Result<Mode> {
     Ok(Mode::from_raw_mode(raw))
 }
 
+/// The `fstat` of `fd`, and its device as `MetadataExt::dev` gives it, with no duplicate of `fd`.
+#[allow(clippy::unnecessary_cast)]
+pub fn stat_fd(fd: BorrowedFd<'_>) -> io::Result<(Stat, u64)> {
+    let st = rfs::fstat(fd)?;
+    Ok((stat_of(&st)?, st.st_dev as u64))
+}
+
 /// `flock(LOCK_EX|LOCK_NB)` on the descriptor's open file description: `true` when it now holds
 /// the lock, `false` when another description holds it. `EINTR` is retried.
 pub fn try_lock_exclusive(fd: BorrowedFd<'_>) -> io::Result<bool> {
@@ -300,9 +325,11 @@ pub fn home_of_real_user() -> io::Result<Option<OsString>> {
     }
 }
 
-/// The process's real user id (`getuid`), the user that owns the state directory.
+/// The process's real user id (`getuid`), the user that owns the state directory, read once:
+/// coreslot never changes its user ids.
 pub fn real_uid() -> u32 {
-    rustix::process::getuid().as_raw()
+    static UID: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *UID.get_or_init(|| rustix::process::getuid().as_raw())
 }
 
 #[cfg(test)]
@@ -403,6 +430,22 @@ mod tests {
         d.unlink(OsStr::new("l")).unwrap();
         d.rmdir(OsStr::new("sub")).unwrap();
         assert!(d.names(10).unwrap().is_empty());
+    }
+
+    /// A listing reads the descriptor it is given and opens nothing: a directory that can no
+    /// longer be opened to read is still listed, twice. Skipped as root, who opens it anyway.
+    /// Mutation: list through a reopen of `.`.
+    #[test]
+    fn a_listing_opens_nothing() {
+        use std::os::unix::fs::PermissionsExt;
+        let s = Scratch::new();
+        drop(open(&s.dir(), "a", CREATE).unwrap());
+        let (d, mode) = (s.dir(), std::fs::Permissions::from_mode);
+        std::fs::set_permissions(&s.0, mode(0o000)).unwrap();
+        let listed = [d.names(10).ok(), d.names(10).ok()];
+        std::fs::set_permissions(&s.0, mode(0o700)).unwrap();
+        let a = Some(vec![OsString::from("a")]);
+        assert!(real_uid() == 0 || listed == [a.clone(), a], "{listed:?}");
     }
 
     #[test]

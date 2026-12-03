@@ -38,7 +38,7 @@ command you type: the hook only refuses, it never approves anything.
 There is nothing to configure: coreslot learns how much memory each command needs from its past
 runs.
 
-Version 0.2.0 of the plugin expects a coreslot newer than 0.4.1, whose `coreslot run` takes
+The plugin expects a coreslot newer than 0.4.1, whose `coreslot run` takes
 `--restart`. The hook runs nothing, not even `coreslot` (the one on `PATH` may be a repository's
 own), so it does not check: its refusal says that an older coreslot answers that `-restart` is an
 unknown flag, and that the command then runs with `coreslot run -- ` (or after updating coreslot).

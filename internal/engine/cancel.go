@@ -26,13 +26,6 @@ func (e *Engine) CancelContext(ctx context.Context, id wire.ID) error {
 	return e.request(ctx, store.CancelDir, id)
 }
 
-// StartContext publishes a start request for the ticket id, as CancelContext publishes a cancel
-// request and with the same results (PROTOCOL.md section 7.16): the ticket's own run finds it on
-// its next poll and admits itself at once with a forced hold. A cancel request found first wins.
-func (e *Engine) StartContext(ctx context.Context, id wire.ID) error {
-	return e.request(ctx, store.StartDir, id)
-}
-
 // request publishes a cancel or start request, both of the cancel request's body.
 func (e *Engine) request(ctx context.Context, dir string, id wire.ID) error {
 	sec, now, err := e.enterPrepared(ctx)

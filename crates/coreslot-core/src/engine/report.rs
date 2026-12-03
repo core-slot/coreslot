@@ -5,12 +5,11 @@
 //! and whether a person may stop it are each one predicate here.
 
 use std::ffi::OsStr;
-use std::io::Read;
 use std::os::fd::AsFd;
 use std::os::unix::ffi::OsStrExt;
 use std::time::Duration;
 
-use coreslot_sys::fs::{OpenHow, try_lock_exclusive};
+use coreslot_sys::fs::{Dir, OpenHow, try_lock_exclusive};
 
 use crate::config::{self, Config, Machine, Mode};
 use crate::engine::Engine;
@@ -24,12 +23,12 @@ use crate::state::{fresh, room_of};
 use crate::store::degraded::DegradedRecord;
 use crate::store::format::FormatState;
 use crate::store::r#gen::Gen;
-use crate::store::holds::{LiveHold, probe};
-use crate::store::layout::Entry;
+use crate::store::holds::{LiveHold, probe_named};
+use crate::store::layout::{Entry, read_names};
 use crate::store::policy::{FILE_MODE, Stray};
 use crate::store::side::hold_id;
 use crate::store::{Count, Ignored, Store, count};
-use crate::watch::{Level, stop_preview};
+use crate::watch::{Level, RunningHold, stop_preview};
 use crate::wire::admitlock::AdmitLock;
 use crate::wire::bodies::{Hold, Ticket};
 use crate::wire::files::Cancel;
@@ -102,6 +101,17 @@ pub struct WatchView {
     pub next_victim: Option<HoldName>,
     /// The running jobs of a fresh sample whose label has no normal share yet.
     pub learning: usize,
+}
+
+/// The memory budget and the watchdog's gate as admission read them, without the queue or the
+/// process table.
+pub struct Budget {
+    /// `None` when the configuration or the machine's memory cannot be read.
+    pub mem: Option<MemView>,
+    /// The newest shared sample's level.
+    pub level: Level,
+    /// That sample is young enough for admission to read.
+    pub fresh: bool,
 }
 
 /// A live hold as every renderer shows it. A hold whose body does not parse is shown from its
@@ -356,6 +366,24 @@ impl Snapshot {
 }
 
 impl Engine {
+    /// The memory budget with the live holds, and the newest shared sample's level and whether
+    /// it is fresh, read as `snapshot` reads them with a sampler and judged at the time `clock`
+    /// gives once the reads are done. It lists neither the queue nor the process table. Only
+    /// `holds/` that cannot be read is an error.
+    pub fn budget(&self, clock: impl FnOnce() -> Clock) -> Result<Budget, StateError> {
+        let cfg = self.config();
+        let machine = cfg.as_ref().ok().map(|_| config::machine());
+        let live = self.store().live_holds_unlocked()?;
+        let watch = self.store().read_watch();
+        let now = clock();
+        let reading = cfg.ok().zip(machine.and_then(Result::ok));
+        Ok(Budget {
+            mem: reading.map(|(c, m)| mem_view(&c, &m, &live, now.wall)),
+            level: watch.detector.level,
+            fresh: fresh(watch.sampled_ns, now.wall),
+        })
+    }
+
     /// The state directory, read outside the admission section so that it works while another
     /// client holds the section, and changing nothing: it creates no file and takes no lock but a
     /// probe's, released at once. It judges what it read at the time `clock` gives, called once
@@ -482,6 +510,12 @@ impl Engine {
             .as_ref()
             .map_or(0, |s| s.wall_ns.0)
             .saturating_add_signed(age);
+        // A sample's job is a running hold only while its hold is live and its run still measures
+        // it (PROTOCOL.md section 23.3): a run that ended after the sample counts no more.
+        let running = |j: &RunningHold| {
+            (live.iter())
+                .any(|h| h.name == j.name && h.body.as_ref().is_some_and(|b| measured(b, now.wall)))
+        };
         let configured = match (&cfg, over) {
             (Ok(_), Some(_)) => config::read(self.paths()).ok().map(|c| c.mode),
             _ => None,
@@ -497,7 +531,9 @@ impl Engine {
             next_victim: fresh
                 .then(|| stop_preview(d, &watch.holds, Mib(1), HostNs(host_now)))
                 .and_then(|stop| stop.into_iter().next()),
-            learning: watch.holds.iter().filter(|h| fresh && !h.learned).count(),
+            learning: (watch.holds.iter())
+                .filter(|h| fresh && !h.learned && running(h))
+                .count(),
         };
         Ok(Snapshot {
             format,
@@ -522,11 +558,14 @@ impl Engine {
 /// removed meanwhile are skipped, and a malformed body is counted in `malformed`.
 fn queue(st: &Store, malformed: &mut usize) -> Result<Vec<Queued>, StateError> {
     let mut out = Vec::new();
-    for file in st.names(Entry::Queue)? {
+    let Some(d) = st.existing_dir(Entry::Queue)? else {
+        return Ok(out);
+    };
+    for file in read_names(&d, &st.path().join(Entry::Queue.row().name))? {
         let Some(name) = TicketName::parse(file.as_bytes()) else {
             continue;
         };
-        let Some((body, refreshed_ns, dead)) = read_entry(st, Entry::Queue, &file, true)? else {
+        let Some((body, refreshed_ns, dead)) = read_in(st, &d, Entry::Queue, &file, true)? else {
             continue;
         };
         count(Count::Decode);
@@ -567,19 +606,27 @@ pub(crate) fn read_entry(
     name: &OsStr,
     probe_it: bool,
 ) -> Result<Option<(Vec<u8>, i64, bool)>, StateError> {
-    let path = st.path().join(e.row().name).join(name);
-    let mut o = match st.open_entry(e, name, READ) {
+    let d = st.existing_dir(e)?;
+    d.map_or(Ok(None), |d| read_in(st, &d, e, name, probe_it))
+}
+
+/// `read_entry` through `d`, the directory `e` as `existing_dir` checked it.
+fn read_in(
+    st: &Store,
+    d: &Dir,
+    e: Entry,
+    name: &OsStr,
+    probe_it: bool,
+) -> Result<Option<(Vec<u8>, i64, bool)>, StateError> {
+    let path = || st.path().join(e.row().name).join(name);
+    let mut o = match st.open_in(d, e, name, READ) {
         Ok(o) => o,
         Err(Stray::State(err)) => return Err(err),
         Err(_) => return Ok(None),
     };
-    let mut body = Vec::new();
-    let limit = u64::try_from(MAX_BODY_BYTES).unwrap_or(u64::MAX);
-    let read = (&mut o.file)
-        .take(limit.saturating_add(1))
-        .read_to_end(&mut body);
-    read.map_err(|err| Op::Read.at(&path, err))?;
-    let dead = probe_it && probe(&o.file, &path)?;
+    let body = o.read_body(MAX_BODY_BYTES);
+    let body = body.map_err(|err| Op::Read.at(&path(), err))?;
+    let dead = probe_it && probe_named(&o.file, path)?;
     Ok(Some((body, o.stat.mtime_ns, dead)))
 }
 
@@ -823,6 +870,127 @@ mod tests {
         assert_eq!((snap.tickets[0].order_key, snap.live.len()), (5, 3));
         assert!(snap.tickets[1..].iter().all(|t| t.expected_wait.is_none()));
         assert!(!snap.section.held && snap.section.recorded.is_some_and(|a| a.pid == own));
+    }
+
+    /// The budget lists no queue, decodes no ticket and lists no process table, beside two live
+    /// holds and two tickets, and reads the budget and the gate a full snapshot reads of the same
+    /// state. Mutation: read it from a full snapshot (1 queue listing, 2 decodes, 1 process-table
+    /// listing).
+    #[test]
+    fn the_budget_reads_neither_the_queue_nor_the_process_table() {
+        let s = Scratch::new();
+        let Ok(e) = Engine::with_paths(paths_in(&s)) else {
+            panic!("the engine did not open");
+        };
+        let (st, now) = (e.store(), e.store().now_ns());
+        let sec = entered(st.enter(WAIT));
+        let own = Pid::new(i64::from(std::process::id())).unwrap();
+        let mut locks = Vec::new();
+        for (dt, need) in [(0, 600), (1, 300)] {
+            let b = body(|b| (b.pid, b.start_ns, b.need) = (own, WallNs(now.0 + dt), Mib(need)));
+            locks.push(ok(sec.publish_hold(&b)).1);
+        }
+        let detector = crate::watch::Detector {
+            level: Level::Yellow,
+            ..Default::default()
+        };
+        let w = crate::store::watch::WatchState {
+            sampled_ns: now,
+            detector,
+            ..Default::default()
+        };
+        ok(sec.write_watch(&w));
+        drop(sec);
+        let ticket = crate::store::publish::tests::ticket;
+        let _tickets = [10, 20].map(|need| ok(st.publish_ticket(&ticket(need), need)));
+        let clock = || Clock {
+            wall: st.now_ns(),
+            mono: crate::spec::MonoNs(0),
+            host: HostNs(0),
+        };
+        crate::store::counted();
+        let b = ok(e.budget(clock));
+        let [_, decodes, listings, _, procs] = crate::store::counted();
+        assert_eq!(
+            (listings, decodes, procs),
+            (0, 0, 0),
+            "queue, decodes, table"
+        );
+        let snap = ok(e.snapshot(Some(&mut Sampler::new()), clock));
+        assert_eq!(snap.tickets.len(), 2, "the queue the budget left unread");
+        let fields = |m: Option<&MemView>| m.map(|m| (m.reserved, m.reserve, m.total));
+        assert_eq!(fields(b.mem.as_ref()), fields(snap.mem.as_ref()));
+        assert!(b.mem.is_some_and(|m| m.reserved == Mib(900)));
+        let gate = (snap.watch.level, snap.watch.fresh);
+        assert_eq!((b.level, b.fresh), gate);
+        assert_eq!(gate, (Level::Yellow, true));
+    }
+
+    /// `learning` counts the running holds that have no normal share: of a fresh sample's
+    /// learning jobs, only one whose hold is still live and running now. A run that ended after
+    /// the sample and one whose command has exited are no running hold. Mutations: count every
+    /// learning job of the sample, and the count is 3; drop the running check, and it is 2.
+    #[test]
+    fn learning_counts_only_the_running_holds_of_the_sample() {
+        let s = Scratch::new();
+        let Ok(e) = Engine::with_paths(paths_in(&s)) else {
+            panic!("the engine did not open");
+        };
+        let (st, now) = (e.store(), e.store().now_ns());
+        let sec = entered(st.enter(WAIT));
+        let own = Pid::new(i64::from(std::process::id())).unwrap();
+        let mut published = Vec::new();
+        for (dt, exited) in [(0, false), (1, false), (2, true)] {
+            let b = body(|b| {
+                (b.pid, b.start_ns, b.sampled_ns) = (own, WallNs(now.0 + dt), now);
+                (b.learned, b.child_exited) = (false, exited);
+            });
+            published.push(ok(sec.publish_hold(&b)));
+        }
+        let job = |name: &HoldName| crate::watch::RunningHold {
+            name: name.clone(),
+            arrival_ns: now,
+            footprint: Mib(512),
+            d_user_ns: crate::spec::Ns(0),
+            d_sys_ns: crate::spec::Ns(0),
+            d_page_wait_ns: crate::spec::Ns(0),
+            normal_share: 0.0,
+            learned: false,
+            victim: true,
+            cpu_ns: crate::spec::Ns(0),
+            typical_cpu_s: 0.0,
+            typical_s: 0,
+            stall_ewma: 0.0,
+        };
+        let w = crate::store::watch::WatchState {
+            sampled_ns: now,
+            holds: published.iter().map(|(n, _)| job(n)).collect(),
+            ..Default::default()
+        };
+        ok(sec.write_watch(&w));
+        drop(sec);
+        drop(published.remove(1).1); // this run has ended since the sample
+        let clock = || Clock {
+            wall: st.now_ns(),
+            mono: crate::spec::MonoNs(0),
+            host: HostNs(0),
+        };
+        let snap = ok(e.snapshot(Some(&mut Sampler::new()), clock));
+        assert_eq!((snap.live.len(), snap.watch.fresh), (2, true));
+        assert_eq!(snap.watch.learning, 1);
+    }
+
+    /// A listing of N tickets opens `queue/` once, not N + 1 times. Mutation: read each ticket
+    /// through `read_entry`, which reopens `queue/`.
+    #[test]
+    fn the_queue_is_opened_once_per_listing() {
+        let s = Scratch::new();
+        let st = crate::store::policy::tests::open(&s);
+        let ticket = crate::store::publish::tests::ticket;
+        let _tickets = [10, 20, 30].map(|need| ok(st.publish_ticket(&ticket(need), need)));
+        crate::store::DIRS.with(|n| n.set(0));
+        assert_eq!(ok(queue(&st, &mut 0)).len(), 3);
+        assert_eq!(crate::store::DIRS.with(|n| n.get()), 1);
     }
 
     /// A snapshot reads its clock once its reads are done: a hold its run rewrote while the

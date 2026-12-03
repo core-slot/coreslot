@@ -9,46 +9,6 @@ import (
 	"time"
 )
 
-// Tree returns, in KiB, RssAnon + VmSwap summed over root and its descendants, plus the largest
-// RssShmem among them once: shared memory is mapped by several of them but held once. It also
-// returns their pids.
-func Tree(root int) (kib int64, times map[int]TreeTimes, ok bool) {
-	ents, err := os.ReadDir("/proc")
-	if err != nil {
-		return 0, nil, false
-	}
-	parents := make(map[int]int, len(ents))
-	stats := make(map[int][]string, len(ents))
-	for _, ent := range ents {
-		pid, err := strconv.Atoi(ent.Name())
-		if err != nil {
-			continue
-		}
-		if _, f, ok := stat(pid); ok && len(f) >= 13 {
-			if ppid, err := strconv.Atoi(f[1]); err == nil {
-				parents[pid], stats[pid] = ppid, f
-			}
-		}
-	}
-	const tickNS = int64(time.Second) / userHZ
-	var shmem int64
-	kib, times, ok = treeSum(root, parents, func(pid int) (int64, TreeTimes, bool) {
-		own, shm, ok := footprint(pid)
-		f := stats[pid] // none for a root the listing did not see
-		if !ok || len(f) < 13 {
-			return 0, TreeTimes{}, false
-		}
-		user, err1 := strconv.ParseInt(f[11], 10, 64)
-		sys, err2 := strconv.ParseInt(f[12], 10, 64)
-		if err1 != nil || err2 != nil {
-			return 0, TreeTimes{}, false
-		}
-		shmem = max(shmem, shm)
-		return own, TreeTimes{UserNS: user * tickNS, SysNS: sys * tickNS}, true
-	})
-	return kib + shmem, times, ok
-}
-
 // footprint reads RssAnon + VmSwap and RssShmem of /proc/<pid>/status, in KiB.
 func footprint(pid int) (kib, shmKiB int64, ok bool) {
 	data, err := os.ReadFile("/proc/" + strconv.Itoa(pid) + "/status")

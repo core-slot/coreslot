@@ -1,8 +1,7 @@
 //go:build coreslot_testhooks
 
-// Package testhooks provides pause points, a wall-clock offset, a format list, a getent substitute,
-// a password database that finds no record, a memory headroom and machine readings for the
-// deterministic trace tests and the fallback tests.
+// Package testhooks provides pause points, a wall-clock offset, a format list, a memory headroom
+// and machine readings for the deterministic trace tests and the fallback tests.
 // This file is the enabled build (tag coreslot_testhooks); the
 // variables it reads are ignored by every other build.
 //
@@ -12,15 +11,8 @@
 //   - <CORESLOT_TESTHOOK_DIR>/realtime-offset: when this file exists, its content (a Go
 //     duration) replaces CORESLOT_TESTHOOK_REALTIME_OFFSET, re-read whenever the file changes,
 //     so that a test steps the wall clock of every running process at once.
-//   - CORESLOT_TESTHOOK_GETENT: the absolute path of a getent that replaces the system's in the
-//     home directory's NSS fallback.
-//   - CORESLOT_TESTHOOK_PASSWD_MISS: when set, the home directory's password-database lookup
-//     finds no record for the uid, so that the NSS fallback runs on a host whose lookup would
-//     answer (darwin's always does, and so does any account with a passwd entry).
 //   - CORESLOT_TESTHOOK_HEADROOM_MIB: a decimal integer of MiB that replaces the kernel's memory
 //     headroom, so that a test's admission never depends on the machine's memory.
-//   - CORESLOT_TESTHOOK_DOCKER_SOCKET: the one Docker socket that a run under a state directory
-//     override may read, whose engine would otherwise be none.
 //   - <CORESLOT_TESTHOOK_DIR>/readings: when this file exists, its named numbers replace the
 //     machine readings of those names, re-read whenever the file changes.
 package testhooks
@@ -157,15 +149,6 @@ func (c *fileCache[T]) load(path string, parse func(string) (T, error)) (v T, ok
 	c.path, c.mtime, c.size, c.v = path, fi.ModTime(), fi.Size(), v
 	return v, true
 }
-
-// Getent returns CORESLOT_TESTHOOK_GETENT, or "" (the system's getent) when it is unset.
-func Getent() string { return os.Getenv("CORESLOT_TESTHOOK_GETENT") }
-
-// PasswdMiss reports whether CORESLOT_TESTHOOK_PASSWD_MISS is set.
-func PasswdMiss() bool { return os.Getenv("CORESLOT_TESTHOOK_PASSWD_MISS") != "" }
-
-// DockerSocket returns CORESLOT_TESTHOOK_DOCKER_SOCKET, "" when it is unset.
-func DockerSocket() string { return os.Getenv("CORESLOT_TESTHOOK_DOCKER_SOCKET") }
 
 // Headroom returns CORESLOT_TESTHOOK_HEADROOM_MIB; set is false when it is unset.
 func Headroom() (mib int64, set bool) {

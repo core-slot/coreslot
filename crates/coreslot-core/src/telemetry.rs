@@ -9,7 +9,7 @@ use std::io;
 use std::os::fd::AsFd;
 use std::os::unix::fs::FileExt;
 
-use coreslot_sys::fs::{OpenHow, write_once};
+use coreslot_sys::fs::{Dir, OpenHow, write_once};
 use coreslot_sys::host::{self, LinuxParts, TelemetryReadings};
 use serde::Serialize;
 use serde_json::{Map, Value, json};
@@ -145,13 +145,14 @@ impl<'s> Recorder<'s> {
         if !self.live() {
             return Ok(());
         }
-        let _ = sec.rotate(Entry::Telemetry, EVENTS, EVENTS_OLD, bound);
-        let rotated = sec.rotate(Entry::Telemetry, SAMPLES, SAMPLES_OLD, bound);
+        let d = self.dir()?;
+        let _ = sec.rotate(&d, Entry::Telemetry, EVENTS, EVENTS_OLD, bound);
+        let rotated = sec.rotate(&d, Entry::Telemetry, SAMPLES, SAMPLES_OLD, bound);
         rotated.map_err(|e| io::Error::other(e.text()))?;
         let mut line = serde_json::to_vec(&sample_line(i))?;
         line.push(b'\n');
         escape_json_line(&mut line);
-        let f = self.open(SAMPLES, true)?.file;
+        let f = self.open(&d, SAMPLES, true)?.file;
         let whole = write_once(f.as_fd(), &line)?;
         whole
             .then_some(())
@@ -194,7 +195,7 @@ impl<'s> Recorder<'s> {
     /// the next.
     fn write(&mut self, event: impl Serialize, fields: &Fields, run: bool) -> io::Result<()> {
         let written = self.line(event, fields, run).and_then(|line| {
-            let f = self.open(EVENTS, true)?.file;
+            let f = self.open(&self.dir()?, EVENTS, true)?.file;
             let whole = write_once(f.as_fd(), &line)?;
             whole
                 .then_some(())
@@ -243,9 +244,15 @@ impl<'s> Recorder<'s> {
         Ok(line)
     }
 
-    /// The telemetry file `name` through the store's checks, created with `telemetry/` when
-    /// absent; opened for appending when `append`.
-    fn open(&self, name: &str, append: bool) -> io::Result<Opened> {
+    /// `telemetry/` through the store's checks, created when absent.
+    fn dir(&self) -> io::Result<Dir> {
+        let d = self.store.dir(Entry::Telemetry);
+        d.map_err(|e| io::Error::other(e.text()))
+    }
+
+    /// The telemetry file `name` of `d`, as [`Recorder::dir`] opened it, through the store's
+    /// checks, created when absent; opened for appending when `append`.
+    fn open(&self, d: &Dir, name: &str, append: bool) -> io::Result<Opened> {
         let name = OsStr::new(name);
         for create_excl in [false, true, false] {
             let how = OpenHow {
@@ -254,7 +261,7 @@ impl<'s> Recorder<'s> {
                 append,
                 mode: FILE_MODE,
             };
-            match self.store.open_entry(Entry::Telemetry, name, how) {
+            match self.store.open_in(d, Entry::Telemetry, name, how) {
                 Ok(opened) => return Ok(opened),
                 Err(Stray::State(e)) => return Err(io::Error::other(e.text())),
                 Err(_) => {}
@@ -268,7 +275,7 @@ impl<'s> Recorder<'s> {
     /// which dates the stamp now. There is no lock: two processes that claim in one window both
     /// write a line.
     fn claim(&self, name: &str) -> io::Result<bool> {
-        let Opened { file, stat } = self.open(name, false)?;
+        let Opened { file, stat } = self.open(&self.dir()?, name, false)?;
         let age = host::wall_ns().saturating_sub(stat.mtime_ns);
         if stat.size > 0 && (0..LINE_EVERY_NS).contains(&age) {
             return Ok(false);
@@ -830,8 +837,9 @@ mod tests {
 
     /// At the bound, the tick's line goes into a new `samples.jsonl` once both files are rotated
     /// to one older generation, which replaces the one before; under it, lines are appended. A
-    /// rotation that fails costs the line. Mutations: append the sample before rotating; rotate
-    /// only `samples.jsonl`; append when the rotation failed.
+    /// rotation that fails costs the line; `telemetry/` is opened once per line. Mutations: append
+    /// the sample before rotating; rotate only `samples.jsonl`; append when the rotation failed;
+    /// rotate and open through the store, which reopens `telemetry/` each time (three opens).
     #[test]
     fn the_telemetry_files_rotate_to_one_older_generation() {
         let (s, store) = state();
@@ -847,7 +855,9 @@ mod tests {
         ] {
             put(name, body);
         }
+        crate::store::DIRS.with(|n| n.set(0));
         r.sample_at(&sec, &bare(&d, &round), 6).unwrap();
+        assert_eq!(crate::store::DIRS.with(|n| n.get()), 1);
         let got = [EVENTS, EVENTS_OLD, SAMPLES_OLD].map(read);
         assert_eq!(got, ["", "e1\ne2\n", "s1\ns2\n"]);
         r.sample_at(&sec, &bare(&d, &round), 1 << 20).unwrap();

@@ -165,7 +165,7 @@ snapshot that line reads. A failed snapshot leaves out the keys from `headroom_m
 | `waited_s` | the attempt's wait, the run log's `waited_s` |
 | `reason_s` | seconds per reason since the last `waiting` |
 | `last_reason` | the reason of the last step before the admission; empty when the first step admitted the run, which says nothing of how long that took: see `reason_s` |
-| `headroom_mib`, `headroom_ok`, `reserve_mib`, `room_mib` | as on `waiting`, from a snapshot read just after the admission, the process table listed |
+| `headroom_mib`, `headroom_ok`, `reserve_mib`, `room_mib` | as on `waiting`, from the configuration, the machine's memory and the live holds, read just after the admission |
 | `watch_gate` | what the watch state could tell: `checked`, `stale`, `unknown`, `no_holds` |
 | `w_s` | the expected wait, when computed |
 | `pass` | how a run started ahead of the head: `duration` (it ends within the head's expected wait), `turn` (out of turn) or `forced` (on a `coreslot start` request, whatever the room); absent for the head |

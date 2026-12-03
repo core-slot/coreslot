@@ -5,7 +5,6 @@ package store
 import (
 	"context"
 	"errors"
-	"fmt"
 	"io/fs"
 	"os"
 	"sync/atomic"
@@ -25,39 +24,10 @@ const (
 // errLeft is returned by every Section method called after Leave.
 var errLeft = errors.New("store: the admission section was left")
 
-// lockHooks is the pair SetLockHooks installed; nil until a program installs one.
+// lockHooks is the pair of lock hooks; nil, since nothing in this module installs one.
 var lockHooks atomic.Pointer[hookPair]
 
 type hookPair struct{ enter, leave func() }
-
-// SetLockHooks installs enter and leave, which bracket every moment at which this process may
-// hold a lock it takes only momentarily: admit.lock, from each try to take it to the close that
-// leaves the section (each try of Enter, the try of TryEnter, the probe of SectionHeld), and the
-// probe lock of every ticket and hold (ProbeLocked, Probe, and the probe-before-unlink of
-// reconciliation and of RemoveOwnTicket and ProbeAndRemoveHold).
-// enter runs just before each try, and leave runs exactly once for each enter, right after a
-// try that did not take the lock, or right after the descriptor that took it is closed. So the
-// time between them never includes Enter's sleeps between tries, only the tries themselves and
-// the time the lock is held, and every moment such a lock is held lies between an enter and its
-// leave.
-//
-// The locks a process owns for a lifetime are not bracketed: its ticket while it waits, and its
-// hold while its grant lives. It takes them inside the section, so their tries are
-// bracketed by the section's own pair, but they outlive it, and a process stopped while it owns
-// them only keeps what it was granted, which is intended.
-//
-// It is how the CLI defers its job-control stops while it holds such a lock (PROTOCOL.md section
-// 8) without deferring them while it only waits to enter the section. A process stopped inside
-// the section blocks every admission; one stopped holding a probe lock makes every other client
-// count that ticket or hold as live for as long as it stays stopped, so a head whose need the
-// hold's reservation keeps out is never admitted although nobody is stopped inside the section. The pairs nest and may overlap: a probe runs inside the section, and one goroutine
-// may probe while another holds the section, so the hooks must count rather than toggle, and
-// must be safe for concurrent use. They must be cheap, since a snapshot probes every hold, and
-// must not take a lock of the state directory themselves. A program installs them once, before
-// it first takes such a lock; the engine never does, and without them nothing runs.
-func SetLockHooks(enter, leave func()) {
-	lockHooks.Store(&hookPair{enter: enter, leave: leave})
-}
 
 func hookEnter() {
 	if h := lockHooks.Load(); h != nil {
@@ -171,48 +141,6 @@ func (sec *Section) Leave() {
 		sec.f = nil
 		hookLeave()
 	}
-}
-
-// sideSectionWait bounds how long a Store-level write that needs the section (clearing the
-// degraded record, rotating the run log) waits to enter it: the same 2 s a run waits to remove its
-// hold after its command exits (PROTOCOL.md section 12.3).
-const sideSectionWait = 2 * time.Second
-
-// NotEnteredError is a Store-level write that did not enter the section: another client held it
-// for longer than 2 s, or admit.lock could not be opened or locked. Err is Enter's error; the
-// write was not made.
-type NotEnteredError struct {
-	Err error
-}
-
-func (e *NotEnteredError) Error() string {
-	return "store: cannot enter the admission section: " + e.Err.Error()
-}
-
-func (e *NotEnteredError) Unwrap() error { return e.Err }
-
-// inSideSection makes change in a section it enters for that alone, after Prepare. A section it
-// cannot enter is a *NotEnteredError. A FORMAT that is not understood is a *FormatError: one that
-// could not be read, written when missing, or parsed carries that error, which its message
-// repeats; a well-formed one this client does not implement is refused. change is not called then.
-func (s *Store) inSideSection(change func(*Section) error) error {
-	ctx, cancel := context.WithTimeout(context.Background(), sideSectionWait)
-	defer cancel()
-	sec, err := s.Enter(ctx)
-	if err != nil {
-		return &NotEnteredError{Err: err}
-	}
-	defer sec.Leave()
-	n, understood, err := sec.Prepare(NowNS())
-	switch {
-	case !understood && err != nil:
-		return &FormatError{Err: err}
-	case !understood:
-		return fmt.Errorf("store: %w", &FormatError{N: n, Suffix: "; not writing"})
-	case err != nil:
-		return err
-	}
-	return change(sec)
 }
 
 func (sec *Section) live() error {

@@ -12,6 +12,7 @@ use coreslot_core::engine::report::Snapshot;
 use coreslot_core::engine::ticket::{Step, Ticket, Waiting};
 use coreslot_core::memsample::Sampler;
 use coreslot_core::spec::{MonoNs, Request};
+use coreslot_core::wire::names::TicketName;
 use coreslot_sys::event::{Event, EventLoop};
 
 use super::line::WaitingLine;
@@ -41,8 +42,8 @@ pub enum Waited<'e> {
 /// What a run does around the steps of its wait, such as a restart's own tick; each does nothing
 /// unless it is given.
 pub trait Around {
-    /// Once the ticket is published.
-    fn enqueued(&mut self) {}
+    /// Once the ticket named `_name` is published.
+    fn enqueued(&mut self, _name: &TicketName) {}
     /// Just before each step.
     fn before_step(&mut self) {}
     /// After each step, with what left the ticket waiting; `None` when it did not wait.
@@ -87,7 +88,7 @@ pub fn wait<'e>(
             Err(r) => return Waited::Refused(r),
         }
     };
-    around.enqueued();
+    around.enqueued(ticket.name());
     let mut sampler = Sampler::new();
     if opts.no_wait {
         return match step(&mut ticket, around, &mut sampler).0 {

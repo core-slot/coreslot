@@ -3,7 +3,6 @@
 package store
 
 import (
-	"bytes"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -30,38 +29,6 @@ func (sec *Section) PublishHold(h wire.Hold, seq int) (*os.File, string, error) 
 		return wire.HoldName(h.StartNS, h.PID, seq, h.Label)
 	})
 	return f, name, err
-}
-
-// RewriteHold replaces the body of the hold that f holds at path with h, in place: the lock lives
-// on the inode, so the file is never replaced. The body is written in one write at offset 0,
-// padded with spaces to the length it replaces so that the file never shrinks, and POSIX makes a
-// write and a read of a regular file atomic with respect to each other. A path that no longer
-// names f's file is a *StateError (I1).
-func RewriteHold(f *os.File, path string, h wire.Hold) error {
-	body, err := wire.Encode(h)
-	if err != nil {
-		return err
-	}
-	w, err := OpenFile(path, os.O_WRONLY)
-	if err != nil {
-		return asStateError(err)
-	}
-	defer w.Close()
-	if err := CheckHeld(f, path); err != nil {
-		return err
-	}
-	fi, err := w.Stat()
-	if err != nil {
-		return err
-	}
-	if held, err := f.Stat(); err != nil || !os.SameFile(held, fi) {
-		return stateErrorf("%s: the path names another inode than the held file", path)
-	}
-	if pad := int(fi.Size()) - len(body); pad > 0 {
-		body = append(body, bytes.Repeat([]byte{' '}, pad)...)
-	}
-	_, err = w.WriteAt(body, 0)
-	return err
 }
 
 // CheckHeld checks that the file f holds is still the one at path (I1, PROTOCOL.md section 3):
@@ -187,13 +154,6 @@ const (
 // under that name (not a regular file of the user) is left alone (section 4.2).
 func (sec *Section) RemoveCancel(id wire.ID) (removed bool, err error) {
 	return sec.removeByID(CancelDir, id)
-}
-
-// RemoveOrder removes the order override of the ticket id inside the section: its owner's, with its
-// ticket (PROTOCOL.md section 7.12). A missing override is not an error, and a stray entry under
-// that name is left alone (section 4.2).
-func (sec *Section) RemoveOrder(id wire.ID) (removed bool, err error) {
-	return sec.removeByID(OrderDir, id)
 }
 
 // removeByID removes dir/<id> inside the section unless it is missing or a stray.

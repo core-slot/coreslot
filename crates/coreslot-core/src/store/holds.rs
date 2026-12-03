@@ -4,20 +4,19 @@
 use std::ffi::OsStr;
 use std::fs::File;
 use std::io::ErrorKind::{Interrupted, NotFound};
-use std::io::Read;
 use std::os::fd::AsFd;
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{FileExt, MetadataExt};
-use std::path::Path;
+use std::os::unix::fs::FileExt;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use coreslot_sys::fs::{OpenHow, try_lock_exclusive};
+use coreslot_sys::fs::{Dir, OpenHow, stat_fd, try_lock_exclusive};
 
 use crate::errors::{Op, StateError};
 use crate::hooks::point;
 use crate::spec::HoldName;
 use crate::store::Store;
-use crate::store::layout::Entry;
+use crate::store::layout::{Entry, read_names};
 use crate::store::policy::{FILE_MODE, Opened, Stray, bytes_of};
 use crate::store::publish::HoldLock;
 use crate::store::section::Section;
@@ -49,7 +48,12 @@ fn how(write: bool) -> OpenHow {
 /// Probes the ticket or hold `f`, opened afresh: `true`, dead, when this description takes its
 /// lock, so that no other holds it. The lock is released when the caller drops `f`.
 pub(crate) fn probe(f: &File, path: &Path) -> Result<bool, StateError> {
-    let dead = try_lock_exclusive(f.as_fd()).map_err(|e| Op::Flock.at(path, e))?;
+    probe_named(f, || path.to_owned())
+}
+
+/// `probe`, with the path built only for an error.
+pub(crate) fn probe_named(f: &File, path: impl FnOnce() -> PathBuf) -> Result<bool, StateError> {
+    let dead = try_lock_exclusive(f.as_fd()).map_err(|e| Op::Flock.at(&path(), e))?;
     if dead {
         // A test pauses here, holding the lock, to stop the process in the middle of a probe.
         point("probe.locked");
@@ -75,26 +79,25 @@ impl Store {
     }
 
     fn hold_listing(&self) -> Result<(Vec<LiveHold>, Vec<HoldName>), StateError> {
-        let mut files = self.names(Entry::Holds)?;
-        files.sort();
         let (mut live, mut dead) = (Vec::new(), Vec::new());
+        let Some(d) = self.existing_dir(Entry::Holds)? else {
+            return Ok((live, dead));
+        };
+        let dir = self.path.join(Entry::Holds.row().name);
+        let mut files = read_names(&d, &dir)?;
+        files.sort();
         for file in files {
             let Some(name) = HoldName::parse(file.as_bytes()) else {
                 continue;
             };
-            let path = self.path.join(Entry::Holds.row().name).join(&file);
-            let mut f = match self.open_entry(Entry::Holds, &file, how(false)) {
-                Ok(o) => o.file,
+            let mut o = match self.open_in(&d, Entry::Holds, &file, how(false)) {
+                Ok(o) => o,
                 Err(Stray::State(e)) => return Err(e),
                 Err(_) => continue,
             };
-            let mut body = Vec::new();
-            let limit = u64::try_from(MAX_BODY_BYTES).unwrap_or(u64::MAX);
-            let read = (&mut f)
-                .take(limit.saturating_add(1))
-                .read_to_end(&mut body);
-            read.map_err(|e| Op::Read.at(&path, e))?;
-            if probe(&f, &path)? {
+            let body = o.read_body(MAX_BODY_BYTES);
+            let body = body.map_err(|e| Op::Read.at(&dir.join(&file), e))?;
+            if probe_named(&o.file, || dir.join(&file))? {
                 dead.push(name);
                 continue;
             }
@@ -108,18 +111,28 @@ impl Store {
     /// when the probe takes it, trying up to `tries` times; `false` when another description
     /// kept it locked.
     pub(crate) fn remove_if_dead(&self, e: Entry, name: &OsStr, tries: u32) -> Result<bool, Stray> {
-        let path = self.path.join(e.row().name).join(name);
+        let d = self.existing_dir(e).map_err(Stray::State)?;
+        self.remove_if_dead_in(&d.ok_or(Stray::Absent)?, e, name, tries)
+    }
+
+    /// `remove_if_dead` through `d`, the directory `e` as `existing_dir` checked it.
+    pub(crate) fn remove_if_dead_in(
+        &self,
+        d: &Dir,
+        e: Entry,
+        name: &OsStr,
+        tries: u32,
+    ) -> Result<bool, Stray> {
+        let path = || self.path.join(e.row().name).join(name);
         for t in 1..=tries {
-            let d = self.existing_dir(e).map_err(Stray::State)?;
-            let d = d.ok_or(Stray::Absent)?;
-            let o = self.open_entry(e, name, how(false))?;
+            let o = self.open_in(d, e, name, how(false))?;
             let dead = try_lock_exclusive(o.file.as_fd());
-            if dead.map_err(|err| Stray::State(Op::Flock.at(&path, err)))? {
+            if dead.map_err(|err| Stray::State(Op::Flock.at(&path(), err)))? {
                 point("remove.before-unlink");
                 let unlinked = d.unlink(name);
                 drop(o); // the probe lock is held across the unlink
                 return match unlinked {
-                    Err(e) if e.kind() != NotFound => Err(Stray::State(Op::Remove.at(&path, e))),
+                    Err(e) if e.kind() != NotFound => Err(Stray::State(Op::Remove.at(&path(), e))),
                     _ => Ok(true),
                 };
             }
@@ -163,13 +176,8 @@ impl HoldLock {
     /// The hold's name opened afresh, which must be the held file: still linked, and the same
     /// device and inode.
     fn named(&self, store: &Store, path: &Path, write: bool) -> Result<Opened, StateError> {
-        let held = self
-            .fd
-            .try_clone()
-            .map(File::from)
-            .and_then(|f| f.metadata());
-        let held = held.map_err(|e| Op::Fstat.at(path, e))?;
-        if held.nlink() == 0 {
+        let (held, held_dev) = stat_fd(self.fd.as_fd()).map_err(|e| Op::Fstat.at(path, e))?;
+        if held.nlink == 0 {
             return Err(StateError::NotLinked {
                 path: bytes_of(path),
             });
@@ -187,8 +195,8 @@ impl HoldLock {
             }
             Err(_) => return Err(other()),
         };
-        let dev = o.file.metadata().map_err(|e| Op::Fstat.at(path, e))?.dev();
-        if (dev, o.stat.ino) != (held.dev(), held.ino()) {
+        let (_, dev) = stat_fd(o.file.as_fd()).map_err(|e| Op::Fstat.at(path, e))?;
+        if (dev, o.stat.ino) != (held_dev, held.ino) {
             return Err(other());
         }
         Ok(o)
@@ -261,6 +269,45 @@ mod tests {
         let unlocked = ok(store.live_holds_unlocked());
         let unlocked: Vec<HoldName> = unlocked.into_iter().map(|l| l.name).collect();
         assert_eq!(unlocked, [n1, n2]);
+    }
+
+    /// A listing of N holds opens `holds/` once, not N + 1 times; so do a publication and a
+    /// release. Mutation: open each hold through `open_entry`, which reopens `holds/`.
+    #[test]
+    fn holds_is_opened_once_per_listing() {
+        let s = Scratch::new();
+        let store = open(&s);
+        let sec = entered(store.enter(Duration::ZERO));
+        let _locks = [0, 1, 2].map(|i| ok(sec.publish_hold(&hold(i, 64))).1);
+        let opened = || crate::store::DIRS.with(|n| n.replace(0));
+        opened();
+        let (_, lock) = ok(sec.publish_hold(&hold(3, 64)));
+        let published = opened();
+        assert_eq!(ok(sec.live_holds()).0.len(), 4);
+        let listed = opened();
+        ok(lock.release(&sec));
+        assert_eq!([published, listed, opened()], [1, 1, 1]);
+    }
+
+    /// A listing refuses a `holds/` replaced since the last one, and a hold replaced by a
+    /// symlink is a stray. Mutation: keep `holds/`'s descriptor from one listing to the next.
+    #[test]
+    fn a_replaced_holds_or_hold_is_refused() {
+        let s = Scratch::new();
+        let store = open(&s);
+        let sec = entered(store.enter(Duration::ZERO));
+        let (name, _lock) = ok(sec.publish_hold(&hold(0, 64)));
+        assert_eq!(ok(sec.live_holds()).0.len(), 1);
+        let (holds, moved) = (s.state().join("holds"), s.0.join("moved"));
+        std::fs::rename(&holds, &moved).unwrap();
+        std::os::unix::fs::symlink(&moved, &holds).unwrap();
+        let err = state_error(sec.live_holds());
+        assert!(matches!(err, StateError::Symlink { .. }), "{}", err.text());
+        std::fs::remove_file(&holds).unwrap();
+        std::fs::rename(&moved, &holds).unwrap();
+        std::fs::rename(path_of(&s, &name), s.0.join("body")).unwrap();
+        std::os::unix::fs::symlink(s.0.join("body"), path_of(&s, &name)).unwrap();
+        assert!(matches!(ok(sec.live_holds()), (l, d) if l.is_empty() && d.is_empty()));
     }
 
     fn hold_name(offset: i64) -> HoldName {

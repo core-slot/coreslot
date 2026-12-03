@@ -8,6 +8,45 @@ current and the CLI surface.
 
 ## Unreleased
 
+### Changed
+
+- The Claude Code plugin is installed from a release tag instead of whatever `main` holds: the marketplace
+  entry names the tag, and each release moves it. The plugin's manifest no longer sets `version`, so Claude Code
+  takes the tag's commit as the version and an update reaches existing installs when the tag moves.
+
+### Fixed
+
+- `status` no longer counts a run that has just ended as running and learning: its `learning` count, and
+  `status --json`'s `watch.learning`, now take only the holds still live and running, as `holds:` does.
+
+## v0.15.1 (2026-12-03)
+
+A speed release. Each change removes a read whose result was not used, or that repeated one made in the same step,
+so coreslot does less work for the same answer, except where Changed says otherwise. Measured against 0.15.0 on an
+Apple-silicon Mac and on Linux, a wrapper takes 24-40 % less CPU, a waiting head 15-23 % less, and `run -- true` up to
+25 % less. A run against a 10 MB run log takes 65-73 % less CPU and 43-66 % less peak memory.
+
+### Changed
+
+- A run reads the run log once, keeping only its own label's records, and its timer's start reads nothing more. A
+  restart reads the log again, filtered the same way.
+- A run's timer lists the process table once per tick: the container check uses the listing its tree came from. On
+  Linux, a listing no longer reads each process's owner and makes no size-hint calls per process.
+- A head's attempt reads `queue/`, `order/` and `watch.json` only when it reaches the steps that use them, and the
+  configuration is parsed once per change of its bytes.
+- The store opens each directory once per loop over its entries, and an open makes no system call it does not need.
+- The `admitted` and `enqueue` telemetry lines read only what their keys come from, not a whole `status` snapshot.
+  - `enqueue`'s `ticket` is now always this run's own ticket. Before, it was empty when the snapshot failed, or
+    another ticket of the same process that sorted first.
+  - `admitted` leaves out its memory keys only when `holds/` cannot be read. Before, it left them out, and wrote
+    `watch_gate` as `unknown`, when any part of a snapshot failed.
+- **As in 0.14:** a head whose `queue/` or `order/` cannot be read when it stops for room or for a quiet job now
+  waits, instead of failing.
+- **As in 0.14:** a container request with a hold live no longer reads `queue/` or `order/` when it tries to start,
+  so one it cannot read no longer stops it.
+- **As in 0.14:** a cancel request found when a waiter enters the admission section cancels it, exit 75, even when
+  the configuration is invalid or memory cannot be read, instead of failing open.
+
 ## v0.15.0 (2026-12-02)
 
 This release is coreslot rewritten in Rust, and it writes format 8. It does not use a format-7

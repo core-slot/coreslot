@@ -20,21 +20,6 @@ var (
 	// ErrNoTicket is returned when no ticket with the given id is in the queue (it was admitted,
 	// withdrawn or never existed); a cancel request is not published.
 	ErrNoTicket = errors.New("coreslot: no such ticket in the queue")
-	// ErrNoHold is returned when no live hold has the given id: a trim writes no request and a
-	// stop sends nothing.
-	ErrNoHold = errors.New("coreslot: no such live hold")
-	// ErrNothingReserved is returned for a trim of a hold that reserves nothing (a run outside the
-	// budget).
-	ErrNothingReserved = errors.New("coreslot: the hold reserves nothing")
-	// ErrCommandExited is returned for a trim of a hold whose command has exited: its run is
-	// releasing it.
-	ErrCommandExited = errors.New("coreslot: the hold's command has exited")
-	// ErrAboveAsked is returned for a trim to a size above the need the hold asked.
-	ErrAboveAsked = errors.New("coreslot: above the need the hold asked")
-	// ErrNotStoppable is returned for a stop of a hold that is not a victim or whose command exited.
-	ErrNotStoppable = errors.New("coreslot: not stoppable (no victim, or its command has exited)")
-	// ErrNotOwner is returned for a stop when the hold's pid is not known to be its run's process.
-	ErrNotOwner = errors.New("coreslot: not known to be the run's process")
 )
 
 // SectionBusyError is the end of a caller's context while another client held the admission

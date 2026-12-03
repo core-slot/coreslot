@@ -1,5 +1,6 @@
 //! `config.toml` (PROTOCOL.md section 5.3) and the machine's memory (section 5.1).
 
+use std::cell::RefCell;
 use std::ffi::OsStr;
 use std::fs::{File, Metadata};
 use std::io::{self, Read};
@@ -60,7 +61,7 @@ pub struct Machine {
 /// it is an entry of the state directory and is checked as one. A path that is not a regular file
 /// (a directory, a FIFO, a device) is an invalid configuration, found without waiting on it.
 /// Every table and key but the three of `Config` is ignored; `[memory]` and `[watch]`, when
-/// present, must be tables.
+/// present, must be tables. The bytes this thread parsed last are not parsed again.
 pub fn read(paths: &Paths) -> Result<Config, StateError> {
     let path = &paths.config_file;
     let invalid = |detail| StateError::Config {
@@ -74,8 +75,26 @@ pub fn read(paths: &Paths) -> Result<Config, StateError> {
     };
     match data {
         None => Ok(Config::default()),
-        Some(data) => parse(&data).map_err(invalid),
+        Some(data) => parsed(data).map_err(invalid),
     }
+}
+
+thread_local! {
+    static PARSED: RefCell<Option<(Vec<u8>, Config)>> = const { RefCell::new(None) };
+    #[cfg(test)]
+    static PARSES: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// `parse`, except that the bytes this thread parsed last are not parsed again: as the parse
+/// depends on the bytes alone, their configuration is taken instead.
+fn parsed(data: Vec<u8>) -> Result<Config, String> {
+    let same = |(bytes, c): &(Vec<u8>, Config)| (*bytes == data).then(|| c.clone());
+    if let Some(c) = PARSED.with_borrow(|last| last.as_ref().and_then(same)) {
+        return Ok(c);
+    }
+    let c = parse(&data)?;
+    PARSED.set(Some((data, c.clone())));
+    Ok(c)
 }
 
 /// The machine's memory; the test hook's headroom replaces the kernel's.
@@ -170,8 +189,16 @@ fn read_entry(dir: &Path, path: &Path) -> Result<Option<Vec<u8>>, StateError> {
     contents(d.open_at(name, READ), unusable, check)
 }
 
+/// This thread's parses of a configuration since the last call.
+#[cfg(test)]
+pub(crate) fn parses() -> u32 {
+    PARSES.with(|n| n.replace(0))
+}
+
 /// The configuration in `data`, or why it is invalid.
 fn parse(data: &[u8]) -> Result<Config, String> {
+    #[cfg(test)]
+    PARSES.with(|n| n.set(n.get() + 1));
     let text = std::str::from_utf8(data).map_err(|_| "not UTF-8 text".to_owned())?;
     let raw: toml::Table = text.parse().map_err(|e: toml::de::Error| e.to_string())?;
     let mut c = Config::default();
