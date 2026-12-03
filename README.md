@@ -103,10 +103,10 @@ mixes of checks.
 TODO(run11): if part E ran (0.15.1 against 0.14.0, part E's criteria7 C3 output), give its result here instead; otherwise delete this marker.
 
 **What coreslot itself costs.** The same Air on 2026-12-02, a build of 0.15.1's code before its
-version bump (the release differs from it only in its version string, tests and documents) against Go
-0.14.0, two runs each, alternating. Long rows are per process over a 120 s window after a 15 s
-warm-up; one-shot rows are the median wall time of 200 runs. The local record is off, as it is by
-default.
+version bump (the release differs from it only in its version string, tests and documents)
+against Go 0.14.0, two runs each, alternating. Long rows are per process over a 120 s window after
+a 15 s warm-up; one-shot rows are the median wall time of 200 runs. The local record is off, as it
+is by default.
 
 | | 0.15.1 | 0.14.0 |
 |---|---|---|
