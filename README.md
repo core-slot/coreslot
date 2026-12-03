@@ -25,6 +25,8 @@ failed with it, all Vue runs, against 45 without it ([Measured](#measured)).
 
 The optional macOS menu bar app, [coreslot-menubar](https://github.com/core-slot/coreslot-menubar),
 shows what runs, what waits and why; coreslot itself is the command line below.
+On several machines each runs its own coreslot; send a command to one over `ssh`, and the app
+shows each of them ([Several machines](#several-machines)).
 
 ```sh
 brew install core-slot/tap/coreslot
@@ -288,6 +290,52 @@ while runs fail open, and `doctor` 1 when it finds a problem
 When the state directory cannot be used (a network filesystem, permissions open to group or others,
 an invalid configuration), `run` fails open: it runs the command at once, says so on stderr and
 exports `CORESLOT_UNBUDGETED`. `--strict` refuses instead. `coreslot doctor` names the fix.
+
+## Several machines
+
+coreslot has no network code: each machine runs its own coreslot, with its own queue and budget.
+To send a heavy command to another machine, run it there over `ssh`, with `coreslot run` in front
+of it on the far side:
+
+```sh
+ssh build-host 'export PATH="$PATH:/opt/homebrew/bin:$HOME/.local/bin"
+  coreslot run --restart=yes --strict -- make test'
+```
+
+The command waits in `build-host`'s queue until that machine has the memory for it, and runs under
+its watchdog. Its need is learned from earlier runs of its label on that host, or given with
+`--mem`. A tool that syncs your checkout to a host over `ssh` and runs a command there works the
+same way: put `coreslot run` in the command it runs on the host.
+
+On the host:
+
+- **coreslot installed** ([Install](#install)); `coreslot doctor` over `ssh` checks it.
+- **Key login without a prompt.**
+- **`PATH`.** A non-interactive `ssh` shell often lacks `/opt/homebrew/bin` and `~/.local/bin`, so
+  export it in the command, as above; otherwise `coreslot` is not found (exit 127).
+- **One budget per user.** Everything that logs in as one user shares the host's budget, local
+  sessions included, because the state directory comes from the password database
+  ([`PROTOCOL.md` section 4.1](PROTOCOL.md#41-location)). Another user there has a budget of its
+  own.
+
+From afar, `--strict` refuses (75) instead of running unbudgeted when the host's state directory or
+configuration cannot be used; `--timeout D` bounds the wait and `--no-wait` refuses at once when
+the request does not fit, both with 75, so a caller can try another host. `coreslot status --json`
+over `ssh` shows a host's memory, running commands and queue
+([`docs/status-json.md`](docs/status-json.md)); with tickets waiting, free memory does not make a
+new request next, and `status` exits 3 while that host's runs fail open.
+
+**In the menu bar app.** [coreslot-menubar](https://github.com/core-slot/coreslot-menubar) 0.2.0
+and later lists `ssh` hosts in Settings, Machines. While the popover is open it reads each at most
+every 30 s with `coreslot status --json` over `ssh`, and a click shows that machine's memory bar,
+jobs, queue and watchdog, with the same actions on its jobs: withdraw, reorder, start now, mark
+quiet or no-stop, set a running job's reserve, stop. Since 0.2.1 it also reads what is outside
+coreslot there with `ps`. Each host needs key login and coreslot 0.14 or later.
+
+**What it is not.** coreslot does not pick a machine for you, and no queue is shared across
+machines: each host decides only for itself. The app never starts a new command on another
+machine; its "start now" starts one already waiting in that host's queue. Nothing about several
+machines was measured.
 
 ## How it decides
 
