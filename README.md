@@ -17,7 +17,7 @@ full and a load average of about 726
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/img/menubar-dark.png">
-  <img src="docs/img/menubar-light.png" width="420" alt="The coreslot menu bar popover, with sample data: the commands running now with their memory and reserve, the commands waiting in queue order with the reason each waits, and a bar of where the machine's memory is.">
+  <img src="docs/img/menubar-light.png" width="420" alt="The coreslot menu bar popover, with sample data: two commands running with the memory each uses and reserves, two waiting in queue order, each saying it needs 1 GiB while about 245 MiB is free, and a bar of where the machine's memory is.">
 </picture>
 
 The optional macOS menu bar app, [coreslot-menubar](https://github.com/core-slot/coreslot-menubar),
