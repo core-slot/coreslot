@@ -8,6 +8,17 @@ current and the CLI surface.
 
 ## Unreleased
 
+### Changed
+
+- The Claude Code plugin is installed from a release tag instead of whatever `main` holds: the marketplace
+  entry names the tag, and each release moves it. The plugin's manifest no longer sets `version`, so Claude Code
+  takes the tag's commit as the version and an update reaches existing installs when the tag moves.
+
+### Fixed
+
+- `status` no longer counts a run that has just ended as running and learning: its `learning` count, and
+  `status --json`'s `watch.learning`, now take only the holds still live and running, as `holds:` does.
+
 ## v0.15.1 (2026-12-03)
 
 A speed release. Each change removes a read whose result was not used, or that repeated one made in the same step,
