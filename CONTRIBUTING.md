@@ -9,6 +9,23 @@ coreslot is MIT licensed ([LICENSE](LICENSE)), and contributions are taken under
 by opening a pull request you agree that your change is licensed under the MIT license, as the rest
 of the repository is. No contributor agreement or sign-off line is needed.
 
+## Where to start
+
+- **A question** goes in an issue with the `question` label.
+- **A first issue** is one labelled `good first issue`: a small change with a test that shows it.
+  Each names the file, the behavior it wants and the command that checks it. If none is open, or you
+  want to work on something else, say so in an issue first.
+- **A bug report** gives `coreslot version`, the system and the smallest sequence of commands that
+  shows it; the issue form asks for each.
+
+## AI-assisted contributions
+
+You may use a coding assistant. Say in the pull request, not in commit messages, which parts a tool
+wrote, and confirm that you ran the checks under [Test](#test) and read every changed line. Tests a
+tool wrote follow the mutation rule below like any others. A pull request whose author cannot
+explain its own code when asked is closed. Write issues and review comments yourself, or check them
+before you post; do not paste a model's output unread.
+
 ## Ground rules
 
 - **The protocol comes first.** [`PROTOCOL.md`](PROTOCOL.md) is normative. A change to on-disk
@@ -47,7 +64,7 @@ cargo build --release --locked      # target/release/coreslot
 
 ## Test
 
-CI ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)) runs three jobs. `rust / <os>`, on
+CI ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)) runs four kinds of job. `rust / <os>`, on
 `macos-latest`, `ubuntu-24.04` and `ubuntu-24.04-arm`, runs in this order:
 
 ```sh
@@ -68,7 +85,9 @@ checksum, in the workflow. `conformance / <os>`, on the same three systems, runs
 the Claude Code hook's `python3 -m unittest` in `integrations/claude-code`. `repository checks`
 runs `go vet -tags coreslot_testhooks ./...`, `go test ./internal/repocheck/` (no local path, no
 Markdown name that resolves to nothing) and compares `THIRD_PARTY_LICENSES.md` with
-`scripts/licenses.py`'s output. The Go parts need a Go toolchain.
+`scripts/licenses.py`'s output. The Go parts need a Go toolchain. On a pull request, a job named
+`changes` first skips the Rust and conformance jobs when only documents, records or issue templates
+changed; every other event runs all of them.
 
 - **Test hooks.** Pause points for deterministic traces, a clock offset, machine readings and the
   other substitutes of `crates/coreslot-core/src/hooks.rs` compile only with the `testhooks`
@@ -125,3 +144,7 @@ fetch and the plugin cannot be installed. Claude Code takes the plugin's version
 the `ref` resolves to, so moving the `ref` is the whole step: do not set `version` in the plugin's
 `plugin.json` or in the entry, because a fixed `version` keeps every existing install on the copy
 it has.
+
+The quick install in [`README.md`](README.md) names the version in its URL, and the formula in
+`core-slot/homebrew-tap` names the archives and their checksums: both move to the new release once
+it is published.

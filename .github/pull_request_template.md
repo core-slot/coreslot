@@ -19,3 +19,4 @@ The checks `CONTRIBUTING.md` lists under "Test", in the order CI runs them:
 - [ ] On-disk format or `PROTOCOL.md` changes are called out above
 - [ ] No new dependency (or a maintainer approved it)
 - [ ] User-visible changes have an entry in the unreleased section of `CHANGELOG.md`
+- [ ] If a coding assistant wrote part of this, it says which part above, and I read every changed line
