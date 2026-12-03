@@ -5,9 +5,9 @@
 [![License: MIT](https://img.shields.io/github/license/core-slot/coreslot)](LICENSE)
 
 Four coding agents on one laptop each start a test suite or a build, and each of those sizes itself
-to the whole machine. Together they need more memory than the machine has: it swaps, everything
-slows to a crawl, and in the end the kernel kills something you cared about. On the Claude Code
-tracker, a Mac running many agents ended with its swap full
+to the whole machine. Together they need more memory than the machine has: it swaps, and every
+build slows to a crawl. On the Claude Code tracker, a Mac running many agents ended with its swap
+full and a load average of about 726
 ([anthropics/claude-code#101193](https://github.com/anthropics/claude-code/issues/101193)).
 
 **coreslot is a memory guard for those heavy commands**, on macOS (Apple silicon) and Linux. Put
@@ -15,8 +15,22 @@ tracker, a Mac running many agents ended with its swap full
 
 <!-- DEMO: a 20-second recording of docs/demo/demo.sh goes here once the maintainer has approved it. -->
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/img/menubar-dark.png">
+  <img src="docs/img/menubar-light.png" width="420" alt="The coreslot menu bar popover, with sample data: the commands running now with their memory and reserve, the commands waiting in queue order with the reason each waits, and a bar of where the machine's memory is.">
+</picture>
+
+The optional macOS menu bar app, [coreslot-menubar](https://github.com/core-slot/coreslot-menubar),
+shows what runs, what waits and why; coreslot itself is the command line below.
+
 ```sh
-curl -fsSL https://github.com/core-slot/coreslot/releases/download/v0.15.0/coreslot_0.15.0_darwin_arm64.tar.gz | tar -xzf - coreslot
+brew install core-slot/tap/coreslot
+```
+
+Without Homebrew, on macOS (Apple silicon):
+
+```sh
+curl -fsSL https://github.com/core-slot/coreslot/releases/download/v0.15.1/coreslot_0.15.1_darwin_arm64.tar.gz | tar -xzf - coreslot
 sudo install -d /usr/local/bin && sudo install coreslot /usr/local/bin/   # or any directory on your PATH
 ```
 
@@ -50,47 +64,63 @@ command>`:
 /plugin install coreslot@coreslot
 ```
 
-Other agents get the same rule as one line in their instructions
+The plugin installs from a release tag, not from `main`. Other agents get the same rule as a
+short paragraph in their instructions
 ([the snippet](integrations/claude-code/README.md#other-coding-agents)).
 
 ## Measured
 
-All of this is 0.15.0, measured on 2026-12-02.
+**0.15.1 against no coreslot.** On a 16 GiB MacBook Air (Apple M4, `Mac16,12`), the published
+0.15.1 binary and no coreslot at all (every command run bare) took turns on the same sets, on
+TODO(run11): the run's dates, from the results record.
+Four agents, arriving 1 s apart, start five real checks (a VS Code type check twice, FastAPI's ruff
+and its tests, SQLAlchemy's ORM tests), in ten fixed arrival orders, with the arm that goes first
+alternating and a rest before every set. 0.15.1 started from an empty state and learned each
+check's need from three runs of it alone. The criteria were registered before the first pair. A
+pair compares the two arms' mean time from an agent's arrival to its check's verdict; each claim
+needs at least 9 of 10 pairs.
 
-**No regression against 0.14.0 on real checks.** On a 16 GiB MacBook Air (Apple M4, `Mac16,12`), the
-published 0.15.0 binary and the Go 0.14.0 one each ran the same set ten times: four agents, arriving
-1 s apart, start five real checks (a VS Code type check twice, FastAPI's ruff and its tests,
-SQLAlchemy's ORM tests), in ten arrival orders, with the version that goes first alternating and a
-rest before every set. The criterion, registered before the first pair, was that a pair holds when
-0.15.0 had no more failed checks than 0.14.0 and its mean time from an agent's arrival to its
-verdict was at most 1.04 times 0.14.0's, in at least 9 of 10 pairs. It held in 10 of 10 (median
-ratio 0.995, range 0.936 to 1.035). Neither version failed a check, grew swap or stopped a command.
-This mix fits in the Air's memory, so it shows that the rewrite queues no worse; it does not show
-the protection itself.
+- **With containers** (six containers beside the checks, 2 s apart, each writing 1 GiB to memory
+  and sleeping 20 s, on Docker Desktop): a pair holds when 0.15.1 had no more failed checks and
+  failed containers than no coreslot, and its mean time over both was at most 1.04 times no
+  coreslot's. It held in
+  TODO(run11): B pairs held of 10, one-sided sign test p and median ratio, from the criteria7 C1 output and the results record.
+- **Without containers:** the same rule over the checks alone. It held in
+  TODO(run11): C pairs held of 10, p and median ratio, from the criteria11 C4 output and the results record.
+- TODO(run11): one sentence on what each arm left behind across B and C (failed checks and containers, swap growth), from the results record; if no coreslot failed checks, say so here and in the pain sentence at the top.
+- **The watchdog.** Three memory hogs that each grow to 6 GiB start under a label that had learned
+  256 MiB, so all three are admitted and the 16 GiB machine runs short, with Docker Desktop's VM
+  idle in memory. A demo passes when the watchdog stopped at least one hog and never the oldest,
+  every hog ran to its end with exit 0 (a stopped hog restarted), none gave up after 3 stops, and
+  the harness's own guard (swap grown by 6 GiB, or 600 s) never fired. Passed in
+  TODO(run11): D demos passed of 5, from the criteria11 D output.
 
-**What coreslot itself costs.** The same Air, a pre-release build of 0.15.0 (the release's code
-without its last fix, which changes only `status` and `doctor` when nothing runs) against Go 0.14.0,
-two runs each, alternating. Long rows are per process over a 120 s window after a 15 s warm-up;
-one-shot rows are the median wall time of 200 runs. The local record is off, as it is by default.
+**Not covered.** Linux under memory pressure (a separate run, later), other machines and other
+mixes of checks.
 
-| | 0.15.0 | 0.14.0 |
+0.15.0 was measured against Go 0.14.0 the same way on 2026-12-02 (no containers): it held in 10 of
+10 pairs, median ratio 0.995.
+TODO(run11): if part E ran (0.15.1 against 0.14.0, part E's criteria7 C3 output), give its result here instead; otherwise delete this marker.
+
+**What coreslot itself costs.** The same Air on 2026-12-02, a build of 0.15.1's code before its
+version bump (the release differs from it only in its version string, tests and documents) against Go
+0.14.0, two runs each, alternating. Long rows are per process over a 120 s window after a 15 s
+warm-up; one-shot rows are the median wall time of 200 runs. The local record is off, as it is by
+default.
+
+| | 0.15.1 | 0.14.0 |
 |---|---|---|
-| a `coreslot run` watching its command: CPU | 2.81 to 3.14 ms per second | 3.48 to 4.13 ms |
-| its physical footprint | 2.55 to 2.56 MiB | 10.91 to 11.72 MiB |
-| its threads and wakeups | 1 thread, 1.34 to 1.48 wakeups per second | 12 to 13, 50.0 to 52.8 |
-| a run waiting behind the head of the queue: CPU | 0.58 to 0.68 ms per second | 0.75 to 0.92 ms |
-| `coreslot run -- true`, start to exit, wall time | 4.36 to 4.37 ms | 6.65 to 6.72 ms |
-| `coreslot status --json` beside 5 running commands, wall time | 1.86 to 1.87 ms | 3.71 to 3.72 ms |
+| a `coreslot run` watching its command: CPU | 2.56 to 2.60 ms per second | 3.60 to 3.97 ms |
+| its physical footprint | 2.55 to 2.56 MiB | 11.14 to 11.44 MiB |
+| its threads and wakeups | 1 thread, 1.37 to 1.39 wakeups per second | 12 to 13, 50.5 to 53.2 |
+| a run waiting behind the head of the queue: CPU | 0.49 to 0.66 ms per second | 0.73 to 0.96 ms |
+| `coreslot run -- true`, start to exit, wall time | 4.19 to 4.22 ms | 6.62 to 6.70 ms |
+| `coreslot status --json` beside 5 running commands, wall time | 1.78 ms | 3.73 to 3.74 ms |
 
-On Linux (WSL2 on an AMD Ryzen 7 5700G, the same scenarios and day, a build of 0.15.0's code
-before its last two fixes), a watching run used 1.98 to 2.05 ms of CPU per second and 0.25 to
-0.26 MiB of private memory, against 0.14.0's 3.34 to 3.35 ms and 6.98 to 7.01 MiB. The macOS
-binary is 1,448,448 bytes; each release archive is under 900 kB.
-
-**Not covered.** No container ran in the acceptance run, and no command came near a stop, so the
-watchdog's stop and restart were not exercised. 0.15.0's own learning was not exercised either: it
-read the needs 0.14.0 had learned, and whether it would learn the same needs is not checked. Linux
-had no acceptance run, only the cost measurement. It is one machine and one mix of checks.
+On Linux (WSL2 on an AMD Ryzen 7 5700G, the same build, scenarios and evening), a watching run
+used 1.17 to 1.26 ms of CPU per second and 0.25 MiB of private memory, against 0.14.0's 3.22 to
+3.30 ms and 6.91 to 6.93 MiB. The macOS binary is 1,448,464 bytes; each release archive is under
+900 kB.
 
 Earlier releases were measured against running the same work without coreslot
 ([the runs, their records and their limits](evidence/air-v04/README.md)). Admission has changed
@@ -140,16 +170,18 @@ Or build it from a checkout with the Rust toolchain that `rust-toolchain.toml` n
 cargo install --locked --path crates/coreslot
 ```
 
-There is no Homebrew formula for this release and no build for Intel Macs or Windows. The binaries
-are not signed with an Apple Developer ID. `curl` and `cargo` do not quarantine what they write, but
-a browser does: if macOS refuses to run a binary extracted from a downloaded archive, clear the
-attribute once with `xattr -d com.apple.quarantine ./coreslot`.
+`brew install core-slot/tap/coreslot` installs the same archives: the formula carries the
+checksums of the release's `checksums.txt`. There is no build for Intel Macs or Windows. The
+binaries are not signed with an Apple Developer ID. `curl` and `cargo` do not quarantine what
+they write, but a browser does: if macOS refuses to run a binary extracted from a downloaded
+archive, clear the attribute once with `xattr -d com.apple.quarantine ./coreslot`.
 
 `coreslot version` prints the version and the protocol format it implements (8). **Upgrading from
-0.14.0 or earlier:** 0.15.0 does not use an older state directory; its runs start unbudgeted with a
+0.14.0 or earlier:** 0.15 does not use an older state directory; its runs start unbudgeted with a
 notice until `coreslot doctor --reset`, which keeps the run log, so no command learns its memory
-need again. Do not run 0.14.0 and 0.15.0 on one machine. To uninstall, remove the binary, the state
-directory and `~/.config/coreslot/`, and `~/.coreslot-fw/` if an earlier release left it.
+need again. Do not run 0.14 and 0.15 on one machine. From 0.15.0 to 0.15.1 nothing is needed. To
+uninstall, remove the binary, the state directory and `~/.config/coreslot/`, and `~/.coreslot-fw/`
+if an earlier release left it.
 
 ## Usage
 

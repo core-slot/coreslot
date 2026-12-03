@@ -22,8 +22,12 @@ command you type: the hook only refuses, it never approves anything.
 
 ## Install
 
-1. Install coreslot itself and put it on `PATH`, as
-   [the main README's Install section](../../README.md#install) says.
+1. Install coreslot itself and put it on `PATH`
+   ([the main README's Install section](../../README.md#install) has the archives):
+
+   ```sh
+   brew install core-slot/tap/coreslot
+   ```
 
 2. Add the plugin, in Claude Code:
 
@@ -33,7 +37,8 @@ command you type: the hook only refuses, it never approves anything.
    ```
 
    On Claude Code 2.1.275 or later one line does both:
-   `/plugin install coreslot --marketplace core-slot/coreslot`.
+   `/plugin install coreslot --marketplace core-slot/coreslot`. The marketplace entry serves the
+   plugin from the release tag it names, not from `main`.
 
 There is nothing to configure: coreslot learns how much memory each command needs from its past
 runs.
