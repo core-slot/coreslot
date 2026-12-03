@@ -298,21 +298,26 @@ To send a heavy command to another machine, run it there over `ssh`, with `cores
 of it on the far side:
 
 ```sh
-ssh build-host 'export PATH="$PATH:/opt/homebrew/bin:$HOME/.local/bin"
-  coreslot run --restart=yes --strict -- make test'
+ssh build-host 'export PATH="$PATH:/opt/homebrew/bin:/usr/local/bin:$HOME/.cargo/bin"
+  cd ~/src/myproj && coreslot run --restart=yes --strict -- make test'
 ```
 
-The command waits in `build-host`'s queue until that machine has the memory for it, and runs under
-its watchdog. Its need is learned from earlier runs of its label on that host, or given with
-`--mem`. A tool that syncs your checkout to a host over `ssh` and runs a command there works the
+The command runs in the host's checkout, so it finds its files and its label is `make test@myproj`.
+It waits in `build-host`'s queue until that machine has the memory for it, and runs under its
+watchdog. Its need is learned from earlier runs of its label on that host, or given with `--mem`.
+A tool that syncs your checkout to a host over `ssh` and runs a command there works the
 same way: put `coreslot run` in the command it runs on the host.
 
 On the host:
 
-- **coreslot installed** ([Install](#install)); `coreslot doctor` over `ssh` checks it.
+- **coreslot installed** ([Install](#install)); `coreslot doctor`, run over `ssh` with the same
+  `PATH` export, checks it.
 - **Key login without a prompt.**
-- **`PATH`.** A non-interactive `ssh` shell often lacks `/opt/homebrew/bin` and `~/.local/bin`, so
-  export it in the command, as above; otherwise `coreslot` is not found (exit 127).
+- **`PATH`.** A non-interactive `ssh` shell gets only the system directories (on macOS
+  `/usr/bin:/bin:/usr/sbin:/sbin`), none of the places [Install](#install) puts coreslot:
+  `/opt/homebrew/bin` (Homebrew), `/usr/local/bin` (the archive), `~/.cargo/bin` (`cargo install`).
+  Export them in the command, as above, or call coreslot by its full path; otherwise the shell
+  exits 127.
 - **One budget per user.** Everything that logs in as one user shares the host's budget, local
   sessions included, because the state directory comes from the password database
   ([`PROTOCOL.md` section 4.1](PROTOCOL.md#41-location)). Another user there has a budget of its
@@ -320,8 +325,9 @@ On the host:
 
 From afar, `--strict` refuses (75) instead of running unbudgeted when the host's state directory or
 configuration cannot be used; `--timeout D` bounds the wait and `--no-wait` refuses at once when
-the request does not fit, both with 75, so a caller can try another host. `coreslot status --json`
-over `ssh` shows a host's memory, running commands and queue
+the request does not fit, or fits but would pass tickets already waiting, both with 75, so a caller
+can try another host. The command's own exit status passes through, so a 75 or 127 can also be the
+command's. `coreslot status --json` over `ssh` shows a host's memory, running commands and queue
 ([`docs/status-json.md`](docs/status-json.md)); with tickets waiting, free memory does not make a
 new request next, and `status` exits 3 while that host's runs fail open.
 
@@ -330,7 +336,8 @@ and later lists `ssh` hosts in Settings, Machines. While the popover is open it 
 every 30 s with `coreslot status --json` over `ssh`, and a click shows that machine's memory bar,
 jobs, queue and watchdog, with the same actions on its jobs: withdraw, reorder, start now, mark
 quiet or no-stop, set a running job's reserve, stop. Since 0.2.1 it also reads what is outside
-coreslot there with `ps`. Each host needs key login and coreslot 0.14 or later.
+coreslot there with `ps`. Each host needs key login and coreslot 0.14 or later, on the
+non-interactive `PATH` or in `/opt/homebrew/bin` or `~/.local/bin`.
 
 **What it is not.** coreslot does not pick a machine for you, and no queue is shared across
 machines: each host decides only for itself. The app never starts a new command on another
