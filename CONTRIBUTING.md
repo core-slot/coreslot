@@ -121,4 +121,7 @@ is a dry run: it does all of that but publish.
 The Claude Code plugin is served from the tag that `.claude-plugin/marketplace.json` names in its
 entry's `ref`, not from `main`. Once the release is published, move that `ref` to the new tag in a
 pull request of its own; not before, because until the tag exists the entry names nothing to
-fetch and the plugin cannot be installed.
+fetch and the plugin cannot be installed. Claude Code takes the plugin's version from the commit
+the `ref` resolves to, so moving the `ref` is the whole step: do not set `version` in the plugin's
+`plugin.json` or in the entry, because a fixed `version` keeps every existing install on the copy
+it has.

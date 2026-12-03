@@ -10,8 +10,9 @@ current and the CLI surface.
 
 ### Changed
 
-- The Claude Code plugin is installed from the release tag `v0.15.1` instead of whatever `main` holds: the
-  marketplace entry names the tag, and each release moves it.
+- The Claude Code plugin is installed from a release tag instead of whatever `main` holds: the marketplace
+  entry names the tag, and each release moves it. The plugin's manifest no longer sets `version`, so Claude Code
+  takes the tag's commit as the version and an update reaches existing installs when the tag moves.
 
 ## v0.15.1 (2026-12-03)
 
