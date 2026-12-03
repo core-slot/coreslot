@@ -101,10 +101,21 @@ needs at least 9 of 10 pairs.
   the five, macOS's memory pressure never left normal), never hog 1, and both ran again to their
   full 90 s.
 
-**Not covered.** Linux under memory pressure (a separate run, later), other machines and other
-mixes of checks. No check or container failed in either arm, no coreslot included, so this run
-shows swap and memory pressure avoided, not a killed or flaky test prevented. The local record was
-on in 0.15.1's arm only.
+**Not covered.** Other machines and other mixes of checks. No check or container failed in either
+arm, no coreslot included, so this run shows swap and memory pressure avoided, not a killed or
+flaky test prevented. The local record was on in 0.15.1's arm only.
+
+**On Linux, 0.15.1 against no coreslot**, on 2026-12-03: WSL2 (Ubuntu 24.04) on a Windows PC, with
+32 GiB of memory and 8 GiB of swap, both the VM's. Four synthetic gates of 7 to 10 GiB, 34 GiB
+together, start 1 s apart in the same ten orders, each touching all its memory on every pass.
+Every claim, registered before the first pair, held in 10 of 10 pairs. Without coreslot the mix
+overloaded the machine: swap grew by 1.3 to 3.1 GiB in every pair. With 0.15.1 no gate failed, the
+mean time was a median 0.78 of no coreslot's (0.73 to 0.89), swap did not grow (median 0 MiB,
+against 2,912 MiB), the memory stall time (PSI `some`) was a median 0.0 s against 1.6 s, and the
+kernel killed nothing. 0.15.1 ran three gates at once and held the fourth until there was room;
+its watchdog never stopped anything. The limits: one synthetic mix on one virtual machine;
+without coreslot no gate was killed either, and its stalls were only 1 to 2 s per set, so this
+shows swap and time saved, not a kill prevented.
 
 **0.15.1 against Go 0.14.0**, in the same run, without containers, with 0.15.1's run log seeded
 from 0.14.0's learn so that both started from the same learned needs: it held in
