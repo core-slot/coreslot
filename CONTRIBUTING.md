@@ -64,7 +64,7 @@ cargo build --release --locked      # target/release/coreslot
 
 ## Test
 
-CI ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)) runs three kinds of job. `rust / <os>`, on
+CI ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)) runs four kinds of job. `rust / <os>`, on
 `macos-latest`, `ubuntu-24.04` and `ubuntu-24.04-arm`, runs in this order:
 
 ```sh

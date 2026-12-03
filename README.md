@@ -97,15 +97,17 @@ needs at least 9 of 10 pairs.
   idle in memory. A demo passes when the watchdog stopped at least one hog and never the oldest,
   every hog ran to its end with exit 0 (a stopped hog restarted), none gave up after 3 stops, and
   the harness's own guard (swap grown by 6 GiB, or 600 s) never fired. Passed in 5 of 5: each time
-  the watchdog stopped hogs 2 and 3 once each at memory pressure red, never hog 1, and both ran
-  again to their full 90 s.
+  the watchdog stopped hogs 2 and 3 once each when coreslot's own memory level read red (in two of
+  the five, macOS's memory pressure never left normal), never hog 1, and both ran again to their
+  full 90 s.
 
 **Not covered.** Linux under memory pressure (a separate run, later), other machines and other
 mixes of checks. No check or container failed in either arm, no coreslot included, so this run
 shows swap and memory pressure avoided, not a killed or flaky test prevented. The local record was
 on in 0.15.1's arm only.
 
-**0.15.1 against Go 0.14.0**, in the same run and the same way, without containers: it held in
+**0.15.1 against Go 0.14.0**, in the same run, without containers, with 0.15.1's run log seeded
+from 0.14.0's learn so that both started from the same learned needs: it held in
 10 of 10 pairs (p = 0.001), median ratio 0.999 (0.94 to 1.03); neither version failed a check,
 reached warn, grew swap or stopped a command. 0.15.0 had shown the same on 2026-12-02 (median
 0.995).
@@ -113,8 +115,8 @@ reached warn, grew swap or stopped a command. 0.15.0 had shown the same on 2026-
 **What coreslot itself costs.** The same Air on 2026-12-02, a build of 0.15.1's code before its
 version bump (the release differs from it only in its version string, tests and documents)
 against Go 0.14.0, two runs each, alternating. Long rows are per process over a 120 s window after
-a 15 s warm-up; one-shot rows are the median wall time of 200 runs. The local record is off, as it
-is by default.
+a 15 s warm-up; one-shot rows are the median wall time of 200 runs. The local record was off in the watching and
+`run` rows and on in the waiting and `status --json` rows, the same for both versions.
 
 | | 0.15.1 | 0.14.0 |
 |---|---|---|
@@ -122,10 +124,10 @@ is by default.
 | its physical footprint | 2.55 to 2.56 MiB | 11.14 to 11.44 MiB |
 | its threads and wakeups | 1 thread, 1.37 to 1.39 wakeups per second | 12 to 13, 50.5 to 53.2 |
 | a run waiting behind the head of the queue: CPU | 0.49 to 0.66 ms per second | 0.73 to 0.96 ms |
-| `coreslot run -- true`, start to exit, wall time | 4.19 to 4.22 ms | 6.62 to 6.70 ms |
+| `coreslot run --restart=yes --mem 64M -- true`, start to exit, wall time | 4.19 to 4.22 ms | 6.62 to 6.70 ms |
 | `coreslot status --json` beside 5 running commands, wall time | 1.78 ms | 3.73 to 3.74 ms |
 
-On Linux (WSL2 on an AMD Ryzen 7 5700G, the same build, scenarios and evening), a watching run
+On Linux (WSL2 on an AMD Ryzen 7 5700G, the same commit built for Linux, the same scenarios and evening), a watching run
 used 1.17 to 1.26 ms of CPU per second and 0.25 MiB of private memory, against 0.14.0's 3.22 to
 3.30 ms and 6.91 to 6.93 MiB. The macOS binary is 1,448,464 bytes; each release archive is under
 900 kB.
