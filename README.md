@@ -13,8 +13,8 @@ full and a load average of about 726
 **coreslot is a memory guard for those heavy commands**, on macOS (Apple silicon) and Linux. Put
 `coreslot run` in front of one, and it starts when the machine has the memory for it.
 On a 16 GiB Mac, 16 agents started real checks 2 s apart; coreslot queued them, and none failed
-where 43 failed without it. Counting six CPU-timing tests that it does not help with, 12 of its
-Vue runs failed, against 45 failed checks without it ([Measured](#measured)).
+where 43 failed without it. Counting six CPU-timing tests that it does not help with, 12 checks
+failed with it, all Vue runs, against 45 without it ([Measured](#measured)).
 
 <!-- DEMO: a 20-second recording of docs/demo/demo.sh goes here once the maintainer has approved it. -->
 
