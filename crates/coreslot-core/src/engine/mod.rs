@@ -19,12 +19,12 @@ pub mod order;
 pub mod report;
 pub mod reserve;
 pub mod reset;
+pub mod settings;
 pub mod start;
 pub mod stop;
 pub mod ticket;
 pub mod trim;
 pub mod tunables;
-pub mod watchmode;
 
 use crate::config::{self, Config, Paths};
 use crate::engine::classify::understood;
@@ -70,14 +70,22 @@ impl Engine {
         &self.paths
     }
 
-    /// The configuration, read afresh as every attempt reads it, with this machine's override
-    /// of the watchdog's mode applied (PROTOCOL.md section 7.15): every reader of the mode reads
-    /// it here. An invalid configuration is a state error.
+    /// The configuration, read afresh as every attempt reads it, with this machine's settings
+    /// applied over it key by key (PROTOCOL.md section 7.15), the values they replace kept in
+    /// `configured`: every reader of the mode, the level and the reserve reads them here. An
+    /// invalid configuration is a state error whatever the settings say.
     pub fn config(&self) -> Result<Config, StateError> {
         crate::store::count(crate::store::Count::Config);
         let mut c = config::read(&self.paths)?;
-        if let Some(mode) = self.store.watch_mode() {
-            c.mode = mode;
+        let s = self.store.settings();
+        if let Some(mode) = s.watch_mode {
+            c.configured.watch_mode = Some(std::mem::replace(&mut c.mode, mode));
+        }
+        if let Some(level) = s.level {
+            c.configured.level = Some(std::mem::replace(&mut c.level, level));
+        }
+        if let Some(reserve) = s.reserve {
+            c.configured.reserve = Some(std::mem::replace(&mut c.reserve_extra, reserve));
         }
         Ok(c)
     }
@@ -200,36 +208,67 @@ pub(crate) mod tests {
         assert_eq!(over(dir.as_os_str()), [reset]);
     }
 
-    /// Every read of the configuration reads the file afresh and applies the mode's override
-    /// while one is set. Mutation: ignore the override, and the last two rows read the file's
-    /// mode.
+    /// Every read of the configuration reads the file afresh and applies each override of the
+    /// settings over the file's value, keeping the file's in `configured`, and only for the keys
+    /// overridden. Mutation: fill `configured` with the override's value, and the overridden rows
+    /// redden.
     #[test]
-    fn config_is_read_afresh_with_the_mode_override() {
+    fn config_applies_every_override() {
+        use crate::config::{Level, Settings};
+        use crate::spec::Mib;
         let s = Scratch::new();
         let Ok(e) = Engine::with_paths(paths_in(&s)) else {
             panic!("the engine did not open");
         };
-        let rows = [
-            (Mode::Enforce, None, Mode::Enforce),
-            (Mode::Observe, None, Mode::Observe),
-            (Mode::Enforce, Some(Mode::Observe), Mode::Observe),
-            (Mode::Observe, Some(Mode::Enforce), Mode::Enforce),
+        let file = "[watch]\nmode = \"enforce\"\n[memory]\nlevel = \"medium\"\nreserve = 1\n";
+        std::fs::write(&e.paths().config_file, file).unwrap();
+        let over = Settings {
+            watch_mode: Some(Mode::Observe),
+            level: Some(Level::Light),
+            reserve: Some(Mib(4096)),
+        };
+        let configured = Settings {
+            watch_mode: Some(Mode::Enforce),
+            level: Some(Level::Medium),
+            reserve: Some(Mib(1024)),
+        };
+        let none = Settings::default();
+        let rows: [(Settings, _, Settings); 4] = [
+            (none, (Mode::Enforce, Level::Medium, Mib(1024)), none),
+            (over, (Mode::Observe, Level::Light, Mib(4096)), configured),
+            (
+                Settings {
+                    level: over.level,
+                    ..none
+                },
+                (Mode::Enforce, Level::Light, Mib(1024)),
+                Settings {
+                    level: configured.level,
+                    ..none
+                },
+            ),
+            (none, (Mode::Enforce, Level::Medium, Mib(1024)), none),
         ];
-        for (file, over, want) in rows {
-            let body = if file == Mode::Observe {
-                "[watch]\nmode = \"observe\"\n"
-            } else {
-                ""
-            };
-            std::fs::write(&e.paths().config_file, body).unwrap();
+        for (set, want, was) in rows {
             let section = entered(e.store().enter(Duration::from_secs(5)));
             section
-                .set_watch_mode(over)
+                .update_settings(|s| *s = set)
                 .unwrap_or_else(|e| panic!("{}", e.text()));
             drop(section);
-            let got = e.config().map(|c| c.mode).map_err(|e| e.text());
-            assert_eq!(got, Ok(want), "file {file:?}, override {over:?}");
+            let c = e.config().unwrap_or_else(|e| panic!("{}", e.text()));
+            let got = ((c.mode, c.level, c.reserve_extra), c.configured);
+            assert_eq!(got, (want, was), "{set:?}");
         }
+    }
+
+    /// An invalid configuration stays a state error under a valid override of the very key.
+    /// Mutation: take the defaults for an invalid file, and the override makes it valid.
+    #[test]
+    fn invalid_level_is_a_config_error_under_override() {
+        let s = Scratch::new();
+        let e = ticket::tests::engine(&s, "[memory]\nlevel = \"huge\"\n");
+        std::fs::write(s.state().join("settings"), r#"{"level":"light"}"#).unwrap();
+        assert!(e.config().is_err());
     }
 
     /// A configuration read again with the bytes it was last parsed from is not parsed again;

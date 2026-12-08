@@ -34,6 +34,18 @@ pub struct Config {
     pub mode: Mode,
     /// `[telemetry] enabled`: record the wait of every run and a sample of the machine.
     pub telemetry: bool,
+    /// For each key this machine's settings override, the configuration's own value; `None`
+    /// where the value above is the configuration's.
+    pub configured: Settings,
+}
+
+/// This machine's runtime overrides of the configuration (PROTOCOL.md section 7.15); `None`
+/// where a key is absent.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Settings {
+    pub watch_mode: Option<Mode>,
+    pub level: Option<Level>,
+    pub reserve: Option<Mib>,
 }
 
 impl Default for Config {
@@ -43,6 +55,7 @@ impl Default for Config {
             level: Level::Max,
             mode: Mode::Enforce,
             telemetry: false,
+            configured: Settings::default(),
         }
     }
 }
@@ -413,6 +426,7 @@ mod tests {
             level: Level::Light,
             mode,
             telemetry,
+            ..Config::default()
         };
         assert_eq!(load(body), Ok(want));
         let mode = load("[watch]\nmode = \"enforce\"\n").map(|c| c.mode);

@@ -43,7 +43,7 @@ pub const fn removed_at(e: Entry) -> &'static [Step] {
         Cancel => &[Withdrawal, Reconciliation],
         Start | Order => &[Withdrawal, Admission, Reconciliation],
         Quiet | NoStop => &[Withdrawal, Admission, Release, Reconciliation],
-        TrimJson | Format | AdmitLock | Gen | WatchJson | WatchMode | Degraded | Queue | Holds
+        TrimJson | Format | AdmitLock | Gen | WatchJson | Settings | Degraded | Queue | Holds
         | Log | Telemetry | Config | Needs => &[],
     }
 }

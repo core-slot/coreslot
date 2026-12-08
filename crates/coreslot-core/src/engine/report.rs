@@ -433,7 +433,6 @@ impl Engine {
         let start_requests = starts(st)?;
         let section = section_info(st)?;
         let degraded = st.degraded()?;
-        let over = st.watch_mode();
         let now = clock();
 
         let reading = cfg.as_ref().ok().zip(
@@ -517,17 +516,13 @@ impl Engine {
             (live.iter())
                 .any(|h| h.name == j.name && h.body.as_ref().is_some_and(|b| measured(b, now.wall)))
         };
-        let configured = match (&cfg, over) {
-            (Ok(_), Some(_)) => config::read(self.paths()).ok().map(|c| c.mode),
-            _ => None,
-        };
         let watch_view = WatchView {
             level: d.level,
             excess: d.excess,
             sampled_ns: watch.sampled_ns,
             fresh,
             mode: cfg.as_ref().map_or(Mode::default(), |c| c.mode),
-            configured,
+            configured: cfg.as_ref().ok().and_then(|c| c.configured.watch_mode),
             enforce_round_live: !d.observed && live.iter().any(listed),
             next_victim: fresh
                 .then(|| stop_preview(d, &watch.holds, Mib(1), HostNs(host_now)))

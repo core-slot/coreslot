@@ -169,7 +169,10 @@ fn restart_no_a_mark_and_observe_stop_nothing() {
     let observe = |s: &Scratch, _: &HoldName| {
         let store = s.store();
         let sec = store.enter(BOUND).ok().unwrap();
-        assert!(sec.set_watch_mode(Some(Mode::Observe)).is_ok());
+        assert!(
+            sec.update_settings(|s| s.watch_mode = Some(Mode::Observe))
+                .is_ok()
+        );
     };
     let (listed, b, err) = floor_round("observe", &["--restart=yes"], observe);
     assert_eq!((listed, b), (true, None), "observe: {err}");
