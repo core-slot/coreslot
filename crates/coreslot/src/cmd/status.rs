@@ -105,17 +105,16 @@ pub(crate) fn unread(paths: &Paths, now: Clock) -> Snapshot {
         _ => None,
     };
     let machine = machine.and_then(Result::ok);
-    let mem = cfg.as_ref().ok().zip(machine).map(|(c, m)| MemView {
-        reserved: Mib(0),
-        reserve: c.reserve,
-        total: m.total,
-        headroom: m.headroom,
-        room: m
-            .headroom
-            .map(|hr| room(hr, c.reserve, &[], now.wall, m.total)),
-        real_room: m
-            .headroom
-            .map(|hr| room_of(hr, c.reserve, std::iter::empty())),
+    let mem = cfg.as_ref().ok().zip(machine).map(|(c, m)| {
+        let kept = c.kept(m.total);
+        MemView {
+            reserved: Mib(0),
+            reserve: kept,
+            total: m.total,
+            headroom: m.headroom,
+            room: m.headroom.map(|hr| room(hr, kept, &[], now.wall, m.total)),
+            real_room: m.headroom.map(|hr| room_of(hr, kept, std::iter::empty())),
+        }
     });
     let watch = WatchView {
         level: Level::default(),

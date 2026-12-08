@@ -242,7 +242,7 @@ pub(crate) mod tests {
         let e = ticket::tests::engine(&s, "");
         let read = |body: &str| {
             std::fs::write(&e.paths().config_file, body).unwrap();
-            let got = e.config().ok().map(|c| c.reserve.0);
+            let got = e.config().ok().map(|c| c.reserve_extra.0);
             (got, config::file::parses())
         };
         config::file::parses();

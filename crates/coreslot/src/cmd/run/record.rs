@@ -149,7 +149,7 @@ impl<'s> Record<'s> {
         }
         let total = config::machine().map_or(Mib(0), |m| m.total);
         let cfg = engine.config().ok();
-        let bound = total.saturating_sub(cfg.as_ref().map_or(Mib(0), |c| c.reserve));
+        let bound = total.saturating_sub(cfg.as_ref().map_or(Mib(0), |c| c.kept(total)));
         let mut f = Fields::default()
             .with("ticket", name.format())
             .with("need_mib", req.need.0)
@@ -177,7 +177,7 @@ impl<'s> Record<'s> {
                 "post_kill_s": post_kill_s(),
                 "spacing_s": coreslot_core::engine::gate::SPACING_S,
             });
-            f = f.with("mode", mode).with("reserve_mib", c.reserve.0);
+            f = f.with("mode", mode).with("reserve_mib", c.kept(total).0);
             f = f.with("watch_config", watch);
         }
         self.emit(Event::Enqueue, &f);

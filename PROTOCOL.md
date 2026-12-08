@@ -1006,10 +1006,13 @@ older than 30 s (section 10.4).
 The room is
 
 ```
-room = headroom − reserve − Σ over live holds of max(0, need − footprint)
+room = headroom − kept − Σ over live holds of max(0, need − footprint)
+kept = margin + memory × share / 100 + reserve
 ```
 
-where `headroom` and `reserve` are the readings of section 5.1 and the configuration (section 5.3),
+where `headroom` and `memory` are the readings of section 5.1, `margin` is 1024 MiB (section 22),
+`share` the percentage of the configuration's `level` (section 5.3; the product is rounded down to
+a whole MiB) and `reserve` its extra; `kept` is what admission keeps free beyond every need,
 and a **live hold** is a well-formed hold of `holds/` whose probe fails because some process holds
 it. A live hold contributes what it reserves, `need`, less its `footprint_mib`, and nothing when
 the footprint is the larger or `need` is 0 (a run outside the budget). A live hold whose
@@ -1084,10 +1087,10 @@ A **container request** is the request of a container command (section 5.4) whos
 caller nor a `mem` in the needs file named: a person who pins a need chose to reserve it and to wait
 for it. A client MAY make a container request of such a command, and MUST NOT make one of anything
 else. While a hold is live it waits only on real memory: its room leaves out the live holds, so it
-is `headroom − reserve`, and step 5 does not apply, so it needs no pass and starts ahead of any live
+is `headroom − kept`, and step 5 does not apply, so it needs no pass and starts ahead of any live
 ticket, at most once per election (section 10.3). With no hold live it is an ordinary ticket: step 5
 applies, so the head goes first by the idle rule. Steps 4 and 6 apply as to any request, so while a
-hold is live it waits while the level gate holds it and while the headroom is below the reserve plus
+hold is live it waits while the level gate holds it and while the headroom is below `kept` plus
 its need. Only its own process knows a request is one: no body carries a request's mode. A hold's
 `container` key (section 7.4) says something else, that the run is container work, for `status`; no
 admission reads it.
@@ -1097,10 +1100,10 @@ admission reads it.
 
 ### 12.2 Oversized request
 
-A need above `memory` less `reserve` fits no room, since the room never exceeds the headroom less
-the reserve. With the headroom known, such a request starts only under the idle rule, when no hold
+A need above `memory` less `kept` (section 12.1) fits no room, since the room never exceeds the
+headroom less `kept`. With the headroom known, such a request starts only under the idle rule, when no hold
 is live, a start no container request behind it takes (section 12.1). While its remaining growth,
-the need less its footprint, exceeds the headroom less the reserve, no later ordinary request starts
+the need less its footprint, exceeds the headroom less `kept`, no later ordinary request starts
 beside it; a container request may.
 The hold's `need_mib` is published as the need asked. A CLI run says so once, before it queues,
 when the headroom is known.
@@ -1558,7 +1561,7 @@ generation). One generation is kept.
 ## 21. Worked examples
 
 All examples use one Linux machine: `MemTotal` is 16 GiB (`memory = 16384`), the configuration
-declares `[memory] reserve = "1G"`, the watchdog's constants are those of section 22, and `$S`
+sets no `[memory]`, so admission keeps the 1 GiB margin free (level `max`, no extra), the watchdog's constants are those of section 22, and `$S`
 is `/home/ana/.local/state/coreslot`. `FORMAT` is `coreslot-protocol 8`
 unless stated. Listings show the entries under `$S` that matter; `[L]` marks a file whose lock is
 held by a live process. `T0` is 2026-10-11T12:00:00Z, `1791720000000000000` ns. Each example is
@@ -1798,7 +1801,7 @@ At 12:14:40 the detector's bucket reaches 10 and the sample leaves the level red
 holds are live: `pool:a` (arrival 11:43:20, need 4 096 MiB, footprint 1 536 MiB), `gate:big`
 (arrival 12:09:00, 3 072 / 1 984), `lint` (pid 7400, arrival 12:13:00, 2 048 / 2 300) and `watcher`
 (pid 7500, arrival 12:14:00, 1 024 / 900), whose label has `no_restart = true`. The headroom reads
-600 MiB against the 1 024 MiB reserve: the machine is `1024 − 600 = 424` MiB short.
+600 MiB against the 1 024 MiB margin: the machine is `1024 − 600 = 424` MiB short.
 
 1. The ticker that took the sample builds the stop list from the victims, newest arrival first,
    never the oldest running hold: `watcher` is not a victim; `lint` is next and its footprint, 2 300
@@ -2094,9 +2097,10 @@ has `victim` true. Rounds are one at a time.
    arrivals the smallest hold name counts as the oldest, and the greatest as the newest). A red
    round takes the victims that have a normal share (section 23.3). A floor round takes every
    such victim first and only then the learning ones, newest first within each. It takes victims
-   until their footprints sum to at least the **shortage**, `max(reserve − headroom, 0)` MiB of the
-   sample it just took (the room counts reservations not yet used, which free no memory), and at
-   least one. With only the oldest hold or holds that are not victims left, the list is empty.
+   until their footprints sum to at least the **shortage**, `max(margin + reserve − headroom, 0)` MiB
+   of the sample it just took (the room counts reservations not yet used, which free no memory), and
+   at least one. The level's share (section 12.1) never enters the shortage: moving the level
+   changes only what admission keeps free and never stops a job. With only the oldest hold or holds that are not victims left, the list is empty.
 
    A red round may pass over its newest victim when that victim is **nearly finished**, without
    counting its footprint, and go on to the next one; a floor round passes over none.

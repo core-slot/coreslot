@@ -148,9 +148,10 @@ func killAll() {
 // that the room of a state directory is set by its configuration's reserve, not by the machine.
 const confHeadroomMiB = 1 << 17
 
-// roomConfig is the configuration whose reserve leaves roomMiB of room while no hold is live.
+// roomConfig is the configuration whose reserve, on top of the margin, leaves roomMiB of room while
+// no hold is live.
 func roomConfig(roomMiB int64) string {
-	return fmt.Sprintf("[memory]\nreserve = \"%dM\"\n", confHeadroomMiB-roomMiB)
+	return fmt.Sprintf("[memory]\nreserve = \"%dM\"\n", confHeadroomMiB-roomMiB-config.MarginMiB)
 }
 
 func TestMain(m *testing.M) {

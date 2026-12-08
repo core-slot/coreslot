@@ -180,6 +180,28 @@ fn restart_no_a_mark_and_observe_stop_nothing() {
     );
 }
 
+/// At level light, with the headroom above the floor (the margin, no extra) but below what
+/// admission keeps free, the lone run starts by the idle rule and its tick writes no shortage:
+/// the level's share never enters the watchdog's. Mutation: read `kept` for the shortage in the
+/// tick, and it is the share less the 512 MiB above the margin.
+#[test]
+fn the_shortage_ignores_the_level() {
+    use std::os::unix::fs::DirBuilderExt;
+    let s = Scratch::new("level");
+    let state = s.0.join("state");
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&state)
+        .unwrap();
+    std::fs::write(state.join("config.toml"), "[memory]\nlevel = \"light\"\n").unwrap();
+    s.readings(CALM);
+    let headroom = [("CORESLOT_TESTHOOK_HEADROOM_MIB", "1536")];
+    let a = s.start("A", &["--restart=no"], WAIT, &headroom);
+    s.ticked("A");
+    assert_eq!(s.store().read_watch().short.0, 0);
+    assert_eq!(a.finish(), 0, "{}", a.stderr());
+}
+
 /// A run started at a terminal, in its foreground group, starts its command in that group, which
 /// it never kills as a group: its hold is never a victim, whatever `--restart` says. Mutation: drop
 /// the own-group rule, and the hold is written a victim.
@@ -309,7 +331,7 @@ fn a_learned_run_follows_its_use_once_its_window_has_passed() {
         };
         assert!(store.append_run(&r).is_ok());
     }
-    let headroom = [("CORESLOT_TESTHOOK_HEADROOM_MIB", "7000")];
+    let headroom = [("CORESLOT_TESTHOOK_HEADROOM_MIB", "8024")];
     let r = s.start_learned("big", &["--restart=no"], WAIT, &headroom);
     until("a need below the one asked", || {
         s.hold_of("big")

@@ -71,7 +71,7 @@ pub struct SectionInfo {
 pub struct MemView {
     /// What the live holds reserve together.
     pub reserved: Mib,
-    /// `[memory] reserve`.
+    /// What admission keeps free: the margin, the level's share and the extra.
     pub reserve: Mib,
     pub total: Mib,
     /// `None`, and the two rooms with it, when the headroom cannot be read.
@@ -299,13 +299,14 @@ pub(crate) fn hold_view(
 /// The memory of a machine `m` with the live holds `live` at `now`, under the configuration `c`.
 pub(crate) fn mem_view(c: &Config, m: &Machine, live: &[LiveHold], now: WallNs) -> MemView {
     let (total, reserved) = (m.total, live.iter().map(|h| reserve(h, now, m.total)));
+    let kept = c.kept(total);
     MemView {
         reserved: reserved.fold(Mib(0), Mib::saturating_add),
-        reserve: c.reserve,
+        reserve: kept,
         total,
         headroom: m.headroom,
-        room: (m.headroom).map(|hr| room(hr, c.reserve, live, now, total)),
-        real_room: (m.headroom).map(|hr| room_of(hr, c.reserve, std::iter::empty())),
+        room: (m.headroom).map(|hr| room(hr, kept, live, now, total)),
+        real_room: (m.headroom).map(|hr| room_of(hr, kept, std::iter::empty())),
     }
 }
 
@@ -692,6 +693,37 @@ mod tests {
             assert_eq!((got.0.as_str(), got.1.as_str()), want, "{a} {b}");
         }
         assert_eq!(format_size(Mib(1536)), "1.5 GiB");
+    }
+
+    /// The level's share comes off the room and the container room alike, live hold or not, and
+    /// adds to the memory kept free. Mutation: `kept` without the share reddens the medium row.
+    #[test]
+    fn room_reads_the_share() {
+        let total = Mib(32768);
+        let m = Machine {
+            total,
+            headroom: Some(Mib(20000)),
+        };
+        let live = [hold(|b| b.need = Mib(3000))];
+        let view = |level| {
+            let c = Config {
+                level,
+                ..Config::default()
+            };
+            let v = mem_view(&c, &m, &live, NOW);
+            (v.room.unwrap(), v.real_room.unwrap(), v.reserve)
+        };
+        let max = view(config::Level::Max);
+        for level in [config::Level::Medium, config::Level::Light] {
+            let share = Config {
+                level,
+                ..Config::default()
+            }
+            .share(total);
+            let s = i64::try_from(share.0).unwrap();
+            let want = (max.0 - s, max.1 - s, max.2.saturating_add(share));
+            assert_eq!(view(level), want, "{level:?}");
+        }
     }
 
     // A run measures its hold while its command lives and its sample is at most 6 s old. Mutation:
