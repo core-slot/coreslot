@@ -4,7 +4,7 @@
 use std::collections::BTreeSet;
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
-use std::io::Read;
+use std::io::{ErrorKind, Read};
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd};
 use std::os::unix::fs::MetadataExt;
 use std::os::unix::process::CommandExt;
@@ -12,10 +12,12 @@ use std::process::Command;
 use std::time::{Duration, Instant};
 
 use coreslot_sys::signal::inherited;
+use coreslot_sys::spawn::capture as capture_output;
 use coreslot_sys::spawn::{
-    Child, Exit, Group, Search, SpawnError, SpawnSpec, Usage, shield_inherited_hold,
-    stdin_is_foreground_terminal,
+    Child, Exit, Group, Input, Output, Search, SpawnError, SpawnSpec, Usage, kill_group,
+    shield_inherited_hold, stdin_is_foreground_terminal,
 };
+use rustix::process::Pid;
 
 const MODE: &str = "CORESLOT_SYS_TEST_HELPER";
 const HARNESS: [&str; 5] = [
@@ -529,6 +531,165 @@ fn the_reap_reports_the_childs_cpu_time_and_peak_memory() {
     assert!(usage.user_ns > 100_000_000, "{usage:?}");
     assert!(usage.max_rss_kib >= Some(64 << 10), "{usage:?}");
     assert!(usage.max_rss_kib < Some(1 << 20), "not KiB: {usage:?}");
+}
+
+fn sh(script: &str) -> Vec<OsString> {
+    os(&["-c", script])
+}
+
+/// Whether `pid` is gone within 5 s: an orphan is reaped by the system once it ends.
+fn gone(pid: i32) -> bool {
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_secs(5) {
+        if rustix::process::test_kill_process(Pid::from_raw(pid).unwrap()).is_err() {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    false
+}
+
+fn scratch_file(name: &str) -> (std::path::PathBuf, File) {
+    let path = std::env::temp_dir().join(format!("coreslot-sys-{name}-{}", std::process::id()));
+    let file = File::create(&path).unwrap();
+    (path, file)
+}
+
+/// Bytes reach stdin while the output comes back, more than a pipe holds either way, and stderr
+/// and the exit come back too. Mutation: leave stdin's pipe blocking, and a write waits on `cat`,
+/// which waits on its full output.
+#[test]
+fn capture_feeds_stdin_and_returns_both_streams() {
+    let input: Vec<u8> = (0..=255u8).cycle().take(1 << 18).collect();
+    let script = sh("cat; echo done >&2; exit 3");
+    let (out, env) = (Output::Captured, system_env());
+    let deadline = Duration::from_secs(20);
+    let got = capture_output(
+        OsStr::new("/bin/sh"),
+        &script,
+        &env,
+        Input::Bytes(&input),
+        out,
+        deadline,
+        1 << 20,
+    );
+    let got = got.unwrap();
+    assert_eq!(got.exit, Exit::Code(3));
+    assert!(got.stdout == input, "{} bytes came back", got.stdout.len());
+    assert_eq!(got.stderr, b"done\n");
+}
+
+#[test]
+fn capture_writes_stdout_into_a_descriptor() {
+    let (path, file) = scratch_file("capture-fd");
+    let (script, env) = (sh("echo hi"), system_env());
+    let deadline = Duration::from_secs(20);
+    let got = capture_output(
+        OsStr::new("/bin/sh"),
+        &script,
+        &env,
+        Input::Null,
+        Output::Fd(file.as_fd()),
+        deadline,
+        64,
+    );
+    let got = got.unwrap();
+    assert_eq!((got.exit, got.stdout.len()), (Exit::Code(0), 0));
+    assert_eq!(std::fs::read(&path).unwrap(), b"hi\n");
+    std::fs::remove_file(&path).unwrap();
+}
+
+/// At the deadline the program's group is killed, its child with it. Mutation: kill the program
+/// alone, and its `sleep` lives on.
+#[test]
+fn a_capture_deadline_kills_the_program_and_its_child() {
+    let (path, file) = scratch_file("capture-deadline");
+    let (script, env) = (sh("sleep 30 & echo $!; wait"), system_env());
+    let deadline = Duration::from_secs(1);
+    let got = capture_output(
+        OsStr::new("/bin/sh"),
+        &script,
+        &env,
+        Input::Null,
+        Output::Fd(file.as_fd()),
+        deadline,
+        64,
+    );
+    assert_eq!(got.err().map(|e| e.kind()), Some(ErrorKind::TimedOut));
+    let pid = std::fs::read_to_string(&path)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    std::fs::remove_file(&path).unwrap();
+    assert!(gone(pid), "the sleep outlived the deadline");
+}
+
+/// A captured stdout past the cap ends the program at once; stderr keeps its first `cap` bytes.
+/// Mutation: no cap on stdout, and `yes` runs to the deadline.
+#[test]
+fn the_capture_cap_stops_reading() {
+    let (env, deadline, start) = (system_env(), Duration::from_secs(30), Instant::now());
+    let got = capture_output(
+        OsStr::new("yes"),
+        &[],
+        &env,
+        Input::Null,
+        Output::Captured,
+        deadline,
+        4096,
+    );
+    assert_eq!(got.err().map(|e| e.kind()), Some(ErrorKind::FileTooLarge));
+    assert!(start.elapsed() < Duration::from_secs(20));
+    let script = sh("head -c 100000 /dev/zero >&2");
+    let got = capture_output(
+        OsStr::new("/bin/sh"),
+        &script,
+        &env,
+        Input::Null,
+        Output::Captured,
+        deadline,
+        100,
+    );
+    let got = got.unwrap();
+    assert_eq!((got.exit, got.stderr.len()), (Exit::Code(0), 100));
+}
+
+/// A group whose leader has exited is still ended by its number, and one that is gone gives
+/// false. Mutation: take ESRCH for sent, and the second call is true.
+#[test]
+fn kill_group_ends_a_group_whose_leader_has_exited() {
+    let (script, env) = (sh("sleep 30 >/dev/null 2>&1 & echo $$ $!"), system_env());
+    let deadline = Duration::from_secs(20);
+    let got = capture_output(
+        OsStr::new("/bin/sh"),
+        &script,
+        &env,
+        Input::Null,
+        Output::Captured,
+        deadline,
+        64,
+    );
+    let text = String::from_utf8(got.unwrap().stdout).unwrap();
+    let (pgid, sleep) = text.trim().split_once(' ').unwrap();
+    let (pgid, sleep) = (pgid.parse().unwrap(), sleep.parse().unwrap());
+    assert!(kill_group(pgid, libc::SIGKILL).unwrap());
+    assert!(gone(sleep), "the group's sleep lives on");
+    assert!(!kill_group(pgid, libc::SIGKILL).unwrap());
+}
+
+/// A child spawned in a session of its own leads it, and its group. Mutation: start it as
+/// `Group::Own`, and its session is the caller's.
+#[test]
+fn a_child_in_a_session_of_its_own_leads_it() {
+    let (args, env) = (os(&["10"]), system_env());
+    let mut spec = spec("sleep", &args, &env, &[]);
+    spec.group = Group::Session;
+    let child = Child::spawn(&spec).unwrap();
+    let pid = Pid::from_raw(child.pid()).unwrap();
+    assert_eq!(rustix::process::getsid(Some(pid)).unwrap(), pid);
+    assert!(child.signal_group(libc::SIGKILL).unwrap());
+    assert_eq!(wait(&child), Exit::Signal(libc::SIGKILL));
 }
 
 #[cfg(feature = "testhooks")]

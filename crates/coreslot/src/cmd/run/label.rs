@@ -2,17 +2,12 @@
 //! in, such as `go test@proj`.
 
 use std::ffi::{OsStr, OsString};
-use std::fs::File;
-use std::io::ErrorKind::{Interrupted, TimedOut, WouldBlock};
-use std::io::Read;
-use std::os::fd::AsFd;
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::net::UnixStream;
 use std::path::{Component, Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use coreslot_core::spec::Label;
-use coreslot_sys::spawn::{Child, Exit, Group, Search, SpawnSpec};
+use coreslot_sys::spawn::{Exit, Input, Output, capture};
 
 /// How many words a shape has at most, the program's included.
 const SHAPE_WORDS: usize = 3;
@@ -28,13 +23,8 @@ const LAUNCHERS: [&[u8]; 7] = [
 ];
 /// The longest `git` may take: a hung one costs the run at most this.
 const GIT_DEADLINE: Duration = Duration::from_secs(2);
-/// The longest one read of git's output waits before the deadline is looked at again.
-const READ_WAIT: Duration = Duration::from_millis(50);
-/// How often the exit of a git that has closed its output is looked for.
-const POLL: Duration = Duration::from_millis(2);
 /// More than any path git prints.
 const GIT_MAX: usize = 64 << 10;
-const SIGKILL: i32 = 9;
 
 /// The label of a run of `argv` in the working directory: its shape, then `@` and the
 /// repository's name when there is one; empty when that is no valid label.
@@ -132,45 +122,21 @@ fn repo_name(dir: &Path, common: &[u8]) -> Option<Vec<u8>> {
 /// cannot be run, fails, or has not ended within `GIT_DEADLINE`, when it is killed. A `git` found
 /// through a relative or empty `PATH` entry is not run.
 fn git_common_dir() -> Option<Vec<u8>> {
-    let deadline = Instant::now() + GIT_DEADLINE;
-    let (mut out, theirs) = UnixStream::pair().ok()?;
-    out.set_read_timeout(Some(READ_WAIT)).ok()?;
-    let null = File::options().read(true).write(true).open("/dev/null");
-    let null = null.ok()?;
     let env: Vec<(OsString, OsString)> = std::env::vars_os().collect();
-    let child = Child::spawn(&SpawnSpec {
-        program: OsStr::new("git"),
-        args: &["rev-parse".into(), "--git-common-dir".into()],
-        env: &env,
-        pass: &[(0, null.as_fd()), (1, theirs.as_fd()), (2, null.as_fd())],
-        group: Group::Own,
-        close_others: true,
-        search: Search::NoRelativeEntries,
-    });
-    drop(theirs);
-    let child = child.ok()?;
-    let (mut text, mut buf, mut open) = (Vec::new(), [0u8; 4096], true);
-    let exit = loop {
-        if Instant::now() >= deadline || text.len() > GIT_MAX {
-            let _ = child.signal_group(SIGKILL);
-            let _ = child.try_reap();
-            return None;
-        }
-        if !open {
-            match child.try_reap().ok()? {
-                Some((exit, _)) => break exit,
-                None => std::thread::sleep(POLL),
-            }
-            continue;
-        }
-        match out.read(&mut buf) {
-            Ok(0) => open = false,
-            Ok(n) => text.extend_from_slice(buf.get(..n).unwrap_or_default()),
-            Err(e) if matches!(e.kind(), WouldBlock | TimedOut | Interrupted) => {}
-            Err(_) => open = false,
-        }
-    };
-    (exit == Exit::Code(0)).then_some(text)
+    let args = ["rev-parse".into(), "--git-common-dir".into()];
+    let (input, output) = (Input::Null, Output::Captured);
+    let git = capture(
+        OsStr::new("git"),
+        &args,
+        &env,
+        input,
+        output,
+        GIT_DEADLINE,
+        GIT_MAX,
+    );
+    git.ok()
+        .filter(|git| git.exit == Exit::Code(0))
+        .map(|git| git.stdout)
 }
 
 #[cfg(test)]

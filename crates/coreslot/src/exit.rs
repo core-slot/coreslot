@@ -5,7 +5,8 @@ use std::process::ExitCode;
 
 /// How an invocation ends; `code` gives each one's number. `Degraded` is `status` and `doctor`
 /// saying that runs fail open, `DoctorProblem` is `doctor`, `stats` or `report` finding a problem,
-/// `Child` the command's own exit code and `ChildSignal` the signal that killed it.
+/// `Child` the command's own exit code and `ChildSignal` the signal that killed it. `Unavailable`
+/// is a run lost with the machine it was sent to, which coreslot never runs again.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ExitStatus {
     Ok,
@@ -16,6 +17,9 @@ pub enum ExitStatus {
     DoctorProblem,
     NotExecutable,
     NotFound,
+    // No run is sent to another machine yet.
+    #[allow(dead_code)]
+    Unavailable,
     Child(i32),
     ChildSignal(i32),
 }
@@ -31,6 +35,7 @@ impl ExitStatus {
             ExitStatus::DoctorProblem => 1,
             ExitStatus::Degraded => 3,
             ExitStatus::Usage => 64,
+            ExitStatus::Unavailable => 69,
             ExitStatus::Internal => 70,
             ExitStatus::Refusal => 75,
             ExitStatus::NotExecutable => 126,
@@ -151,6 +156,7 @@ pub mod tests {
         assert_eq!(statuses.map(ExitStatus::code), [127, 255, 70, 70]);
         let statuses = [ChildSignal(9), ChildSignal(0), ChildSignal(128)];
         assert_eq!(statuses.map(ExitStatus::code), [137, 70, 70]);
+        assert_eq!(Unavailable.code(), 69);
     }
 
     /// Lines reach their stream; a closed pipe on stdout ends the command quietly, another
