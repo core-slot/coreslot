@@ -8,6 +8,13 @@ current and the CLI surface.
 
 ## Unreleased
 
+## v0.16.0 (2026-12-08)
+
+A memory level. `coreslot memory` sets how much memory admission keeps free on this machine: the default, `max`,
+keeps what 0.15 kept, while `medium` and `light` also leave 10 % or 25 % of the machine's memory to everything else.
+**Upgrading from 0.15:** a watchdog mode set with `coreslot watch` is no longer read, so set it again after the
+upgrade; a `[memory] reserve` in the configuration now adds to the 1 GiB margin instead of replacing it.
+
 ### Added
 
 - `coreslot memory max|medium|light`, with `--reserve SIZE`, sets how much memory admission keeps free on this
@@ -24,7 +31,6 @@ current and the CLI surface.
 - The state directory's `watch-mode` file is replaced by `settings`, which holds the watchdog mode and the memory
   setting. A mode set with `coreslot watch` before is no longer read and must be set again; `doctor --reset` removes
   the old file.
-
 - The Claude Code plugin is installed from a release tag instead of whatever `main` holds: the marketplace
   entry names the tag, and each release moves it. The plugin's manifest no longer sets `version`, so Claude Code
   takes the tag's commit as the version and an update reaches existing installs when the tag moves.
