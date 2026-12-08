@@ -94,18 +94,24 @@ pub fn shield_inherited_hold() -> Option<OwnedFd> {
     if std::env::var_os("CORESLOT_HOLD").is_none_or(|v| v.is_empty()) {
         return None;
     }
+    take_inherited(HOLD_FD)
+}
+
+/// Makes the inherited descriptor `fd` close-on-exec and returns it; none when it is not open or
+/// already close-on-exec, which was not inherited and is not taken.
+pub fn take_inherited(fd: RawFd) -> Option<OwnedFd> {
     // SAFETY: F_GETFD on a plain number only reads its flags, or fails when it is not open.
-    let flags = unsafe { libc::fcntl(HOLD_FD, libc::F_GETFD) };
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
     if flags < 0 || flags & libc::FD_CLOEXEC != 0 {
         return None;
     }
     // SAFETY: F_SETFD sets the flags of the open descriptor read above.
-    if unsafe { libc::fcntl(HOLD_FD, libc::F_SETFD, flags | libc::FD_CLOEXEC) } < 0 {
+    if unsafe { libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC) } < 0 {
         return None;
     }
-    // SAFETY: 3 is open and was not close-on-exec, so it came through exec and nothing in this
+    // SAFETY: `fd` is open and was not close-on-exec, so it came through exec and nothing in this
     // process owns it.
-    Some(unsafe { OwnedFd::from_raw_fd(HOLD_FD) })
+    Some(unsafe { OwnedFd::from_raw_fd(fd) })
 }
 
 /// Whether standard input is a terminal whose foreground group is this process's group: the

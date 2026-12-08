@@ -3,6 +3,7 @@
 //! third stop. One `--timeout` bounds all the waits together.
 
 use std::ffi::OsString;
+use std::time::Duration;
 
 use coreslot_core::engine::Engine;
 use coreslot_core::engine::errors::{Open, Refusal, Stopped};
@@ -21,6 +22,7 @@ use super::request::{Asked, NeedSource};
 use super::signals::SIGINT;
 use super::tick::Shared;
 use super::wait::{self, Around, Waited, after};
+use super::{Await, or_dash};
 use crate::cli::{OnTimeout, RunOpts};
 use crate::exit::{ExitStatus, Io};
 use crate::support::{self, RealClock, command_text};
@@ -34,18 +36,21 @@ outside coreslot (close something)";
 /// the run's status; `miss` says why an inherited `CORESLOT_HOLD` did not make it a pass-through.
 /// A restart waits as any request does, under the restart's conditions, its need at least the
 /// peak its stopped command reached; it gives up after the third stop, and a `--no-wait` run does
-/// not come back, since a restart waits for calm.
+/// not come back, since a restart waits for calm. Under `--await` the first wait reports to
+/// `awaiting`, and the start line it reads sets the directory, `TMPDIR` and the `--timeout` end.
 pub fn queued(
     io: &mut Io,
     launch: &mut Launch<'_>,
     engine: &Engine,
-    (asked, miss): (&Asked, Option<NestedMiss>),
+    (asked, miss, mut awaiting): (&Asked, Option<NestedMiss>, Option<Await>),
     opts: &RunOpts,
     env: &[(OsString, OsString)],
 ) -> ExitStatus {
     let on = engine.config().is_ok_and(|c| c.telemetry);
     let mut rec = Record::new(engine.store(), &asked.request.label, on);
-    let end = opts.timeout.map(|t| after(RealClock.now().mono, t));
+    let mut end = opts.timeout.map(|t| after(RealClock.now().mono, t));
+    // `_lock`, the `--lock` taken at the first admission, is kept until the run exits.
+    let (mut env, mut _lock) = (env.to_vec(), None);
     let (mut req, mut source) = (asked.request.clone(), source_name(asked.source));
     let (mut reasons, mut floor, mut least) = (Vec::new(), false, Mib(0));
     let cmd = command_text(&opts.argv);
@@ -60,6 +65,7 @@ pub fn queued(
             opts,
             tick,
             miss,
+            awaiting: awaiting.as_mut(),
         };
         let waited = wait::wait(engine, (&req, end), opts, &mut launch.events, io, &mut own);
         let grant = match waited {
@@ -70,9 +76,25 @@ pub fn queued(
                     why: why.clone(),
                     floor,
                 });
-                return not_granted(io, launch, (engine, &mut rec), (&req, opts, env), w, stop);
+                return not_granted(io, launch, (engine, &mut rec), (&req, opts, &env), w, stop);
             }
         };
+        if reasons.is_empty() {
+            let start = super::ready(io, launch, (opts, &req, &grant), awaiting.take());
+            let (lock, line) = match start {
+                Ok(started) => started,
+                Err(status) => {
+                    let _ = grant.release();
+                    return status;
+                }
+            };
+            _lock = lock;
+            if let Some(line) = line {
+                env.push(("TMPDIR".into(), line.tmpdir.into()));
+                let now = RealClock.now().mono;
+                end = line.timeout_s.map(|s| after(now, Duration::from_secs(s)));
+            }
+        }
         rec.admitted(engine, &grant, &req);
         let (first, name) = (grant.arrival_ns, grant.name.clone());
         let stops = reasons.len();
@@ -80,7 +102,7 @@ pub fn queued(
             io,
             launch,
             (engine, grant),
-            env,
+            &env,
             (opts, asked),
             (&mut rec, stops),
         );
@@ -160,6 +182,7 @@ fn not_granted(
                 let why = Outside::TimedOut(timeout);
                 return failopen::run_outside(io, launch, why, (Some(engine), Some(rec)), req, env);
             }
+            launch.why = Some("timeout");
             Refusal::Timeout(timeout, stop)
         }
         Waited::Refused(Refusal::Strict(e)) => {
@@ -174,6 +197,7 @@ fn not_granted(
             return super::failed(io, launch, opts, e, (Some(engine), Some(rec)), req, env);
         }
         Waited::Refused(r) => {
+            launch.why = Some(super::refusal_name(&r));
             match r {
                 Refusal::Cancelled => rec.wait_end(Event::Cancelled, fields),
                 Refusal::NotAdmittedAtOnce { .. } => {
@@ -197,6 +221,8 @@ struct Steps<'r, 'e> {
     /// A restart's part in the shared tick.
     tick: Option<Shared<'e>>,
     miss: Option<NestedMiss>,
+    /// Under `--await`, until the first start.
+    awaiting: Option<&'r mut Await>,
 }
 
 impl Around for Steps<'_, '_> {
@@ -220,6 +246,12 @@ impl Around for Steps<'_, '_> {
 
     fn line(&mut self, w: &Waiting, snap: Option<&Snapshot>) {
         self.rec.waiting(self.req, w, snap);
+        if let Some(a) = &mut self.awaiting {
+            a.say(&format!(
+                "wait {}",
+                or_dash(w.expected.map(|e| e.as_secs()))
+            ));
+        }
     }
 }
 

@@ -93,6 +93,11 @@ impl Io {
         }
     }
 
+    /// Sends what `err` prints to `w`, and returns where it went until now.
+    pub fn swap_err(&mut self, w: Box<dyn Write>) -> Box<dyn Write> {
+        std::mem::replace(&mut self.stderr, w)
+    }
+
     /// Prints `text` and a newline on stderr. A failure has nowhere left to be said: it ends the
     /// command as `out` would, quietly.
     pub fn err(&mut self, text: &str) -> Result<(), ExitStatus> {

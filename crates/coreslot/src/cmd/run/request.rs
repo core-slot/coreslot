@@ -8,7 +8,7 @@ use coreslot_core::engine::Engine;
 use coreslot_core::memsample;
 use coreslot_core::needs::{self, Entry};
 use coreslot_core::runstats::{self, LabelStats};
-use coreslot_core::spec::{Label, Mib, Request, Untrusted, cold_start_mib, format_mib};
+use coreslot_core::spec::{Label, Mib, Request, Untrusted, WallNs, cold_start_mib, format_mib};
 use coreslot_core::store::Store;
 use coreslot_core::wire::escape::escape_human;
 use coreslot_sys::spawn::stdin_is_foreground_terminal;
@@ -16,6 +16,7 @@ use coreslot_sys::spawn::stdin_is_foreground_terminal;
 use super::label;
 use crate::cli::{RUN_HELP, RunOpts, UsageError};
 use crate::exit::Io;
+use crate::support::RealClock;
 
 /// Where a run's need came from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -54,9 +55,9 @@ When unsure, --restart=no.";
 /// The request of the run `opts`: its label (`--label`, else the automatic one), its need
 /// (`--mem`, else the needs file's `mem` for the label, else what the label's last counted runs
 /// in `store` needed, else 1 MiB for a container client, else the machine's cold start) and the
-/// label's typical run time. It writes nothing: `paths` and `store` are `None` where the state
-/// directory cannot be located or read. A needs file that cannot be read, or a label entry that
-/// does not parse, is one notice and no entry.
+/// label's typical run time; with `--age`, its arrival that long ago. It writes nothing: `paths`
+/// and `store` are `None` where the state directory cannot be located or read. A needs file that
+/// cannot be read, or a label entry that does not parse, is one notice and no entry.
 pub fn request(opts: &RunOpts, paths: Option<&Paths>, store: Option<&Store>, io: &mut Io) -> Asked {
     let label = opts
         .label
@@ -82,7 +83,10 @@ pub fn request(opts: &RunOpts, paths: Option<&Paths>, store: Option<&Store>, io:
         need,
         label,
         restart: false,
-        arrival: None,
+        arrival: opts.age.map(|age| {
+            let age = i64::try_from(age.as_nanos()).unwrap_or(i64::MAX);
+            WallNs(RealClock.now().wall.0.saturating_sub(age))
+        }),
         real_memory: container && !matches!(source, NeedSource::Flag | NeedSource::Pin),
         typical_s,
     };
