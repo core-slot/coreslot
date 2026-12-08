@@ -1,13 +1,14 @@
 //! The command line: the commands, the options each one keeps, and their usage texts.
 
 use std::ffi::{OsStr, OsString};
+use std::path::PathBuf;
 use std::time::Duration;
 
 use coreslot_core::config::Level;
 use coreslot_core::engine::cancel::TicketRef;
 use coreslot_core::engine::order::Place;
 use coreslot_core::spec::{
-    HoldName, Label, LabelError, MAX_LABEL_BYTES, Mib, TicketId, Untrusted, parse_digits,
+    HoldName, Label, LabelError, MAX_LABEL_BYTES, Mib, PoolName, TicketId, Untrusted, parse_digits,
     parse_size,
 };
 use coreslot_core::wire::escape::escape_human;
@@ -48,8 +49,29 @@ pub struct RunOpts {
     pub on_timeout: OnTimeout,
     pub no_wait: bool,
     pub strict: bool,
+    pub place: Where,
+    /// The hidden options of a run another machine of the pool offered here: the machine it came
+    /// from, how long ago it arrived there, the pipes at 3 and 4 it reports on and starts by, and
+    /// the directory its `pgid` and `verdict` go to.
+    pub from: Option<PoolName>,
+    /// Valid alone too: a run that arrived this long ago.
+    pub age: Option<Duration>,
+    pub awaits: bool,
+    pub run_dir: Option<PathBuf>,
+    /// Valid alone: a lock file taken without waiting once the run is admitted.
+    pub lock: Option<PathBuf>,
     /// The command and its arguments, as given.
     pub argv: Vec<OsString>,
+}
+
+/// `--where`: whether this run may go to another machine of the pool.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum Where {
+    /// As its label says.
+    #[default]
+    Default,
+    Local,
+    Auto,
 }
 
 /// What a run does when its `--timeout` passes.
@@ -164,12 +186,14 @@ commands:
 
 const RUN_USAGE: &str =
     "usage: coreslot run --restart=yes|no [--mem SIZE] [--label L] [--timeout D]
-       [--on-timeout run|fail] [--no-wait] [--strict] -- COMMAND...";
+       [--on-timeout run|fail] [--no-wait] [--strict] [--where local|auto]
+       -- COMMAND...";
 
 /// What `run --help` prints: the synopsis, then each option with its default.
 pub const RUN_HELP: &str =
     "usage: coreslot run --restart=yes|no [--mem SIZE] [--label L] [--timeout D]
-       [--on-timeout run|fail] [--no-wait] [--strict] -- COMMAND...
+       [--on-timeout run|fail] [--no-wait] [--strict] [--where local|auto]
+       -- COMMAND...
 
 Runs COMMAND once the budget grants it the memory it needs.
 
@@ -200,7 +224,10 @@ Runs COMMAND once the budget grants it the memory it needs.
                         budget (default fail)
   --no-wait             refuse unless the request is admitted at once
   --strict              refuse instead of running unbudgeted when the state directory or the
-                        configuration cannot be used";
+                        configuration cannot be used
+  --where local|auto    local keeps the run on this machine whatever its label's where in
+                        needs.toml says; auto lets it go to any machine of the pool (default
+                        the label's where)";
 
 const STATUS_USAGE: &str = "usage: coreslot status [--json] [--docker]
 
@@ -276,6 +303,9 @@ Prints the version and the protocol formats this coreslot implements.";
 /// What `--timeout` wants, and what `--mem` wants.
 const NEVER: &str = "want a duration of 0 or more (0 means no limit)";
 const MEM: &str = "want a size of more than 0, such as 3G or 768M";
+/// What `--from` wants.
+const NAME: &str = "want a pool name: a-z, 0-9, '.' and '-', starting with a letter or digit, \
+at most 63 bytes";
 
 /// The longest `report --days`, so that the window's start stays a valid time.
 const MAX_REPORT_DAYS: u32 = 36500;
@@ -306,11 +336,18 @@ fn command(a: &mut Args) -> Result<Command, Stop> {
     let bad_stop = "stop takes one hold id (the id coreslot status shows on a hold's line)";
     Ok(match name.to_str().unwrap_or_default() {
         "run" => {
-            let spec = "restart= mem= label= timeout= on-timeout= no-wait strict";
+            let spec = "restart= mem= label= timeout= on-timeout= no-wait strict where= from= \
+                        age= await run-dir= lock=";
             let g = a.given(RUN_USAGE, spec, true)?;
             if g.operands.is_empty() {
                 return Err(a.fail("no command given"));
             }
+            let from = a.convert(&g, "from", |v| PoolName::new(v.to_str()?), NAME)?;
+            if from.is_none() && (g.flag("await") || g.flag("run-dir")) {
+                return Err(a.fail("--await and --run-dir are only for a run with --from"));
+            }
+            let abs = |v: &OsStr| Some(PathBuf::from(v)).filter(|p| p.is_absolute());
+            let ms = |v: &OsStr| parse_digits(v.as_encoded_bytes()).map(u64::from);
             Command::Run(RunOpts {
                 restart: a.convert(&g, "restart", yes_no, "want yes or no")?,
                 mem: a.convert(&g, "mem", size, MEM)?,
@@ -323,6 +360,16 @@ fn command(a: &mut Args) -> Result<Command, Stop> {
                     .unwrap_or_default(),
                 no_wait: g.flag("no-wait"),
                 strict: g.flag("strict"),
+                place: a
+                    .convert(&g, "where", place, "want local or auto")?
+                    .unwrap_or_default(),
+                from,
+                age: a
+                    .convert(&g, "age", ms, "want milliseconds, 0 or more")?
+                    .map(Duration::from_millis),
+                awaits: g.flag("await"),
+                run_dir: a.convert(&g, "run-dir", abs, "want an absolute path")?,
+                lock: a.convert(&g, "lock", abs, "want an absolute path")?,
                 argv: g.operands,
             })
         }
@@ -601,6 +648,14 @@ fn yes_no(v: &OsStr) -> Option<bool> {
     }
 }
 
+fn place(v: &OsStr) -> Option<Where> {
+    match v.as_encoded_bytes() {
+        b"local" => Some(Where::Local),
+        b"auto" => Some(Where::Auto),
+        _ => None,
+    }
+}
+
 fn on_timeout(v: &OsStr) -> Option<OnTimeout> {
     match v.as_encoded_bytes() {
         b"run" => Some(OnTimeout::Run),
@@ -680,6 +735,7 @@ pub mod tests {
             w.replace('@', ID)
                 .replace('%', HOLD)
                 .replace("ESC", "\x1b")
+                .replace("SPACE", " ")
                 .into()
         };
         parse(line.split(' ').filter(|w| !w.is_empty()).map(word))
@@ -732,7 +788,8 @@ pub mod tests {
 
     /// Each kept option; a run's options ending at its command's first word, whatever follows;
     /// an option after a command's operand (`trim <id> --to SIZE`); `--` before an id; helps.
-    /// Mutation: keep reading a run's options after its first word, and the `make` row reddens.
+    /// Mutation: keep reading a run's options after its first word, and the `make` row reddens;
+    /// require `--from` for `--age`, and the `--age` rows refuse.
     #[test]
     fn commands() {
         for (line, want) in cases(COMMANDS) {
@@ -750,10 +807,14 @@ pub mod tests {
     }
 
     const COMMANDS: &str = r#"
-        run --restart=yes --mem 3G --label=a_b --timeout 1h30m --on-timeout run --no-wait --strict -- make -j8 => RunOpts { restart: Some(true), mem: Some(Mib(3072)), label: Some(Label([97, 95, 98])), timeout: Some(5400s), on_timeout: Run, no_wait: true, strict: true, argv: ["make", "-j8"] }
-        run --restart no --label= --timeout=0 --on-timeout=fail true => RunOpts { restart: Some(false), mem: None, label: None, timeout: None, on_timeout: Fail, no_wait: false, strict: false, argv: ["true"] }
-        run --restart=yes --restart=no --mem 1G make --mem 2G -- --json => RunOpts { restart: Some(false), mem: Some(Mib(1024)), label: None, timeout: None, on_timeout: Fail, no_wait: false, strict: false, argv: ["make", "--mem", "2G", "--", "--json"] }
-        run -- --strict => RunOpts { restart: None, mem: None, label: None, timeout: None, on_timeout: Fail, no_wait: false, strict: false, argv: ["--strict"] }
+        run --restart=yes --mem 3G --label=a_b --timeout 1h30m --on-timeout run --no-wait --strict -- make -j8 => RunOpts { restart: Some(true), mem: Some(Mib(3072)), label: Some(Label([97, 95, 98])), timeout: Some(5400s), on_timeout: Run, no_wait: true, strict: true, place: Default, from: None, age: None, awaits: false, run_dir: None, lock: None, argv: ["make", "-j8"] }
+        run --restart no --label= --timeout=0 --on-timeout=fail true => RunOpts { restart: Some(false), mem: None, label: None, timeout: None, on_timeout: Fail, no_wait: false, strict: false, place: Default, from: None, age: None, awaits: false, run_dir: None, lock: None, argv: ["true"] }
+        run --restart=yes --restart=no --mem 1G make --mem 2G -- --json => RunOpts { restart: Some(false), mem: Some(Mib(1024)), label: None, timeout: None, on_timeout: Fail, no_wait: false, strict: false, place: Default, from: None, age: None, awaits: false, run_dir: None, lock: None, argv: ["make", "--mem", "2G", "--", "--json"] }
+        run -- --strict => RunOpts { restart: None, mem: None, label: None, timeout: None, on_timeout: Fail, no_wait: false, strict: false, place: Default, from: None, age: None, awaits: false, run_dir: None, lock: None, argv: ["--strict"] }
+        run --where local --from alpha --age 5000 --await --run-dir /r --lock /l -- true => RunOpts { restart: None, mem: None, label: None, timeout: None, on_timeout: Fail, no_wait: false, strict: false, place: Local, from: Some(PoolName("alpha")), age: Some(5s), awaits: true, run_dir: Some("/r"), lock: Some("/l"), argv: ["true"] }
+        run --where=auto --from examplemac true => RunOpts { restart: None, mem: None, label: None, timeout: None, on_timeout: Fail, no_wait: false, strict: false, place: Auto, from: Some(PoolName("examplemac")), age: None, awaits: false, run_dir: None, lock: None, argv: ["true"] }
+        run --age 5000 -- true => RunOpts { restart: None, mem: None, label: None, timeout: None, on_timeout: Fail, no_wait: false, strict: false, place: Default, from: None, age: Some(5s), awaits: false, run_dir: None, lock: None, argv: ["true"] }
+        run --age 5000 --lock /x -- true => RunOpts { restart: None, mem: None, label: None, timeout: None, on_timeout: Fail, no_wait: false, strict: false, place: Default, from: None, age: Some(5s), awaits: false, run_dir: None, lock: Some("/x"), argv: ["true"] }
         status --json --docker => StatusOpts { json: true, docker: true }
         cancel -- @ => cancel @
         cancel --label b => cancel label=b
@@ -791,11 +852,15 @@ pub mod tests {
 
     /// What is refused, and the message. Every option the rewrite removed is refused like any
     /// unknown one, as are one-dash long options and Go's spellings of booleans and integers.
-    /// Mutation: accept `--refusal-code N` in run, and its row reddens.
+    /// Mutation: accept `--refusal-code N` in run, and its row reddens; let a pool name start with
+    /// `-` or `.`, and their rows parse.
     #[test]
     fn refusals() {
         let long = format!("run --label {} true", "x".repeat(129));
-        let table = format!("{REFUSALS}\n{long} => label is 129 bytes, at most 128");
+        let name = "x".repeat(64);
+        let table = format!(
+            "{REFUSALS}\n{long} => label is 129 bytes, at most 128\nrun --from {name} true => --from {name}: {NAME}"
+        );
         for (line, want) in cases(&table) {
             let Err(e) = p(line) else {
                 panic!("{line} parsed")
@@ -826,6 +891,17 @@ pub mod tests {
         run --restart=maybe true => --restart maybe: want yes or no
         run --on-timeout x true => --on-timeout x: want run or fail
         run --timeout -1s -- true => --timeout -1s: want a duration of 0 or more (0 means no limit)
+        run --where remote true => --where remote: want local or auto
+        run --await -- true => --await and --run-dir are only for a run with --from
+        run --run-dir /r -- true => --await and --run-dir are only for a run with --from
+        run --lock x -- true => --lock x: want an absolute path
+        run --age 5s -- true => --age 5s: want milliseconds, 0 or more
+        run --from= true => --from : want a pool name: a-z, 0-9, '.' and '-', starting with a letter or digit, at most 63 bytes
+        run --from ../x true => --from ../x: want a pool name: a-z, 0-9, '.' and '-', starting with a letter or digit, at most 63 bytes
+        run --from .x true => --from .x: want a pool name: a-z, 0-9, '.' and '-', starting with a letter or digit, at most 63 bytes
+        run --from=-x true => --from -x: want a pool name: a-z, 0-9, '.' and '-', starting with a letter or digit, at most 63 bytes
+        run --from Alpha true => --from Alpha: want a pool name: a-z, 0-9, '.' and '-', starting with a letter or digit, at most 63 bytes
+        run --from aSPACEb true => --from a b: want a pool name: a-z, 0-9, '.' and '-', starting with a letter or digit, at most 63 bytes
         cancel => cancel takes a ticket id or --label
         cancel @ --label b => cancel takes a ticket id or --label
         start @ @ => start takes a ticket id
