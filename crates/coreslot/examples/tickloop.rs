@@ -162,7 +162,7 @@ fn supervise(
             Some(Event::Signal(sig)) => {
                 child.signal(sig).map_err(io("relay"))?;
             }
-            Some(Event::ChildExited) | None => {}
+            Some(Event::ChildExited | Event::Readable(_)) | None => {}
         }
         if let Some((exit, _)) = child.try_reap().map_err(io("reap"))? {
             return Ok((exit, rewrites));

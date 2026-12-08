@@ -130,7 +130,8 @@ pub fn supervise(
             Ok(Some(Event::Timer)) => tick(child),
             // The exit is reported once; a reap that does not find it yet looks again.
             Ok(Some(Event::ChildExited)) => watched = false,
-            Ok(None) => {}
+            // A run watches no descriptor.
+            Ok(None | Some(Event::Readable(_))) => {}
             Err(_) => std::thread::sleep(POLL),
         }
     }
