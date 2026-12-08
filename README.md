@@ -247,7 +247,9 @@ archive, clear the attribute once with `xattr -d com.apple.quarantine ./coreslot
 `coreslot version` prints the version and the protocol format it implements (8). **Upgrading from
 0.14.0 or earlier:** 0.15 does not use an older state directory; its runs start unbudgeted with a
 notice until `coreslot doctor --reset`, which keeps the run log, so no command learns its memory
-need again. Do not run 0.14 and 0.15 on one machine. From 0.15.0 to 0.15.1 nothing is needed. To
+need again. Do not run 0.14 and 0.15 on one machine. **From 0.15 to 0.16:** set again a watchdog
+mode set with `coreslot watch`, and note that a configured `[memory] reserve` now adds to a 1 GiB
+margin instead of replacing it. To
 uninstall, remove the binary, the state directory and `~/.config/coreslot/`, and `~/.coreslot-fw/`
 if an earlier release left it.
 
