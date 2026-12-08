@@ -25,8 +25,9 @@ use support::{BOUND, Run, Scratch, until};
 
 /// A command that waits for the file named by its first argument, at most 60 s.
 const WAIT: &str = "i=0; while [ ! -e \"$0\" ] && [ $i -lt 600 ]; do sleep 0.1; i=$((i+1)); done";
-/// A room of 1000 MiB beside the reserve of a headroom of 4096 MiB, and telemetry on.
-const CONFIG: &str = "[memory]\nreserve = \"3096M\"\n[telemetry]\nenabled = true\n";
+/// A room of 1000 MiB in a headroom of 4096 MiB, an extra of 2072 MiB beside the 1 GiB margin,
+/// and telemetry on.
+const CONFIG: &str = "[memory]\nreserve = \"2072M\"\n[telemetry]\nenabled = true\n";
 /// The ask after a floor stop.
 const ASK: &str = "the whole machine ran out of memory (swap nearly full); free memory outside coreslot (close something)\n";
 /// A restart that needs no calm, and stop rounds with no pause between them.
@@ -398,7 +399,7 @@ fn a_waiting_run_reads_the_holds_only_for_its_line() {
     for on in [true, false] {
         let s = scratch(if on { "steps-on" } else { "steps-off" });
         if !on {
-            let cfg = "[memory]\nreserve = \"3096M\"\n";
+            let cfg = "[memory]\nreserve = \"2072M\"\n";
             std::fs::write(s.state().join("config.toml"), cfg).unwrap();
         }
         let st = s.store();

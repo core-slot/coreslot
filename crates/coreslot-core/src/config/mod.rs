@@ -11,7 +11,7 @@
 pub mod file;
 pub mod paths;
 
-pub use file::{Config, Machine, Mode, machine, read};
+pub use file::{Config, Level, Machine, Mode, Settings, machine, read};
 pub use paths::{Paths, paths};
 
 #[cfg(test)]

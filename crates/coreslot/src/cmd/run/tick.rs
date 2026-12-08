@@ -152,7 +152,7 @@ impl<'a> Tick<'a> {
         body.typical_cpu_s = runstats::typical_cpu_s(a.stats).unwrap_or(0.0);
         body.container = program.is_some_and(container_program);
         let bound = config::machine().ok().zip(a.engine.config().ok());
-        let bound = bound.map_or(Mib(0), |(m, c)| m.total.saturating_sub(c.reserve));
+        let bound = bound.map_or(Mib(0), |(m, c)| m.total.saturating_sub(c.kept(m.total)));
         let uses = runstats::follows_use(a.stats);
         let follows = follows(a.pinned, uses, a.need, bound, a.stops);
         let trim_window_s = trim_window_s();
@@ -383,12 +383,15 @@ impl<'a> Shared<'a> {
         }
         w.detector
             .advance(w.sample.as_ref(), host.as_ref(), &self.running);
+        let kept = cfg.kept(m.total);
         let room_mib = m
             .headroom
-            .map_or(0, |hr| room(hr, cfg.reserve, &live, now.wall, m.total));
+            .map_or(0, |hr| room(hr, kept, &live, now.wall, m.total));
+        // The watchdog defends the floor, never the level's share: moving the level never widens
+        // a stop round.
         let short = m
             .headroom
-            .map_or(Mib(0), |hr| cfg.reserve.saturating_sub(hr));
+            .map_or(Mib(0), |hr| cfg.floor().saturating_sub(hr));
         let observe = cfg.mode == Mode::Observe;
         let round = host.map_or(Err(NoRound::Calm), |h| {
             let d = &mut w.detector;
@@ -406,7 +409,7 @@ impl<'a> Shared<'a> {
                 live: &live,
                 room: room_mib,
                 headroom: m.headroom,
-                reserve: cfg.reserve,
+                reserve: kept,
                 short,
                 ncpu: coreslot_sys::host::ncpu(),
                 load1_milli: coreslot_sys::host::load1_milli().ok(),

@@ -40,14 +40,15 @@ impl Drop for Scratch {
     }
 }
 
-/// `coreslot doctor <args>` with `CORESLOT_STATE_DIR` set to `state` and 512 MiB of headroom: its
-/// exit code, stdout and stderr. It is killed, and the test fails, past 30 s.
+/// `coreslot doctor <args>` with `CORESLOT_STATE_DIR` set to `state` and 1536 MiB of headroom (the
+/// 1 GiB margin and 512 MiB): its exit code, stdout and stderr. It is killed, and the test fails,
+/// past 30 s.
 fn doctor(state: &Path, args: &[&str]) -> (i32, String, String) {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_coreslot"));
     cmd.arg("doctor")
         .args(args)
         .env("CORESLOT_STATE_DIR", state);
-    cmd.env("CORESLOT_TESTHOOK_HEADROOM_MIB", "512");
+    cmd.env("CORESLOT_TESTHOOK_HEADROOM_MIB", "1536");
     let mut child = cmd
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
@@ -130,6 +131,7 @@ fn each_exit_status_says_why() {
         ],
     );
     if cfg!(feature = "testhooks") {
+        // A present configuration with no extra: free is the headroom less the 1 GiB margin.
         has(&out, &["\nmem: reserved 0 MiB, free 512 MiB\n"]);
     }
     s.write("config.toml", "[telemetry]\nenabled = true\n");

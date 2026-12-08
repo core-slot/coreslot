@@ -16,26 +16,109 @@ use crate::hooks;
 use crate::memsample;
 use crate::spec::{Mib, parse_size};
 
-/// The memory admission keeps free beyond every job's need. Not calibrated: a round value.
-pub const DEFAULT_RESERVE: Mib = Mib(1024);
+/// The memory admission always keeps free beyond every job's need, at every level. Not
+/// calibrated: a round value.
+pub const MARGIN: Mib = Mib(1024);
 
-/// A configuration file: the three keys that mean anything.
+/// `[memory] reserve` when absent: the extra kept free on top of the margin and the level's share.
+pub const DEFAULT_RESERVE: Mib = Mib(0);
+
+/// A configuration file: the keys that mean anything.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Config {
-    /// `[memory] reserve`.
-    pub reserve: Mib,
+    /// `[memory] reserve`: the extra on top of the margin and the level's share.
+    pub reserve_extra: Mib,
+    /// `[memory] level`.
+    pub level: Level,
     /// `[watch] mode`.
     pub mode: Mode,
     /// `[telemetry] enabled`: record the wait of every run and a sample of the machine.
     pub telemetry: bool,
+    /// For each key this machine's settings override, the configuration's own value; `None`
+    /// where the value above is the configuration's.
+    pub configured: Settings,
+}
+
+/// This machine's runtime overrides of the configuration (PROTOCOL.md section 7.15); `None`
+/// where a key is absent.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Settings {
+    pub watch_mode: Option<Mode>,
+    pub level: Option<Level>,
+    pub reserve: Option<Mib>,
 }
 
 impl Default for Config {
     fn default() -> Config {
         Config {
-            reserve: DEFAULT_RESERVE,
+            reserve_extra: DEFAULT_RESERVE,
+            level: Level::Max,
             mode: Mode::Enforce,
             telemetry: false,
+            configured: Settings::default(),
+        }
+    }
+}
+
+impl Config {
+    /// What memory admission keeps free beyond every need on a machine of `total`: the margin,
+    /// the level's share and the extra, saturating. Every room, bound and admission report reads
+    /// it.
+    pub fn kept(&self, total: Mib) -> Mib {
+        self.floor().saturating_add(self.share(total))
+    }
+
+    /// The level's share of `total`, rounded down.
+    pub fn share(&self, total: Mib) -> Mib {
+        let share = u128::from(total.0) * u128::from(self.level.share_pct()) / 100;
+        Mib(u64::try_from(share).unwrap_or(u64::MAX))
+    }
+
+    /// What the watchdog defends: the margin and the extra, saturating, never the level's share,
+    /// so moving the level never widens a stop round. Only the shortage reads it.
+    pub fn floor(&self) -> Mib {
+        MARGIN.saturating_add(self.reserve_extra)
+    }
+}
+
+/// `[memory] level`: the share of the machine's memory admission keeps free besides the margin.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Level {
+    #[default]
+    Max,
+    Medium,
+    Light,
+}
+
+impl Level {
+    /// Each level by its name in the configuration and the settings file.
+    pub const ALL: [(&'static str, Level); 3] = [
+        ("max", Level::Max),
+        ("medium", Level::Medium),
+        ("light", Level::Light),
+    ];
+
+    /// The level named `name`, which is lower-case.
+    pub fn named(name: &str) -> Option<Level> {
+        Level::ALL
+            .into_iter()
+            .find_map(|(n, l)| (n == name).then_some(l))
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Level::Max => "max",
+            Level::Medium => "medium",
+            Level::Light => "light",
+        }
+    }
+
+    /// The percentage of the machine's memory the level keeps free.
+    pub fn share_pct(self) -> u64 {
+        match self {
+            Level::Max => 0,
+            Level::Medium => 10,
+            Level::Light => 25,
         }
     }
 }
@@ -60,7 +143,7 @@ pub struct Machine {
 /// The real file is read through symbolic links with no owner or mode check; under the override
 /// it is an entry of the state directory and is checked as one. A path that is not a regular file
 /// (a directory, a FIFO, a device) is an invalid configuration, found without waiting on it.
-/// Every table and key but the three of `Config` is ignored; `[memory]` and `[watch]`, when
+/// Every table and key but those of `Config` is ignored; `[memory]` and `[watch]`, when
 /// present, must be tables. The bytes this thread parsed last are not parsed again.
 pub fn read(paths: &Paths) -> Result<Config, StateError> {
     let path = &paths.config_file;
@@ -202,8 +285,14 @@ fn parse(data: &[u8]) -> Result<Config, String> {
     let text = std::str::from_utf8(data).map_err(|_| "not UTF-8 text".to_owned())?;
     let raw: toml::Table = text.parse().map_err(|e: toml::de::Error| e.to_string())?;
     let mut c = Config::default();
-    if let Some(v) = table(&raw, "memory")?.and_then(|t| t.get("reserve")) {
-        c.reserve = reserve(v).map_err(|e| format!("[memory] {e}"))?;
+    let memory = table(&raw, "memory")?;
+    if let Some(v) = memory.and_then(|t| t.get("reserve")) {
+        c.reserve_extra = reserve(v).map_err(|e| format!("[memory] {e}"))?;
+    }
+    if let Some(v) = memory.and_then(|t| t.get("level")) {
+        let level = v.as_str().and_then(Level::named);
+        let want = r#"want "max", "medium" or "light""#;
+        c.level = level.ok_or_else(|| format!("[memory] level {v}: {want}"))?;
     }
     if let Some(v) = table(&raw, "watch")?.and_then(|t| t.get("mode")) {
         c.mode = match v.as_str() {
@@ -298,9 +387,9 @@ mod tests {
     }
 
     fn reserve(mib: u64) -> Config {
-        let reserve = Mib(mib);
+        let reserve_extra = Mib(mib);
         Config {
-            reserve,
+            reserve_extra,
             ..Config::default()
         }
     }
@@ -329,13 +418,15 @@ mod tests {
 
     #[test]
     fn the_three_keys_are_read() {
-        let body = "[memory]\nreserve = \"2G\"\n[watch]\nmode = \"observe\"\n\
+        let body = "[memory]\nreserve = \"2G\"\nlevel = \"light\"\n[watch]\nmode = \"observe\"\n\
                     [telemetry]\nenabled = true\n[future-table]\nanything = 1\n";
         let (mode, telemetry) = (Mode::Observe, true);
         let want = Config {
-            reserve: Mib(2048),
+            reserve_extra: Mib(2048),
+            level: Level::Light,
             mode,
             telemetry,
+            ..Config::default()
         };
         assert_eq!(load(body), Ok(want));
         let mode = load("[watch]\nmode = \"enforce\"\n").map(|c| c.mode);
@@ -481,6 +572,94 @@ mod tests {
         fs::create_dir(&cfg).unwrap();
         let err = err.replace("(p", "(d");
         assert_eq!(read_within(paths).unwrap_err(), err);
+    }
+
+    /// `level` is one of three lower-case names, `max` when absent.
+    /// Mutation: matching the name without case reddens the "Max" row.
+    #[test]
+    fn level_values() {
+        for (name, level) in Level::ALL {
+            let got = load(&format!("[memory]\nlevel = \"{name}\"\n")).map(|c| c.level);
+            assert_eq!(got, Ok(level), "{name}");
+        }
+        assert_eq!(load("[memory]\n").map(|c| c.level), Ok(Level::Max));
+        for body in ["\"Max\"", "\"huge\"", "3"] {
+            let err = parse(format!("[memory]\nlevel = {body}\n").as_bytes()).unwrap_err();
+            assert!(err.starts_with("[memory] level "), "{body}: {err}");
+        }
+    }
+
+    /// `reserve` is the extra on top of the margin and the share: absent, it is 0.
+    /// Mutation: keeping `DEFAULT_RESERVE` at 1024 reddens the absent row.
+    #[test]
+    fn reserve_is_extra() {
+        let extra = |body: &str| load(body).map(|c| c.reserve_extra);
+        assert_eq!(extra("[memory]\nreserve = 4\n"), Ok(Mib(4096)));
+        assert_eq!(extra(""), Ok(Mib(0)));
+    }
+
+    /// The memory kept free: the margin, the level's share of the machine, and the extra.
+    /// Mutation: dropping the share from `kept` reddens the medium row.
+    #[test]
+    fn kept_per_level() {
+        let total = Mib(32768);
+        for extra in [0, 4096] {
+            for (level, share) in [(Level::Max, 0), (Level::Medium, 3276), (Level::Light, 8192)] {
+                let c = Config {
+                    level,
+                    reserve_extra: Mib(extra),
+                    ..Config::default()
+                };
+                assert_eq!(
+                    c.kept(total),
+                    Mib(1024 + share + extra),
+                    "{level:?} {extra}"
+                );
+                assert_eq!(c.share(total), Mib(share), "{level:?}");
+            }
+        }
+    }
+
+    /// With nothing configured admission keeps today's 1 GiB free.
+    /// Mutation: a margin of 0 reddens it.
+    #[test]
+    fn defaults_keep_today() {
+        assert_eq!(Config::default().kept(Mib(16384)), Mib(1024));
+    }
+
+    /// An extra above anything saturates instead of overflowing.
+    #[test]
+    fn kept_saturates() {
+        let c = Config {
+            level: Level::Light,
+            reserve_extra: Mib(u64::MAX),
+            ..Config::default()
+        };
+        assert_eq!(
+            (c.kept(Mib(u64::MAX)), c.floor()),
+            (Mib(u64::MAX), Mib(u64::MAX))
+        );
+    }
+
+    /// The watchdog's floor is the margin and the extra at every level: the share never enters it.
+    /// Mutation: adding the level's share percentage to `floor` reddens the medium row.
+    #[test]
+    fn short_ignores_the_level() {
+        let total = Mib(16384);
+        for (_, level) in Level::ALL {
+            let c = Config {
+                level,
+                reserve_extra: Mib(512),
+                ..Config::default()
+            };
+            assert_eq!(c.floor(), Mib(1536), "{level:?}");
+        }
+        let light = Config {
+            level: Level::Light,
+            reserve_extra: Mib(512),
+            ..Config::default()
+        };
+        assert_eq!(light.kept(total), Mib(1536 + 4096));
     }
 
     #[test]

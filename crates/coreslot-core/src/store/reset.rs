@@ -20,7 +20,7 @@ use crate::store::section::Busy;
 const RESET_WAIT: Duration = Duration::from_secs(1);
 
 /// What an older format may have left, which this format never reads and a reset removes.
-const LEFTOVERS: [&str; 3] = ["vmwait", "yield.json", "res"];
+const LEFTOVERS: [&str; 4] = ["vmwait", "yield.json", "res", "watch-mode"];
 
 /// How deep a leftover directory is removed.
 const MAX_DEPTH: u32 = 8;
@@ -200,6 +200,7 @@ mod tests {
             "watch.json".into(),
             "trim.json".into(),
             "watch-mode".into(),
+            "settings".into(),
             "degraded".into(),
             "vmwait/x".into(),
             "yield.json".into(),
@@ -228,7 +229,7 @@ mod tests {
         let done = store.reset().ok().unwrap();
         assert_eq!(crate::store::DIRS.with(|n| n.get()), 7);
         assert!(done.left.is_empty(), "{:?}", done.left.len());
-        assert_eq!(done.removed, 17);
+        assert_eq!(done.removed, 18);
         let mut want: Vec<String> = kept.iter().map(|k| k.to_string()).collect();
         want.extend(["FORMAT", "admit.lock", "log/", "telemetry/"].map(String::from));
         let dirs = [

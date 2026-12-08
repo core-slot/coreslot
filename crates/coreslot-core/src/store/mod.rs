@@ -18,10 +18,10 @@ pub mod reconcile;
 pub mod reset;
 pub mod runlog;
 pub mod section;
+pub mod settings;
 pub mod side;
 pub mod trim;
 pub mod watch;
-pub mod watchmode;
 
 use std::ffi::{OsStr, OsString};
 use std::io::ErrorKind::{AlreadyExists, NotFound};

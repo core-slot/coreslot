@@ -222,8 +222,8 @@ fn watch_sets_and_removes_the_override() {
         ("config", follows.into(), None),
     ] {
         assert_eq!(coreslot(&s.state(), &["watch", to]), want, "{to}");
-        assert_eq!(store.watch_mode(), mode, "{to}");
-        let file = s.state().join("watch-mode").exists();
+        assert_eq!(store.settings().watch_mode, mode, "{to}");
+        let file = s.state().join("settings").exists();
         assert_eq!(file, mode.is_some(), "{to}");
     }
     for args in [
@@ -235,6 +235,25 @@ fn watch_sets_and_removes_the_override() {
         let head = "64 |  | coreslot: watch takes observe, enforce or config/usage: coreslot watch";
         assert!(bad.starts_with(head), "{bad}");
     }
+}
+
+/// Under an override, `status` names the configuration's own mode, read from the file and not
+/// from the override, and `status --json` says the mode comes from the override. Mutation: fill
+/// `configured` with the override's value, and the line says observe.
+#[test]
+fn status_names_the_configured_mode() {
+    let s = Scratch::new("configured");
+    drop(s.store());
+    std::fs::write(
+        s.state().join("config.toml"),
+        "[watch]\nmode = \"enforce\"\n",
+    )
+    .unwrap();
+    assert!(coreslot(&s.state(), &["watch", "observe"]).starts_with("0 | "));
+    let text = coreslot(&s.state(), &["status"]);
+    assert!(text.contains("the configuration says enforce"), "{text}");
+    let json = coreslot(&s.state(), &["status", "--json"]);
+    assert!(json.contains(r#""mode_source": "override""#), "{json}");
 }
 
 /// On a machine where nothing has run each command refuses with its own line and creates
@@ -294,7 +313,7 @@ fn each_command_refuses_a_fresh_machine_a_held_section_and_another_format() {
     drop(sec);
     assert_eq!(names(&store, Entry::Quiet), [] as [String; 0]);
     assert_eq!(names(&store, Entry::NoStop), [] as [String; 0]);
-    assert!(!s.state().join("watch-mode").exists());
+    assert!(!s.state().join("settings").exists());
     assert_eq!(s.trim_json(), "");
 
     std::fs::write(s.state().join("FORMAT"), Format { n: 9 }.encode()).unwrap();

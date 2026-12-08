@@ -47,6 +47,7 @@ fn dispatch(command: Command, io: &mut Io) -> ExitStatus {
         Command::Trim(opts) => cmd::trim::run(opts, io),
         Command::Stop(hold) => cmd::stop::run(hold, io),
         Command::Watch(to) => cmd::watch::run(to, io),
+        Command::Memory(opts) => cmd::memory::run(opts, io),
         Command::Doctor(opts) => cmd::doctor::run(&opts, io),
         Command::Stats(opts) => cmd::stats::run(&opts, io),
         Command::Report(opts) => cmd::report::run(&opts, io),

@@ -3,6 +3,7 @@
 use std::ffi::{OsStr, OsString};
 use std::time::Duration;
 
+use coreslot_core::config::Level;
 use coreslot_core::engine::cancel::TicketRef;
 use coreslot_core::engine::order::Place;
 use coreslot_core::spec::{
@@ -25,6 +26,7 @@ pub enum Command {
     Trim(TrimOpts),
     Stop(HoldName),
     Watch(WatchTo),
+    Memory(MemoryOpts),
     Doctor(DoctorOpts),
     Stats(StatsOpts),
     Report(ReportOpts),
@@ -90,6 +92,20 @@ pub enum WatchTo {
     Config,
 }
 
+/// `memory`: the level to set, or `Config` to follow the configuration's level and extra again,
+/// and the extra to set; neither prints the setting.
+#[derive(Debug, Default, PartialEq)]
+pub struct MemoryOpts {
+    pub level: Option<MemoryTo>,
+    pub reserve: Option<Mib>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum MemoryTo {
+    Level(Level),
+    Config,
+}
+
 #[derive(Debug, Default, PartialEq)]
 pub struct DoctorOpts {
     pub clear: bool,
@@ -140,6 +156,7 @@ commands:
   trim     lower a running job's reservation to what it uses
   stop     stop a running job by its hold id (SIGTERM to its run)
   watch    switch the watchdog between observe and enforce on this machine
+  memory   set how much memory admission keeps free on this machine
   doctor   check the state directory and the configuration
   stats    show what each label's recent runs used
   report   summarize the runs, waits and memory stops of the last days
@@ -229,6 +246,15 @@ const STOP_USAGE: &str = "usage: coreslot stop <hold-id>";
 
 const WATCH_USAGE: &str = "usage: coreslot watch observe | enforce
        coreslot watch config";
+
+const MEMORY_USAGE: &str = "usage: coreslot memory [max | medium | light] [--reserve SIZE]
+       coreslot memory config
+
+Sets how much memory admission keeps free on this machine beyond every job's need,
+until set again: max keeps the 1 GiB margin alone, medium 10 % of the machine's
+memory besides, light 25 %; --reserve keeps SIZE more (such as 4G or 512M, 0
+allowed). config returns to the configuration's level and reserve. With neither,
+prints the setting. A running job is never stopped for it.";
 
 const DOCTOR_USAGE: &str = "usage: coreslot doctor [--clear] [--reset]";
 
@@ -352,6 +378,26 @@ fn command(a: &mut Args) -> Result<Command, Stop> {
                 b"config" => Command::Watch(WatchTo::Config),
                 _ => return Err(a.fail(bad)),
             }
+        }
+        "memory" => {
+            let g = a.given(MEMORY_USAGE, "reserve=", false)?;
+            let bad = "memory takes max, medium, light or config";
+            let want = "want a size such as 4G or 512M, 0 allowed";
+            let reserve = a.convert(&g, "reserve", |v| parse_size(v.as_encoded_bytes()), want)?;
+            let level = match g.operands.as_slice() {
+                [] => None,
+                [v] if v == "config" => Some(MemoryTo::Config),
+                [v] => Some(MemoryTo::Level(
+                    v.to_str()
+                        .and_then(Level::named)
+                        .ok_or_else(|| a.fail(bad))?,
+                )),
+                _ => return Err(a.fail(bad)),
+            };
+            if level == Some(MemoryTo::Config) && reserve.is_some() {
+                return Err(a.fail("memory config takes no --reserve"));
+            }
+            Command::Memory(MemoryOpts { level, reserve })
         }
         "doctor" => {
             let g = a.given(DOCTOR_USAGE, "clear reset", false)?;
@@ -672,6 +718,7 @@ pub mod tests {
             C::Trim(t) => format!("trim {} {:?}", t.hold.format().unwrap(), t.to),
             C::Stop(h) => format!("stop {}", h.format().unwrap()),
             C::Watch(w) => format!("{w:?}"),
+            C::Memory(o) => format!("{o:?}"),
             C::Run(o) => format!("{o:?}"),
             C::Status(o) => format!("{o:?}"),
             C::Doctor(o) => format!("{o:?}"),
@@ -723,6 +770,11 @@ pub mod tests {
         watch observe => Observe
         watch enforce => Enforce
         watch config => Config
+        memory => MemoryOpts { level: None, reserve: None }
+        memory light => MemoryOpts { level: Some(Level(Light)), reserve: None }
+        memory max --reserve 4G => MemoryOpts { level: Some(Level(Max)), reserve: Some(Mib(4096)) }
+        memory --reserve=0 => MemoryOpts { level: None, reserve: Some(Mib(0)) }
+        memory config => MemoryOpts { level: Some(Config), reserve: None }
         doctor --reset --clear => DoctorOpts { clear: true, reset: true }
         stats --label b --json => StatsOpts { label: Some(Label([98])), json: true }
         stats --label= => StatsOpts { label: None, json: false }
@@ -784,6 +836,10 @@ pub mod tests {
         trim % --to 0 => --to 0: want a size of more than 0, such as 6G or 6144M
         stop % % => stop takes one hold id (the id coreslot status shows on a hold's line)
         watch off => watch takes observe, enforce or config
+        memory huge => memory takes max, medium, light or config
+        memory light medium => memory takes max, medium, light or config
+        memory config --reserve 1G => memory config takes no --reserve
+        memory --reserve x => --reserve x: want a size such as 4G or 512M, 0 allowed
         status extra => status: unexpected arguments
         doctor x => doctor: unexpected arguments
         version extra => version takes no arguments

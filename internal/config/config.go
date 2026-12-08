@@ -17,13 +17,18 @@ import (
 	"github.com/core-slot/coreslot/internal/watch"
 )
 
-// DefaultReserveMiB is the memory admission keeps free beyond every job's need. Not calibrated: a
+// MarginMiB is the memory admission always keeps free beyond every job's need. Not calibrated: a
 // round value (calibration/README.md has what the records show).
-const DefaultReserveMiB = 1024
+const MarginMiB = 1024
+
+// DefaultReserveMiB is [memory] reserve when absent: the extra kept free on top of the margin.
+const DefaultReserveMiB = 0
 
 // Config is a parsed configuration file.
 type Config struct {
-	ReserveMiB     int64        // [memory] reserve
+	// ReserveMiB is what admission keeps free: MarginMiB plus [memory] reserve. This client keeps
+	// no level share: it reads [memory] level as max.
+	ReserveMiB     int64
 	WindowsWarning bool         // [platform] windows_warning, default true
 	Watch          watch.Config // [watch]
 	// TelemetryEnabled is [telemetry] enabled. It also turns Watch.SampleLog on, which then means
@@ -105,7 +110,7 @@ func parseSize(key string, v any) (int64, error) {
 }
 
 func defaults() Config {
-	return Config{ReserveMiB: DefaultReserveMiB, WindowsWarning: true, Watch: watch.Defaults(), DockerEnabled: true,
+	return Config{ReserveMiB: MarginMiB + DefaultReserveMiB, WindowsWarning: true, Watch: watch.Defaults(), DockerEnabled: true,
 		TrimWindowS: state.TrimWindowS}
 }
 
@@ -163,7 +168,7 @@ func parse(data string) (Config, string) {
 			if err != nil {
 				return Config{}, "[memory] " + err.Error()
 			}
-			c.ReserveMiB = mib
+			c.ReserveMiB = MarginMiB + mib
 		}
 	}
 	if v, ok := raw["watch"]; ok {

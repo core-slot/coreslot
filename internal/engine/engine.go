@@ -121,11 +121,12 @@ func (e *Engine) Config() (config.Config, error) {
 	if err != nil {
 		return config.Config{}, &store.StateError{Reason: err.Error(), Err: err}
 	}
-	// The effective mode of PROTOCOL.md section 7.15: this machine's override while it holds, else
-	// the configuration's. Every reader of the mode goes through Config, so both ticks, the stop
-	// rounds, the run's records and status read one mode. The override is a convenience against no
-	// one: any process of the user can write it, as it can edit the configuration, and it refuses
-	// nothing; status showing "switched by hand" is the reminder that it holds.
+	// The effective mode of PROTOCOL.md section 7.15: this machine's override in its settings while
+	// it holds, else the configuration's. Every reader of the mode goes through Config, so both
+	// ticks, the stop rounds, the run's records and status read one mode. The override is a
+	// convenience against no one: any process of the user can write it, as it can edit the
+	// configuration, and it refuses nothing; status showing "switched by hand" is the reminder that
+	// it holds.
 	mode, until, ok, err := e.st.ReadWatchMode()
 	if err != nil {
 		return config.Config{}, err

@@ -11,16 +11,17 @@ import (
 const maxWatchModeBytes = 4 << 10
 
 type watchModeFile struct {
-	Mode    string `json:"mode"`
+	Mode    string `json:"watch_mode"`
 	SetNS   int64  `json:"set_ns"`
 	UntilNS int64  `json:"until_ns"`
 }
 
-// ReadWatchMode reads this machine's override of the watchdog's mode (PROTOCOL.md section 7.15).
+// ReadWatchMode reads this machine's override of the watchdog's mode from its settings
+// (PROTOCOL.md section 7.15); this client reads no other key of them.
 // A file that is not a valid override is none (ok false); only a file that cannot be read, such as
 // one that breaks the filesystem policy (a *StateError), is an error.
 func (s *Store) ReadWatchMode() (mode string, untilNS int64, ok bool, err error) {
-	body, err := s.ReadSmall(WatchModeFile, maxWatchModeBytes)
+	body, err := s.ReadSmall(SettingsFile, maxWatchModeBytes)
 	switch {
 	case errors.Is(err, fs.ErrNotExist):
 		return "", 0, false, nil

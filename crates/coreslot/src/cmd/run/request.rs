@@ -105,10 +105,10 @@ pub fn restart_missing(opts: &RunOpts, asked: &Asked) -> Option<UsageError> {
     Some(UsageError { msg, usage })
 }
 
-/// The notice of a run whose `need` is more than the machine of `total` has above its
-/// `reserve`: it is admitted only when no other job runs.
-pub fn over_text(need: Mib, total: Mib, reserve: Mib) -> Option<String> {
-    let bound = Mib(total.0.saturating_sub(reserve.0));
+/// The notice of a run whose `need` is more than the machine of `total` has above what admission
+/// keeps free, `kept`: it is admitted only when no other job runs.
+pub fn over_text(need: Mib, total: Mib, kept: Mib) -> Option<String> {
+    let bound = Mib(total.0.saturating_sub(kept.0));
     (need > bound).then(|| {
         let (need, bound) = (format_mib(need), format_mib(bound));
         format!(
@@ -118,11 +118,11 @@ pub fn over_text(need: Mib, total: Mib, reserve: Mib) -> Option<String> {
     })
 }
 
-/// [`over_text`] for `req` on this machine and `engine`'s reserve; nothing when either cannot be
-/// read.
+/// [`over_text`] for `req` on this machine and `engine`'s configuration; nothing when either
+/// cannot be read.
 pub fn over(req: &Request, engine: &Engine) -> Option<String> {
     let total = memsample::mem_total()?;
-    over_text(req.need, total, engine.config().ok()?.reserve)
+    over_text(req.need, total, engine.config().ok()?.kept(total))
 }
 
 /// The needs file's entry for `label`; a file or entry that cannot be read is said once and is

@@ -383,8 +383,8 @@ machines was measured.
 percentile of what the label's last 20 runs held, else 1 MiB for a command named `docker`,
 `docker-compose` or `podman`, else the smaller of 4 GiB and a quarter of the machine's memory. The
 room is the free memory (on macOS free, speculative, purgeable and file-backed pages; on Linux
-`MemAvailable`), less a reserve (1 GiB by default), less what each running command may still grow
-into. A command starts when its need fits the room; otherwise it waits in one first-in, first-out
+`MemAvailable`), less what it keeps free (a 1 GiB margin, a share of the machine's memory set by
+the memory level, and an extra reserve), less what each running command may still grow into. A command starts when its need fits the room; otherwise it waits in one first-in, first-out
 queue. A command that fits may start ahead of a head that does not when its earlier runs say it ends
 before the head could start, or, one at a time, while macOS reports normal memory pressure; a
 command with no earlier run never does. When no coreslot command runs, the head always starts.
@@ -424,7 +424,8 @@ database, not `$HOME`):
 
 ```toml
 [memory]
-reserve = "1G"        # memory kept free beyond every need
+level = "max"         # "medium" or "light" keep 10 % or 25 % of memory free besides the 1 GiB margin
+reserve = "0"         # an extra kept free on top of both
 
 [watch]
 mode = "enforce"      # "observe": everything but the kill
@@ -432,6 +433,11 @@ mode = "enforce"      # "observe": everything but the kill
 [telemetry]
 enabled = false       # true: keep a local record of what each run waited for
 ```
+
+`coreslot memory light` (or `max`, `medium`, `--reserve 2G`) sets this machine's level and extra
+reserve without editing the file, until `coreslot memory config` goes back to it; with no argument it
+prints the setting in force. The watchdog's shortage reads only the margin and the extra, never the
+level's share, so a lighter level makes runs wait sooner but stops none of them sooner.
 
 `needs.toml`, beside it, pins what a label needs or spares it from stop rounds. A label with a space
 or an `@` is not a bare TOML key, so quote it:

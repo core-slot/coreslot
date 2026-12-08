@@ -263,7 +263,7 @@ func TestFreshMachineRunsQuietly(t *testing.T) {
 		t.Errorf("environment %v, want a grant", r.Env)
 	}
 	rep := e.Status()
-	if want := int64(confHeadroomMiB - config.DefaultReserveMiB); rep.Mem.FreeMiB != want {
+	if want := int64(confHeadroomMiB - config.MarginMiB); rep.Mem.FreeMiB != want {
 		t.Errorf("mem %+v, want %d MiB free", rep.Mem, want)
 	}
 	if rep.Degraded != nil || rep.ConfigError != "" || rep.FormatError != "" || rep.Format != store.Format {
