@@ -11,7 +11,9 @@ use coreslot_core::config::Mode;
 use coreslot_core::engine::Engine;
 use coreslot_core::engine::decide::{Clock, Decision, History, Observer};
 use coreslot_core::engine::errors::{ExitClass, Misuse, Refusal, Verb};
-use coreslot_core::engine::report::{HoldView, SectionInfo, Snapshot, TicketView, WaitReason};
+use coreslot_core::engine::report::{
+    HoldView, SectionInfo, SettingsView, Snapshot, TicketView, WaitReason,
+};
 use coreslot_core::engine::ticket::{decide_confirmed, observer};
 use coreslot_core::errors::StateError;
 use coreslot_core::hooks::realtime_offset_ns;
@@ -218,6 +220,15 @@ pub fn mode_text(m: Mode, configured: Option<Mode>) -> String {
     text.unwrap_or_default()
 }
 
+/// Where the memory setting `v` comes from: by hand when this machine's settings set its level or
+/// its extra.
+pub fn memory_source(v: &SettingsView) -> &'static str {
+    match v.level_by_hand || v.reserve_by_hand {
+        true => "set by hand",
+        false => "from the configuration",
+    }
+}
+
 /// The command for a message: escaped for a terminal, cut at 200 characters, between backquotes.
 pub fn command_text(argv: &[OsString]) -> String {
     let words: Vec<&[u8]> = argv.iter().map(|a| a.as_bytes()).collect();
@@ -395,7 +406,7 @@ mod tests {
 
     use coreslot_core::engine::cancel::TicketRef;
     use coreslot_core::engine::errors::{LiveJob, Misuse, Stopped};
-    use coreslot_core::engine::report::{MemView, WatchView};
+    use coreslot_core::engine::report::{MemView, SettingsView, WatchView};
     use coreslot_core::errors::{Op, StateError};
     use coreslot_core::spec::Pid;
     use coreslot_core::store::format::FormatState;
@@ -457,6 +468,7 @@ mod tests {
             headroom: Some(zero),
             room: Some(room),
             real_room: Some(real),
+            settings: SettingsView::of(&coreslot_core::config::Config::default(), Mib(8192)),
         });
         let watch = WatchView {
             level,

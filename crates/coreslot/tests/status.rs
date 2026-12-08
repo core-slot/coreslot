@@ -85,6 +85,8 @@ section.holder.held_for_s number  mem object|null  mem.reserved_mib int  mem.fre
 mem.machine_mib int  mem.reserve_mib int  mem.headroom_mib int  mem.room_mib int  watch object
 watch.level string  watch.protecting bool  watch.reason string  watch.next_victim string
 watch.learning int  watch.mode string  watch.mode_source string  watch.mode_until_ns int
+settings object|null  settings.level string  settings.level_source string  settings.share_mib int
+settings.reserve_extra_mib int  settings.reserve_source string
 holds array  holds[] object  holds[].name string  holds[].id string  holds[].label string
 holds[].pid int  holds[].start_ns int  holds[].held_for_s number  holds[].arrival_ns int
 holds[].need_mib int  holds[].asked_mib int  holds[].trimmed bool  holds[].target_mib int
@@ -364,14 +366,16 @@ fn an_unreadable_entry_is_the_systems_error() {
 }
 
 /// Where nothing has run, status says so and creates nothing; its document still carries the
-/// budget, empty. A closed stdout ends it quietly. Mutation: leave the budget out where nothing
-/// has run, and the document's `mem` is null.
+/// budget, empty, and its text no memory line, as at the default level with no extra. A closed
+/// stdout ends it quietly. Mutations: leave the budget out where nothing has run, and the
+/// document's `mem` is null; print the memory line always, and the text has one.
 #[test]
 fn nothing_has_run_and_nothing_is_created() {
     let s = Scratch::new("fresh");
     let (code, out, _) = status(&s.state(), &[], Stdio::piped());
     assert_eq!(code, 0, "{out}");
     assert!(out.contains("\nno state directory yet (nothing has run)\nformat: not written yet (the first client writes 8)\n"), "{out}");
+    assert!(!out.contains("\nmemory: "), "{out}");
     let (code, out, _) = status(&s.state(), &["--json"], Stdio::piped());
     let doc: Value = serde_json::from_str(&out).unwrap();
     assert_eq!(

@@ -80,6 +80,31 @@ pub struct MemView {
     pub room: Option<i64>,
     /// The headroom less the reserve: a container request's room.
     pub real_room: Option<i64>,
+    pub settings: SettingsView,
+}
+
+/// The memory setting in force: the level and its share of the machine, and the extra, each with
+/// whether this machine's settings set it (PROTOCOL.md section 7.15).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SettingsView {
+    pub level: config::Level,
+    pub level_by_hand: bool,
+    pub share: Mib,
+    pub extra: Mib,
+    pub reserve_by_hand: bool,
+}
+
+impl SettingsView {
+    /// The setting of `c` on a machine of `total`.
+    pub fn of(c: &Config, total: Mib) -> SettingsView {
+        SettingsView {
+            level: c.level,
+            level_by_hand: c.configured.level.is_some(),
+            share: c.share(total),
+            extra: c.reserve_extra,
+            reserve_by_hand: c.configured.reserve.is_some(),
+        }
+    }
 }
 
 /// The watchdog, from the newest shared sample.
@@ -307,6 +332,7 @@ pub(crate) fn mem_view(c: &Config, m: &Machine, live: &[LiveHold], now: WallNs) 
         headroom: m.headroom,
         room: (m.headroom).map(|hr| room(hr, kept, live, now, total)),
         real_room: (m.headroom).map(|hr| room_of(hr, kept, std::iter::empty())),
+        settings: SettingsView::of(c, total),
     }
 }
 

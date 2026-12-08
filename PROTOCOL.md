@@ -54,7 +54,7 @@ Every shared file, field, environment variable and transition of format 8, and w
 | `gen` | file | [7.8](#78-gen), [10](#10-liveness-waiting-and-reconciliation) |
 | `watch.json` | file | [7.11](#711-watchjson), [23](#23-the-watchdog) |
 | `trim.json` | file | [7.13](#713-trimjson), [12.5](#125-trim-and-the-following-reservation) |
-| `watch-mode` | file | [7.15](#715-watch-mode), [23.1](#231-the-tick) |
+| `settings` | file | [7.15](#715-settings), [12.1](#121-steps), [23.1](#231-the-tick) |
 | `queue/` | directory of tickets | [7.3](#73-ticket), [10](#10-liveness-waiting-and-reconciliation) |
 | `holds/` | directory of holds | [7.4](#74-hold), [6](#6-holds-and-descriptor-ownership), [12](#12-admission) |
 | `cancel/` | directory of cancel requests | [7.5](#75-cancel-request), [13](#13-cancellation-and-withdrawal) |
@@ -229,7 +229,7 @@ admit.lock       the admission lock (section 7.7); never deleted, semantics fixe
 gen              {"gen": n, "reconciled_ns": t} (section 7.8)
 watch.json       the shared watchdog state (section 7.11)
 trim.json        requests to trim live holds (section 7.13); optional
-watch-mode       this machine's override of the watchdog's mode (section 7.15); optional
+settings         this machine's overrides of the configuration (section 7.15); optional
 queue/           tickets (section 7.3)
 holds/           holds (section 7.4)
 cancel/          cancellation requests (section 7.5)
@@ -270,8 +270,9 @@ client is live loses the reservations of its holds and is not supported. The CLI
 --reset` runs inside the admission section and checks that no holds or tickets exist that some
 process still locks; only then does it remove the entries of `queue/`, `holds/`, `cancel/`,
 `start/`, `order/`, `quiet/` and `nostop/` (a start request, an override and a mark name a waiting or running job, and none survives), strays and temporaries included, `gen`, `watch.json`, `trim.json`,
-`watch-mode` (a reset returns the watchdog to the configuration's mode) and `degraded`, and the
-three names an earlier format may have left, the `vmwait/` and `res/` directories and `yield.json`;
+`settings` (a reset returns the machine to the configuration's mode, level and reserve) and
+`degraded`, and the four names an earlier format may have left, the `vmwait/` and `res/`
+directories, `yield.json` and `watch-mode`;
 then it writes `FORMAT` naming format 8. It keeps `admit.lock`, `config.toml`, `needs.toml`, `log/`
 and `telemetry/`, whatever `FORMAT` named: the format-stable file (section 15.1), whose inode live
 clients may hold open, the configuration, and the run log, which is what every label's
@@ -334,7 +335,8 @@ The file is TOML 1.0:
 
 ```toml
 [memory]
-reserve = "1G"        # memory admission keeps free beyond every need (section 12.1)
+level = "max"         # or "medium" or "light": the share of memory kept free (section 12.1)
+reserve = "0"         # kept free on top of the 1 GiB margin and the level's share
 
 [watch]
 mode = "enforce"      # or "observe": everything but the stop (section 23.6)
@@ -343,7 +345,9 @@ mode = "enforce"      # or "observe": everything but the stop (section 23.6)
 enabled = false       # true: record the wait of every run and a sample of the machine
 ```
 
-- `[memory]`: `reserve`, a size (section 5.2), 0 allowed.
+- `[memory]`: `level`, `"max"`, `"medium"` or `"light"`; `reserve`, a size (section 5.2), 0
+  allowed. Both enter what admission keeps free (section 12.1); this machine's settings may
+  replace either, and `[watch] mode` (section 7.15).
 - `[watch]`: `mode`, `"enforce"` or `"observe"`. A key that
   is absent takes the release's default. The defaults and
   the values of the examples are not part of the format: a minor release may change them
@@ -580,7 +584,7 @@ admission (12.1), publication of an unbudgeted hold (14), and removal of the
 client's own ticket after cancellation or withdrawal (13) or of its own hold (12.3). The resume bump
 of section 10.2 is the one bump without such a change, and reconciliation increases `gen` when it
 removed anything (10.4). Publishing a cancel or start request does not bump `gen` (the owner polls
-`cancel/` and `start/` itself), nor does writing `FORMAT`, `degraded`, `watch.json`, `trim.json`, `watch-mode`, `admit.lock` or the run
+`cancel/` and `start/` itself), nor does writing `FORMAT`, `degraded`, `watch.json`, `trim.json`, `settings`, `admit.lock` or the run
 log, nor the holder's rewrite of its own hold's body. A crash can separate a removal from its
 bump, so a reader never relies on a bump to learn that an entry is gone (section 10.3).
 
@@ -682,40 +686,49 @@ make the file larger than 64 KiB is not written. A holder reads it outside the s
 
 Format 8 has no file of this number; the sections after it keep theirs.
 
-### 7.15 watch-mode
+### 7.15 settings
 
-`$S/watch-mode` is this machine's override of the watchdog's mode (section 23.6). It is optional: a
-client that never switches the mode writes none, and its absence is normal. It is one JSON object:
+`$S/settings` holds this machine's runtime overrides of the configuration: the watchdog's mode
+(section 23.6), the memory level and the extra reserve (section 12.1). It is optional: a client
+that never changes them writes none, and its absence is normal. It is one JSON object:
 
 ```json
-{"mode": "observe", "set_ns": 1795300000000000000}
+{"watch_mode": "observe", "level": "light", "reserve_mib": 4096, "set_ns": 1795300000000000000}
 ```
 
 | Key | Type | Content |
 |---|---|---|
-| `mode` | string | `"observe"` or `"enforce"` |
-| `set_ns` | integer | when it was written, informative |
+| `watch_mode` | string | optional; `"observe"` or `"enforce"`, in place of `[watch] mode` |
+| `level` | string | optional; `"max"`, `"medium"` or `"light"`, in place of `[memory] level` |
+| `reserve_mib` | integer | optional; 0 or more, in place of `[memory] reserve`, in MiB |
+| `set_ns` | integer | when it was last written, informative |
 
-The **effective mode** is the override's while the file parses and its `mode` is one of the two;
-otherwise it is the configuration's `[watch]
-mode` (section 5.3). A file above 4 KiB, one that is not such an object or an unknown mode
-reads as no override. Keys match exactly: a key in another case is unknown, and an unknown key is
-ignored. An override has no end time: a file that carries the `until_ns` of an earlier format reads
-as a standing override until `coreslot watch config` or a reset removes it. A rewrite keeps the
-keys it does not know. Every reader of the mode reads the effective mode: both ticks (section
-23.1, the restart waiter's included, section 12.4), the stop rounds they write (section 23.5) and
-whatever a client reports. It is written and removed only inside the section, replaced with a plain
-`rename` (section 11), without a `gen` bump; it is read with no section. The file itself is checked as
-in section 4.2. Being in `$S`, it is per machine; the configuration file stays each machine's default,
-and an override wins over a later edit of it until removed. A reset removes it (section 4.4).
+Each key is read alone: the **effective** mode, level and reserve are the file's key while the file
+parses and the key holds one of its values; otherwise the configuration's (section 5.3). A file
+above 4 KiB or one that is not a JSON object reads as no override; a key with any other value, such
+as an unknown mode or a negative or fractional `reserve_mib`, reads as that key's absence alone.
+An invalid configuration stays a state error (section 14) whatever the file says: an override never
+repairs it. Keys match exactly: a key in another case is unknown, and an unknown key is ignored.
+An override has no end time: a file that carries an `until_ns` reads as a standing override until
+it is removed. A rewrite keeps the keys it does not know, and one that leaves none of the three
+removes the file. Every reader reads the effective values: the mode both ticks (section 23.1, the
+restart waiter's included, section 12.4), the stop rounds they write (section 23.5) and whatever a
+client reports; the level and the reserve every admission attempt (section 12.1) and the shortage
+(section 23.5). It is written and removed only inside the section, replaced with a plain `rename`
+(section 11), without a `gen` bump; it is read with no section. The file itself is checked as in
+section 4.2. Being in `$S`, it is per machine; the configuration file stays each machine's
+default, and an override wins over a later edit of it until removed. A reset removes it (section
+4.4), and the `watch-mode` an earlier release wrote, which this format never reads.
 The override is a convenience against no one: any process of the user can write it, as it can edit the
 configuration, and it refuses nothing; it changes only what the configuration already lets the same
-user change. A switch by hand has no end, and `status` saying so is the reminder.
+user change. A setting by hand has no end, and `status` saying so is the reminder.
 
-> **Implementation note.** `coreslot watch observe|enforce` writes it; `coreslot watch config`
-> removes it. `status` shows the source in its
-> watch line, and `status --json` carries `watch.mode`, `watch.mode_source` and `watch.mode_until_ns`
-> (always 0) whether or not a job runs.
+> **Implementation note.** `coreslot watch observe|enforce` writes `watch_mode` and
+> `coreslot watch config` removes it; `coreslot memory max|medium|light` writes `level`,
+> `coreslot memory --reserve SIZE` writes `reserve_mib`, and `coreslot memory config` removes both.
+> `status` shows the mode's source in its watch line and, at a level other than `max` or with an
+> extra, a `memory:` line; `status --json` carries `watch.mode`, `watch.mode_source`,
+> `watch.mode_until_ns` (always 0) and the `settings` object whether or not a job runs.
 
 ### 7.16 Start request
 
@@ -967,7 +980,7 @@ whole machine.
 ## 11. Atomic publication
 
 Inside the section, a publication of a ticket, hold, cancel or start request, mark, order override, `gen`, `FORMAT`,
-`degraded`, `watch.json`, `trim.json` or `watch-mode`:
+`degraded`, `watch.json`, `trim.json` or `settings`:
 
 1. creates `<dir>/.tmp-<pid>-<seq>` with `O_CREAT|O_EXCL|O_NOFOLLOW|O_CLOEXEC`, mode `0600`, in the
    target's directory; on `EEXIST` (a young leftover of an earlier process with the same pid) the
@@ -987,7 +1000,7 @@ Inside the section, a publication of a ticket, hold, cancel or start request, ma
      is already requested; the canceller removes its temporary and reports the cancellation as
      already requested, which is not an error (section 13.1). A start request and a mark are
      published the same way (sections 13.4 and 7.18);
-   - order override, `gen`, `FORMAT`, `degraded`, `watch.json`, `trim.json`, `watch-mode`: with a plain `rename`,
+   - order override, `gen`, `FORMAT`, `degraded`, `watch.json`, `trim.json`, `settings`: with a plain `rename`,
      which replaces an existing file.
 
 The writer keeps its original descriptor: writing the body never closes the only lock-carrying
@@ -1344,7 +1357,7 @@ A client that finds no `FORMAT` writes `coreslot-protocol 8` inside the section.
 A state directory whose format is not 8 is not used: a client implements format 8 alone, and
 any other number, lower or higher, is another format. A client that finds another format leaves
 the state directory as it found it and takes no part in the budget: it publishes nothing and
-writes nothing (no ticket, hold, log, degraded record, `gen` bump, `watch.json`, `trim.json`, `watch-mode` or
+writes nothing (no ticket, hold, log, degraded record, `gen` bump, `watch.json`, `trim.json`, `settings` or
 `admit.lock` body), and its run fails open (section 14) with one notice that names the format and
 `coreslot doctor --reset`; under `--strict` it refuses with that notice. The decision is made at
 every section entry from the `FORMAT` read there (section 8).
@@ -1441,7 +1454,7 @@ itself.
 |---|---|
 | child's own | the command ran (`128 + signal` when killed) |
 | 130 | interrupted while waiting (`Ctrl-C`) |
-| 75 | refusal (section 14), including giving up after 3 stops (section 24); `cancel`: the request was not published (no such waiting ticket, an ambiguous label, a state error, a format it does not implement, or the admission section held for longer than its bound); `start`: the request was not published, for the same reasons, while a run that does not answer within the wait is exit 0; `move`: nothing was moved, for the same reasons or because the ticket it is placed by is not waiting; `trim`: no request was written (no such live hold, a hold whose command has exited, no state directory yet, a state error, a format it does not implement, or the admission section held for longer than its bound), while a hold that reserves nothing, which has nothing to lower, and a run that does not answer within the wait are exit 0; `stop`: nothing was sent (no such live hold, a hold that is not `victim` or whose command has exited, a `pid` not known to be its run's process or a process table that cannot be read, a signal that fails because the process exited meanwhile or is not the user's, no state directory yet, a state error, or a format it does not implement); `watch`: the mode was not changed (no state directory yet, a state error, a format it does not implement, or the admission section held for longer than its bound); `quiet` and `no-stop`: nothing was marked (no live ticket or hold with that id, a state error, a format it does not implement, or the admission section held for longer than its bound), and with `--off` no such mark was found on the id or on a live hold of its ticket's run; `doctor --clear`: the record is kept because `FORMAT` is malformed or names a format it does not implement; `doctor --reset`: nothing is removed because something is live (a hold, a ticket, a client inside the admission section) |
+| 75 | refusal (section 14), including giving up after 3 stops (section 24); `cancel`: the request was not published (no such waiting ticket, an ambiguous label, a state error, a format it does not implement, or the admission section held for longer than its bound); `start`: the request was not published, for the same reasons, while a run that does not answer within the wait is exit 0; `move`: nothing was moved, for the same reasons or because the ticket it is placed by is not waiting; `trim`: no request was written (no such live hold, a hold whose command has exited, no state directory yet, a state error, a format it does not implement, or the admission section held for longer than its bound), while a hold that reserves nothing, which has nothing to lower, and a run that does not answer within the wait are exit 0; `stop`: nothing was sent (no such live hold, a hold that is not `victim` or whose command has exited, a `pid` not known to be its run's process or a process table that cannot be read, a signal that fails because the process exited meanwhile or is not the user's, no state directory yet, a state error, or a format it does not implement); `watch`: the mode was not changed (no state directory yet, a state error, a format it does not implement, or the admission section held for longer than its bound); `memory`: the setting was not changed (a state error, a format it does not implement, or the admission section held for longer than its bound), while a configuration that is invalid after the change is exit 75 too, with the setting kept; `quiet` and `no-stop`: nothing was marked (no live ticket or hold with that id, a state error, a format it does not implement, or the admission section held for longer than its bound), and with `--off` no such mark was found on the id or on a live hold of its ticket's run; `doctor --clear`: the record is kept because `FORMAT` is malformed or names a format it does not implement; `doctor --reset`: nothing is removed because something is live (a hold, a ticket, a client inside the admission section) |
 | 64 | usage error, including `trim --to` with a SIZE above the need the hold asked (no request is written) |
 | 126 / 127 | the command is not executable / not found |
 | 70 | internal error: something other than a state error, a refusal or a usage error stopped the command from running |
@@ -1450,7 +1463,7 @@ itself.
 | 1 | `doctor`: it found a problem (an unusable directory, filesystem, configuration, or a `FORMAT` that is malformed or names a format this client does not implement), including a state error that keeps `--clear` or `--reset` from acting or leaves `--reset` partial; the `FORMAT` refusal of `--clear` is 75 |
 
 A state error (section 14) is never exit 70: `run` fails open (or refuses under `--strict`),
-`status` exits 3, `doctor` exits 1 and `cancel`, `start`, `quiet`, `no-stop`, `trim` and `stop` refuse with 75. `--help` prints on
+`status` exits 3, `doctor` exits 1 and `cancel`, `start`, `memory`, `quiet`, `no-stop`, `trim` and `stop` refuse with 75. `--help` prints on
 stdout and exits 0 for every command. A command's own exit 75 is its status like any other: the run prints no marker
 for it, and only a give-up (section 24.2) prints one.
 
@@ -1939,6 +1952,8 @@ memory frees up. Had a red round come, it would list a run that arrived after 12
 | tick | every 2 s while the command runs; one machine sample per period |
 | stored sample | the period's below 1.5 s; fresh up to 6 s; a gap above 6 s or a 1 s clock skew |
 | restart | gives up after 3 stops; margin `max(256 MiB, need / 10)` |
+| memory margin | 1 024 MiB kept free at every level (section 12.1) |
+| level shares | of the machine's memory kept free besides: `max` 0 %, `medium` 10 %, `light` 25 % |
 | stall share smoothing | time constant 10 s (`stall_ewma`) |
 | trim window (CLI) | 60 s of readings |
 | calm | 10 s: the spacing's window after a level clears, and what a restart waits for |
