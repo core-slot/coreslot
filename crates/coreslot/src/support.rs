@@ -89,6 +89,7 @@ pub fn observer_for(
         real_memory: false,
         typical_s: 0,
         arrival: None,
+        pool_from: ticket.pool_from.clone(),
     };
     let mut starts = snap.start_requests.iter();
     let forced = starts.any(|s| s.id == id && s.requested_ns.is_some());
@@ -442,6 +443,7 @@ mod tests {
             follows: false,
             trimmed: false,
             forced: false,
+            pool_from: None,
             stoppable: false,
             container: false,
             quiet,
@@ -509,6 +511,7 @@ mod tests {
             real_memory,
             typical_s,
             arrival: None,
+            pool_from: None,
         }
     }
 

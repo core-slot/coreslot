@@ -18,6 +18,7 @@ use std::process::Command;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use coreslot_core::spec::PoolName;
 use coreslot_core::wire::bodies::Ticket;
 use coreslot_sys::spawn::{Child, Group, Search, SpawnSpec};
 use serde_json::{Value, json};
@@ -165,6 +166,21 @@ impl Scratch {
         tickets.iter().map(each).collect()
     }
 
+    /// The text of `status`, and each hold's then each ticket's label and `pool_from` in
+    /// `status --json`, `None` where the key is absent.
+    fn froms(&self) -> (String, Vec<(String, Option<String>)>) {
+        let text = self.command().arg("status").output().unwrap().stdout;
+        let out = self.command().args(["status", "--json"]).output().unwrap();
+        let doc: Value = serde_json::from_slice(&out.stdout).unwrap();
+        let rows = ["holds", "tickets"].map(|k| doc[k].as_array().cloned().unwrap_or_default());
+        let each = |t: &Value| {
+            let from = t.get("pool_from").map(|f| f.as_str().unwrap().into());
+            (t["label"].as_str().unwrap().into(), from)
+        };
+        let rows = rows.iter().flatten().map(each).collect();
+        (String::from_utf8(text).unwrap(), rows)
+    }
+
     /// Waits until the run of `label` has ticked after `stops` stops: a stored sample lists as
     /// running the hold whose body counts that many.
     fn ticked(&self, label: &str, stops: u64) {
@@ -225,6 +241,17 @@ fn age_places_proxy_by_home_arrival() {
     let _p = s.proxy("P", "500M", &flags, &[]);
     until("P's ticket", || s.tickets().len() == 2);
     assert_eq!(s.tickets(), [("P".into(), 1), ("T".into(), 2)]);
+    // Mutation: leave pool_from out of the ticket body, and P's line and row lose it.
+    let (text, from) = s.froms();
+    assert!(
+        text.contains("1. P  from alpha  pid ") && text.contains("2. T  pid "),
+        "{text}"
+    );
+    let alpha = Some("alpha".into());
+    assert_eq!(
+        from,
+        [("A".into(), None), ("P".into(), alpha), ("T".into(), None)]
+    );
 }
 
 /// Under `--await` the run says on 3, and not on stderr, that it waits and then that it is
@@ -296,6 +323,16 @@ fn from_run_restarts_through_the_queue() {
     until("admitted", || b.said().contains("admitted "));
     b.begin(&dir, &tmp);
     s.ticked("B", 0);
+    // Mutation: drop pool_from from the hold's publication, and B's line and row lose it.
+    let (text, from) = s.froms();
+    assert!(
+        text.contains("  B  from alpha  pid ") && text.contains("  A  pid "),
+        "{text}"
+    );
+    assert_eq!(
+        from,
+        [("A".into(), None), ("B".into(), Some("alpha".into()))]
+    );
     until("the end of 3", || b.closed());
     assert!(b.said().ends_with("admitted - 0\n"), "{}", b.said());
     let pgid = || std::fs::read_to_string(run.join("pgid")).unwrap();
@@ -303,10 +340,14 @@ fn from_run_restarts_through_the_queue() {
     s.readings(&floor(1024));
     until("B's stop", || b.stderr().contains("memory stop 1 of 3: "));
     until("B's restart", || s.queued("B").iter().any(|t| t.restart));
+    // Mutation: queue the restart without the request's pool_from, and its ticket loses it.
+    let alpha = PoolName::new("alpha");
+    assert!(s.queued("B").iter().all(|t| t.pool_from == alpha));
     a.signal("STOP");
     s.readings(&calm(2048));
     s.ticked("B", 1);
     assert_ne!(pgid(), first);
+    assert_eq!(s.hold_of("B").unwrap().1.pool_from, alpha);
     std::fs::write(&b.release, "").unwrap();
     assert_eq!(b.run.code(), 0, "{}", b.stderr());
     a.signal("CONT");

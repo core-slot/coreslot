@@ -89,6 +89,7 @@ pub fn request(opts: &RunOpts, paths: Option<&Paths>, store: Option<&Store>, io:
         }),
         real_memory: container && !matches!(source, NeedSource::Flag | NeedSource::Pin),
         typical_s,
+        pool_from: opts.from.clone(),
     };
     Asked {
         request,

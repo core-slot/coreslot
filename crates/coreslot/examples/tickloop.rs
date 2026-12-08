@@ -100,6 +100,7 @@ fn own_hold(store: &Store) -> Result<Hold, String> {
         trimmed: false,
         target: None,
         forced: false,
+        pool_from: None,
     })
 }
 

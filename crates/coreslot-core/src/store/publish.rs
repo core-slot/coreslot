@@ -296,6 +296,7 @@ pub(crate) mod tests {
             need: Mib(need),
             created_ns: WallNs(1_791_720_000_000_000_000),
             restart: false,
+            pool_from: None,
         }
     }
 

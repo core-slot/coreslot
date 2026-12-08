@@ -316,6 +316,7 @@ fn a_reset_refuses_what_is_live_and_removes_nothing() {
         need,
         created_ns,
         restart,
+        pool_from: None,
     };
     let ticket = ok(st.publish_ticket(&t, 1));
     s.write("admit.lock", r#"{"pid":7,"entered_ns":1}"#);

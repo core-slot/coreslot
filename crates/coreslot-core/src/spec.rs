@@ -185,6 +185,8 @@ pub struct Request {
     pub typical_s: u64,
     /// A stopped command's first arrival, which keeps its place; `None` arrives at its enqueue.
     pub arrival: Option<WallNs>,
+    /// The home machine of a run offered here, which its ticket and its holds carry.
+    pub pool_from: Option<PoolName>,
 }
 
 impl Request {
@@ -357,6 +359,7 @@ mod tests {
             real_memory: false,
             typical_s: 0,
             arrival: None,
+            pool_from: None,
         };
         assert_eq!(base().validate(), Ok(()));
         for (need, valid) in [

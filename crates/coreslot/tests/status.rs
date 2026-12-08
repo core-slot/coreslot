@@ -171,6 +171,7 @@ fn busy<T>(state: &Path, read: impl FnOnce() -> T) -> T {
             need,
             created_ns,
             restart,
+            pool_from: None,
         };
         ok(st.publish_ticket(&t, key))
     };

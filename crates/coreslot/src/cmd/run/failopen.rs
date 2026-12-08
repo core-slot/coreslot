@@ -182,6 +182,7 @@ fn publish(
         trimmed: false,
         target: None,
         forced: false,
+        pool_from: req.pool_from.clone(),
     };
     let hold = sec.publish_hold(&body).map_err(|e| (e.text(), false))?;
     let _ = sec.bump_gen();

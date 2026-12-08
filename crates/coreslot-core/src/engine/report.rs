@@ -18,7 +18,9 @@ use crate::engine::gate::{GateReason, calm_left};
 use crate::engine::reserve::{expected_wait, left_s, reserve, room};
 use crate::errors::{Op, StateError};
 use crate::memsample::Sampler;
-use crate::spec::{HoldName, HostNs, Mib, Pid, ProcRoot, TicketId, Untrusted, WallNs, format_mib};
+use crate::spec::{
+    HoldName, HostNs, Mib, Pid, PoolName, ProcRoot, TicketId, Untrusted, WallNs, format_mib,
+};
 use crate::state::{fresh, room_of};
 use crate::store::degraded::DegradedRecord;
 use crate::store::format::FormatState;
@@ -163,6 +165,7 @@ pub struct HoldView {
     pub follows: bool,
     pub trimmed: bool,
     pub forced: bool,
+    pub pool_from: Option<PoolName>,
     pub stoppable: bool,
     pub container: bool,
     pub quiet: bool,
@@ -187,6 +190,7 @@ pub struct TicketView {
     /// 1 for the first live ticket; 0 for a dead one, whose lock nobody holds.
     pub position: u32,
     pub restart: bool,
+    pub pool_from: Option<PoolName>,
     pub quiet: bool,
     pub no_stop: bool,
     /// The expected wait of PROTOCOL.md section 10.3, on the first live ticket only; `None` where
@@ -311,6 +315,7 @@ pub(crate) fn hold_view(
         follows: is(follows),
         trimmed: is(|b| b.trimmed),
         forced: is(|b| b.forced),
+        pool_from: b.and_then(|b| b.pool_from.clone()),
         stoppable: b.is_some_and(|b| stoppable(b, owner_exited)),
         container: is(|b| b.container),
         quiet: marks.0,
@@ -516,6 +521,7 @@ impl Engine {
                 refreshed_ns: q.refreshed_ns,
                 position: if q.dead { 0 } else { position },
                 restart: q.body.restart,
+                pool_from: q.body.pool_from.clone(),
                 quiet: marked(&quiet, id),
                 no_stop: marked(&no_stop, id),
                 expected_wait: head.then(|| head_wait(&q.body)).flatten(),
