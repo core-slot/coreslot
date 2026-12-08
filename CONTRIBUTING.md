@@ -18,14 +18,6 @@ of the repository is. No contributor agreement or sign-off line is needed.
 - **A bug report** gives `coreslot version`, the system and the smallest sequence of commands that
   shows it; the issue form asks for each.
 
-## AI-assisted contributions
-
-You may use a coding assistant. Say in the pull request, not in commit messages, which parts a tool
-wrote, and confirm that you ran the checks under [Test](#test) and read every changed line. Tests a
-tool wrote follow the mutation rule below like any others. A pull request whose author cannot
-explain its own code when asked is closed. Write issues and review comments yourself, or check them
-before you post; do not paste a model's output unread.
-
 ## Ground rules
 
 - **The protocol comes first.** [`PROTOCOL.md`](PROTOCOL.md) is normative. A change to on-disk

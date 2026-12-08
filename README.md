@@ -483,7 +483,7 @@ uses a state directory of another format.
 ## Contributing
 
 Issues and pull requests are welcome: [CONTRIBUTING.md](CONTRIBUTING.md) says how to build and test,
-how to pick a first issue, and what an AI-assisted pull request must say. The normative definition
+how to pick a first issue, and what a pull request must say. The normative definition
 of the state directory is [`PROTOCOL.md`](PROTOCOL.md), format 8; a client written from it shares
 the same budget. Security problems go through [SECURITY.md](SECURITY.md).
 
