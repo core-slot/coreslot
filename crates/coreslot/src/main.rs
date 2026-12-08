@@ -51,6 +51,7 @@ fn dispatch(command: Command, io: &mut Io) -> ExitStatus {
         Command::Doctor(opts) => cmd::doctor::run(&opts, io),
         Command::Stats(opts) => cmd::stats::run(&opts, io),
         Command::Report(opts) => cmd::report::run(&opts, io),
+        Command::PoolServe => cmd::pool::serve::run(io),
     }
 }
 

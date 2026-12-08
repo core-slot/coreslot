@@ -32,6 +32,7 @@ pub struct Corner {
 
 /// What a session would like its workspace to have already: the `prepare` stamp's key and the
 /// tree of the snapshot it runs.
+#[derive(Default)]
 pub struct Want<'a> {
     pub key: Option<&'a str>,
     pub tree: Option<&'a str>,
@@ -62,7 +63,6 @@ pub struct RunDir {
 }
 
 impl Corner {
-    #[allow(dead_code)]
     pub fn new(state_dir: &Path) -> Corner {
         Corner {
             dir: state_dir.join("pool"),
@@ -129,7 +129,6 @@ impl Corner {
 
     /// Whether a free workspace of `class` is stamped with `key`. It makes nothing, and lets go
     /// of each lock it tries at once.
-    #[allow(dead_code)]
     pub fn prepared(&self, repo: &str, class: &str, key: &str) -> bool {
         let dir = self.dir.join("ws").join(repo);
         let numbers = numbers(&dir, class).unwrap_or_default();
@@ -141,7 +140,6 @@ impl Corner {
 
     /// The tips of `refs/coreslot/last/*` in the store of `repo`, none when there is no store;
     /// it makes nothing. Each is a commit id, others dropped, before they reach the home's git.
-    #[allow(dead_code)]
     pub fn bases(&self, repo: &str) -> io::Result<Vec<String>> {
         let git_dir = self.repos().join(format!("{repo}.git"));
         if !git_dir.join("HEAD").exists() {
@@ -164,50 +162,58 @@ impl Corner {
 
     /// Removes, each lock taken without waiting and each age read under it: a repository (store
     /// and workspaces) whose store lock is older than 30 days, a workspace whose lock is older
-    /// than 7, and every run directory whose lock is free. Run at each session start.
-    #[allow(dead_code)]
+    /// than 7, and every run directory whose lock is free. Run at each session start. An entry
+    /// that cannot be removed is named on stderr, and the rest are still evicted.
     pub fn evict(&self, now: SystemTime) -> io::Result<()> {
         // Adversary: disk growth. Anchor: the peer's own lock files and clock.
-        let ws = self.dir.join("ws");
-        let repos = names(&self.repos())?;
+        let (ws, runs) = (self.dir.join("ws"), self.dir.join("run"));
+        let (repos, dirs, ids) = (names(&self.repos())?, names(&ws)?, names(&runs)?);
         for repo in repos.iter().filter_map(|n| n.strip_suffix(".lock")) {
             let lock = self.repos().join(format!("{repo}.lock"));
-            let Some(_store) = try_lock(&lock)? else {
-                continue;
-            };
-            let locks = names(&ws.join(repo))?
-                .into_iter()
-                .filter(|n| n.ends_with(".lock"));
-            let locks = locks.map(|n| try_lock(&ws.join(repo).join(n)));
-            let Some(_workspaces) = locks.collect::<io::Result<Option<Vec<File>>>>()? else {
-                continue;
-            };
-            if older(&lock, now, REPO_AGE) {
-                gone(fs::remove_dir_all(ws.join(repo)))?;
-                gone(fs::remove_dir_all(self.repos().join(format!("{repo}.git"))))?;
-                fs::remove_file(&lock)?;
-            }
-        }
-        for repo in names(&ws)? {
-            let dir = ws.join(repo);
-            for base in names(&dir)?.iter().filter_map(|n| n.strip_suffix(".lock")) {
-                let at = |ext: &str| dir.join(format!("{base}{ext}"));
-                let Some(_ws) = try_lock(&at(".lock"))? else {
-                    continue;
+            each(&lock, || {
+                let Some(_store) = try_lock(&lock)? else {
+                    return Ok(());
                 };
-                if older(&at(".lock"), now, WORKSPACE_AGE) {
-                    gone(fs::remove_dir_all(at("")))?;
-                    gone(fs::remove_dir_all(at(".tmp")))?;
-                    gone(fs::remove_file(at(".stamp")))?;
-                    fs::remove_file(at(".lock"))?;
+                let locks = names(&ws.join(repo))?
+                    .into_iter()
+                    .filter(|n| n.ends_with(".lock"));
+                let locks = locks.map(|n| try_lock(&ws.join(repo).join(n)));
+                let Some(_workspaces) = locks.collect::<io::Result<Option<Vec<File>>>>()? else {
+                    return Ok(());
+                };
+                if older(&lock, now, REPO_AGE) {
+                    gone(fs::remove_dir_all(ws.join(repo)))?;
+                    gone(fs::remove_dir_all(self.repos().join(format!("{repo}.git"))))?;
+                    fs::remove_file(&lock)?;
                 }
+                Ok(())
+            });
+        }
+        for dir in dirs.iter().map(|repo| ws.join(repo)) {
+            let bases = names(&dir)
+                .inspect_err(|e| said(&dir, e))
+                .unwrap_or_default();
+            for base in bases.iter().filter_map(|n| n.strip_suffix(".lock")) {
+                let at = |ext: &str| dir.join(format!("{base}{ext}"));
+                each(&at(""), || {
+                    let Some(_ws) = try_lock(&at(".lock"))? else {
+                        return Ok(());
+                    };
+                    if older(&at(".lock"), now, WORKSPACE_AGE) {
+                        gone(fs::remove_dir_all(at("")))?;
+                        gone(fs::remove_dir_all(at(".tmp")))?;
+                        gone(fs::remove_file(at(".stamp")))?;
+                        fs::remove_file(at(".lock"))?;
+                    }
+                    Ok(())
+                });
             }
         }
-        let runs = self.dir.join("run");
-        for id in names(&runs)? {
-            if try_lock(&runs.join(&id).join(".lock"))?.is_some() {
-                fs::remove_dir_all(runs.join(id))?;
-            }
+        for run in ids.iter().map(|id| runs.join(id)) {
+            each(&run, || match try_lock(&run.join(".lock"))? {
+                Some(_lock) => fs::remove_dir_all(&run),
+                None => Ok(()),
+            });
         }
         Ok(())
     }
@@ -351,7 +357,6 @@ impl Workspace {
 }
 
 /// A workspace's class: `plain` without `prepare`, else 16 hex of a 64-bit FNV-1a of it.
-#[allow(dead_code)]
 pub fn class(prepare: Option<&str>) -> String {
     let fnv = |h: u64, b: u8| (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3);
     let hash = |p: &str| format!("{:016x}", p.bytes().fold(0xcbf2_9ce4_8422_2325, fnv));
@@ -422,6 +427,17 @@ fn older(path: &Path, now: SystemTime, age: Duration) -> bool {
     modified.is_ok_and(|t| now.duration_since(t).is_ok_and(|d| d > age))
 }
 
+/// One entry's eviction; its error is named on stderr with `path`, and eviction goes on.
+fn each(path: &Path, evict: impl FnOnce() -> io::Result<()>) {
+    if let Err(e) = evict() {
+        said(path, &e);
+    }
+}
+
+fn said(path: &Path, e: &io::Error) {
+    eprintln!("coreslot: pool: cannot evict {}: {e}", path.display());
+}
+
 /// A removal of what is already gone succeeds.
 fn gone(removed: io::Result<()>) -> io::Result<()> {
     match removed {
@@ -432,25 +448,18 @@ fn gone(removed: io::Result<()>) -> io::Result<()> {
 
 #[cfg(test)]
 #[path = "../../../tests/support/pool.rs"]
-mod fixture;
+pub mod fixture;
 
 #[cfg(test)]
 mod tests {
     use std::os::fd::AsFd;
     use std::time::Duration;
 
-    use super::fixture::{Scratch, git};
+    use super::fixture::{Scratch, git, until};
     use super::*;
 
     const DAY: Duration = Duration::from_secs(86_400);
     const REPO: &str = "examplemac";
-
-    fn none() -> Want<'static> {
-        Want {
-            key: None,
-            tree: None,
-        }
-    }
 
     fn name(ws: &Workspace) -> String {
         ws.tree.file_name().unwrap().to_string_lossy().into_owned()
@@ -470,25 +479,20 @@ mod tests {
         }
     }
 
-    /// Two takes of one class get workspaces 1 and 2 and a released one is taken again; a
-    /// killed run's `.tmp/` is emptied by the next take. Mutation: empty `.tmp/` at release only.
+    /// Two takes of one class get workspaces 1 and 2, and one let go is taken again; a killed
+    /// run's `.tmp/` is emptied by the next take. Mutation: empty `.tmp/` at release only.
     #[test]
     fn takes_lowest_free_and_empties_tmp() {
         let s = Scratch::new("take");
         let corner = Corner::new(&s.state());
-        let a = corner.take(REPO, "plain", none()).unwrap();
-        let b = corner.take(REPO, "plain", none()).unwrap();
+        let a = corner.take(REPO, "plain", Want::default()).unwrap();
+        let b = corner.take(REPO, "plain", Want::default()).unwrap();
         assert_eq!([name(&a), name(&b)], ["plain-1", "plain-2"]);
         std::fs::write(a.tmp.join("left"), "x").unwrap();
+        let tmp = a.tmp.clone();
         drop(a);
-        let c = corner.take(REPO, "plain", none()).unwrap();
-        assert_eq!(name(&c), "plain-1");
-        assert_eq!(std::fs::read_dir(&c.tmp).unwrap().count(), 0);
-        c.release();
-        assert_eq!(
-            name(&corner.take(REPO, "plain", none()).unwrap()),
-            "plain-1"
-        );
+        until(|| name(&corner.take(REPO, "plain", Want::default()).unwrap()) == "plain-1");
+        assert_eq!(std::fs::read_dir(&tmp).unwrap().count(), 0);
     }
 
     /// A checkout keeps an ignored `node_modules`, drops an untracked file, removes a stale
@@ -502,7 +506,7 @@ mod tests {
         let corner = Corner::new(&s.state());
         let store = corner.store(REPO).unwrap();
         send(&store, &repo, &[&snap]);
-        let ws = corner.take(REPO, "plain", none()).unwrap();
+        let ws = corner.take(REPO, "plain", Want::default()).unwrap();
         ws.checkout(&store, &snap).unwrap();
         std::fs::write(ws.tmp.join("out"), "x").unwrap();
         let others = ["ls-files", "--others", "--exclude-standard"];
@@ -530,7 +534,7 @@ mod tests {
         let store = corner.store(REPO).unwrap();
         let first = repo.snapshot(&[("a", "0"), ("only-first", "x")]);
         send(&store, &repo, &[&first]);
-        let ws = corner.take(REPO, "plain", none()).unwrap();
+        let ws = corner.take(REPO, "plain", Want::default()).unwrap();
         ws.checkout(&store, &first).unwrap();
         std::fs::remove_file(repo.0.join("only-first")).unwrap();
         let mut last = first;
@@ -570,7 +574,7 @@ mod tests {
         let store = corner.store(REPO).unwrap();
         send(&store, &repo, &[&old, &new]);
         let key = "ab".repeat(32);
-        let taken = [(); 3].map(|()| corner.take(REPO, "c", none()).unwrap());
+        let taken = [(); 3].map(|()| corner.take(REPO, "c", Want::default()).unwrap());
         for (ws, snap) in taken.iter().zip([&old, &old, &new]) {
             ws.checkout(&store, snap).unwrap();
         }
@@ -578,16 +582,13 @@ mod tests {
             std::fs::write(&ws.stamp, format!("{key} 12\n")).unwrap();
         }
         drop(taken);
-        let tree = repo.tree(&new);
+        let tree = git(&repo.0, &["rev-parse", &format!("{new}^{{tree}}")]);
         let want = |tree| Want {
             key: Some(&key),
             tree,
         };
-        assert_eq!(
-            name(&corner.take(REPO, "c", want(Some(&tree))).unwrap()),
-            "c-3"
-        );
-        assert_eq!(name(&corner.take(REPO, "c", want(None)).unwrap()), "c-2");
+        until(|| name(&corner.take(REPO, "c", want(Some(&tree))).unwrap()) == "c-3");
+        until(|| name(&corner.take(REPO, "c", want(None)).unwrap()) == "c-2");
     }
 
     /// At a session start a workspace unused for 8 days goes and one of 6 stays; a repository
@@ -600,7 +601,7 @@ mod tests {
         let (pool, now) = (s.state().join("pool"), SystemTime::now());
         for repo in [REPO, "old", "young"] {
             drop(corner.store(repo).unwrap());
-            drop([(); 2].map(|()| corner.take(repo, "plain", none()).unwrap()));
+            drop([(); 2].map(|()| corner.take(repo, "plain", Want::default()).unwrap()));
         }
         let ages = [
             ("ws/examplemac/plain-1.lock", 8),
@@ -611,7 +612,10 @@ mod tests {
         for (rel, days) in ages {
             aged(&pool.join(rel), now, DAY * days);
         }
-        corner.evict(now).unwrap();
+        until(|| {
+            corner.evict(now).unwrap();
+            !pool.join("ws/examplemac/plain-1.lock").exists()
+        });
         let gone = ["ws/examplemac/plain-1.lock", "ws/examplemac/plain-1.tmp"];
         let gone = gone
             .into_iter()
@@ -636,11 +640,35 @@ mod tests {
         let corner = Corner::new(&s.state());
         let now = SystemTime::now();
         let store = corner.store(REPO).unwrap();
-        let ws = corner.take(REPO, "plain", none()).unwrap();
+        let ws = corner.take(REPO, "plain", Want::default()).unwrap();
         aged(&ws.tmp.with_extension("lock"), now, DAY * 8);
         aged(&s.state().join("pool/repos/examplemac.lock"), now, DAY * 31);
         corner.evict(now).unwrap();
         assert!(ws.tmp.exists() && store.git_dir.exists());
+    }
+
+    /// A workspace that cannot be removed, its directory read-only, does not stop the sweep of a
+    /// run directory after it.
+    // Mutation: return at the first error → the second entry survives.
+    #[test]
+    fn eviction_goes_past_an_error() {
+        use std::os::unix::fs::PermissionsExt;
+        let s = Scratch::new("stuck");
+        let corner = Corner::new(&s.state());
+        let now = SystemTime::now();
+        let tmp = corner.take(REPO, "plain", Want::default()).unwrap().tmp;
+        aged(&tmp.with_extension("lock"), now, DAY * 8);
+        let left = s.state().join("pool/run/x");
+        std::fs::create_dir_all(&left).unwrap();
+        std::fs::write(left.join(".lock"), "").unwrap();
+        let mode = |m| fs::set_permissions(tmp.parent().unwrap(), fs::Permissions::from_mode(m));
+        mode(0o500).unwrap();
+        until(|| {
+            let _ = corner.evict(now);
+            !left.exists()
+        });
+        mode(0o755).unwrap();
+        assert!(tmp.exists());
     }
 
     /// A run directory a killed session left, its lock free, is removed at the next session

@@ -3,9 +3,10 @@
 #![allow(dead_code)]
 
 use std::fs::File;
-use std::io::{Seek, Write};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 /// A directory of its own for one test, removed when it ends: the peer's state directory, not
 /// made yet, is `state`, the repository `repo`.
@@ -71,7 +72,7 @@ impl Repo {
         git(&self.0, &["commit-tree", &tree, "-m", "snapshot"])
     }
 
-    /// A thin pack of `tip` without what `bases` have, in a file read from its start, and its
+    /// A thin pack of `tip` without what `bases` have, in a file beside the repository, and its
     /// length.
     pub fn pack(&self, tip: &str, bases: &[&str]) -> (File, u64) {
         let mut child = Command::new("git")
@@ -90,27 +91,18 @@ impl Repo {
         drop(stdin);
         let out = child.wait_with_output().unwrap();
         assert!(out.status.success());
-        let mut file = tempfile(&self.0);
-        file.write_all(&out.stdout).unwrap();
-        file.rewind().unwrap();
-        (file, out.stdout.len() as u64)
-    }
-
-    /// The tree of `commit`.
-    pub fn tree(&self, commit: &str) -> String {
-        git(&self.0, &["rev-parse", &format!("{commit}^{{tree}}")])
+        let path = self.0.with_extension("pack");
+        std::fs::write(&path, &out.stdout).unwrap();
+        (File::open(path).unwrap(), out.stdout.len() as u64)
     }
 }
 
-/// A file beside `dir`, unlinked once open.
-fn tempfile(dir: &Path) -> File {
-    let path = dir.with_extension(format!("pack-{}", std::process::id()));
-    let file = File::options()
-        .read(true)
-        .write(true)
-        .create_new(true)
-        .open(&path)
-        .unwrap();
-    std::fs::remove_file(&path).unwrap();
-    file
+/// Polls `cond` for up to 10 s. A child that another thread of the test process forks holds that
+/// process's locks until it execs, so a lock let go here may stay held for a moment.
+pub fn until(mut cond: impl FnMut() -> bool) {
+    let end = Instant::now() + Duration::from_secs(10);
+    while !cond() {
+        assert!(Instant::now() < end, "not within 10 s");
+        std::thread::sleep(Duration::from_millis(5));
+    }
 }

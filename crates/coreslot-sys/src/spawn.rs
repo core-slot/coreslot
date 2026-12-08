@@ -620,7 +620,9 @@ fn last_of_each(env: &[(OsString, OsString)]) -> Vec<(&OsStr, &OsStr)> {
     out
 }
 
-fn resolve(program: &OsStr, search: Search) -> Result<PathBuf, SpawnError> {
+/// The program a spawn of `program` would run, found as `search` says; a name with a slash is
+/// returned as given, unchecked.
+pub fn resolve(program: &OsStr, search: Search) -> Result<PathBuf, SpawnError> {
     if program.as_bytes().contains(&b'/') {
         return Ok(PathBuf::from(program));
     }
@@ -654,7 +656,7 @@ fn resolve(program: &OsStr, search: Search) -> Result<PathBuf, SpawnError> {
 }
 
 /// Whether `path` is a file, not a directory, with an execute bit set, as Go's `os/exec` checks.
-fn is_executable(path: &Path) -> bool {
+pub fn is_executable(path: &Path) -> bool {
     std::fs::metadata(path).is_ok_and(|m| !m.is_dir() && m.permissions().mode() & 0o111 != 0)
 }
 
