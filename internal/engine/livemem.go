@@ -114,7 +114,7 @@ func (e *Engine) sampler(cfg config.Config, m config.Machine) func() (watch.Samp
 			return watch.Sample{}, err
 		}
 		now := e.clock.Realtime()
-		s := watch.Sample{Host: host, Jobs: runningJobs(holds, now),
+		s := watch.Sample{Host: host, Jobs: runningJobs(holds, now), Oldest: oldestLive(holds),
 			HeadroomMiB: m.HeadroomMiB, ReserveMiB: cfg.ReserveMiB, HeadroomOK: m.HeadroomOK}
 		for _, h := range holds {
 			s.Live = append(s.Live, h.name)
@@ -125,6 +125,18 @@ func (e *Engine) sampler(cfg config.Config, m config.Machine) func() (watch.Samp
 		}
 		return s, nil
 	}
+}
+
+// oldestLive is the hold a stop round never stops (PROTOCOL.md section 23.5): of the holds whose
+// command has not ended, running or not, the oldest by arrival, of equal arrivals the smallest name.
+func oldestLive(holds []liveHold) (oldest string) {
+	var at int64
+	for _, h := range holds {
+		if !h.unparsed && !h.body.ChildExited && (oldest == "" || h.body.ArrivalNS < at || (h.body.ArrivalNS == at && h.name < oldest)) {
+			oldest, at = h.name, h.body.ArrivalNS
+		}
+	}
+	return oldest
 }
 
 // runningJobs are the watch jobs of holds at nowNS, each with the normal share its own run wrote:

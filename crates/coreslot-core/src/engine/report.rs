@@ -551,7 +551,7 @@ impl Engine {
             configured: cfg.as_ref().ok().and_then(|c| c.configured.watch_mode),
             enforce_round_live: !d.observed && live.iter().any(listed),
             next_victim: fresh
-                .then(|| stop_preview(d, &watch.holds, Mib(1), HostNs(host_now)))
+                .then(|| stop_preview(d, &watch.holds, &live, Mib(1), HostNs(host_now)))
                 .and_then(|stop| stop.into_iter().next()),
             learning: (watch.holds.iter())
                 .filter(|h| fresh && !h.learned && running(h))

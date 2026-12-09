@@ -8,6 +8,16 @@ current and the CLI surface.
 
 ## Unreleased
 
+## v0.16.1 (2026-12-09)
+
+### Fixed
+
+- A stop round at the memory floor could leave the newest job running and stop nothing. When the oldest job's own
+  coreslot run had not ticked for more than 6 s, which is likely at the floor, the round spared the next-oldest
+  running job in its place; with two jobs that was the only one it could stop. The round now spares only the oldest
+  live job whose command has not ended, running or not, so with that job starved it stops the newest one. `status`
+  names the next victim by the same rule, and so does the Go reference client.
+
 ## v0.16.0 (2026-12-08)
 
 A memory level. `coreslot memory` sets how much memory admission keeps free on this machine: the default, `max`,
