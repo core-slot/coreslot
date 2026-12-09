@@ -17,6 +17,7 @@ use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use home::run::{calm, floor};
 use home::{Home, SETTLE, kill, until, within};
 use serde_json::{Value, json};
 
@@ -26,8 +27,6 @@ const NONCE: &str = "0123456789abcdef0123456789abcdef";
 /// How long after the lease's end, or the proxy's death, the command's group is gone: the 5 s
 /// between SIGTERM and SIGKILL, and some.
 const GROUP_END: Duration = Duration::from_secs(7);
-/// A restart that needs no calm, and stop rounds with no pause between them.
-const NO_PAUSE: &str = "CalmS 0\nPostKillS 0\nDecomp 0\nSwapIns 0\nHasPSI 0\n";
 /// The peer's own sizing of a stage's `prepare`, a run of the label `P:prepare` without `--mem`.
 const NEEDS: &str = "[needs.\"P:prepare\"]\nmem = \"100M\"\n";
 /// Two `prepare` keys: 64 lowercase hex, as the home's digest of `prepare`'s inputs is.
@@ -192,9 +191,7 @@ fn gone(pids: &[String]) -> bool {
 /// A session whose command printed `one`, was stopped for memory once, and waits to restart
 /// through the peer's queue; started again, it prints `two`.
 fn restarting(h: &Home) -> Session {
-    h.s.readings(&format!(
-        "{NO_PAUSE}SwapUsedMiB 0\nSwapFreeMiB 1048576\nVMVolumeFreeMiB 1048576\n"
-    ));
+    h.s.readings(&calm(0));
     let marker = h.s.0.join("marker");
     let script = "if [ -e \"$0\" ]; then echo two; else touch \"$0\"; echo one; sleep 60; fi";
     let mut offer = offer(300, 0, &["/bin/sh", "-c", script, marker.to_str().unwrap()]);
@@ -208,9 +205,7 @@ fn restarting(h: &Home) -> Session {
         let held = h.s.hold_of("P");
         held.is_some_and(|(n, _)| running.iter().any(|r| r.name == n))
     });
-    h.s.readings(&format!(
-        "{NO_PAUSE}SwapUsedMiB 1024\nSwapFreeMiB 0\nVMVolumeFreeMiB 0\nMemAvailableMiB 0\n"
-    ));
+    h.s.readings(&floor(1024));
     until("the stop", || s.stderr().contains("memory stop 1 of 3: "));
     until("the restart's ticket", || h.tickets().len() == 1);
     s
@@ -298,6 +293,26 @@ fn lease_lapse_withdraws_waiting_proxy() {
     std::fs::write(h.s.0.join("hooks/realtime-offset"), "31s").unwrap();
     let lapse = Duration::from_secs(3);
     within(lapse, "the ticket's end", || h.tickets().is_empty());
+}
+
+/// One answer, marked with the request's nonce: `protocol` for another pool number whatever its
+/// other keys, `invalid` for a request it cannot read; then `pool-serve` exits 0. A killed
+/// session's run directory is removed first. Mutation: start the session without the eviction.
+#[test]
+fn serve_answers_protocol_and_invalid() {
+    let h = Home::new("serve-answers", PEER, "", false);
+    let left = h.s.state().join("pool/run/x");
+    std::fs::create_dir_all(&left).unwrap();
+    std::fs::write(left.join(".lock"), "").unwrap();
+    let (mut other, mut bad) = (offer(100, 0, &["sh"]), offer(100, 0, &["sh"]));
+    other["pool"] = json!(3);
+    other.as_object_mut().unwrap().remove("label");
+    bad["argv"] = json!("sh");
+    for (request, why) in [(other, "protocol"), (bad, "invalid")] {
+        let mut s = open(&h, &request, b"");
+        assert_eq!(s.next("withdrawn")["why"], why);
+        assert!(s.child.wait().unwrap().success() && !left.exists());
+    }
 }
 
 /// `coreslot cancel` of the proxy's ticket there: `withdrawn` with the name its verdict gives.
@@ -524,9 +539,7 @@ fn go_after_admission_starts_in_workspace() {
 fn restart_after_go_keeps_stream() {
     let h = Home::new("serve-restart", PEER, "", true);
     let s = restarting(&h);
-    h.s.readings(&format!(
-        "{NO_PAUSE}SwapUsedMiB 2048\nSwapFreeMiB 1048576\nVMVolumeFreeMiB 1048576\n"
-    ));
+    h.s.readings(&calm(2048));
     assert_eq!(s.verdict(), "exit=0");
     assert_eq!(s.after(), format!("one\ntwo\n{}", mark("end")));
     let err = s.stderr();
@@ -559,17 +572,6 @@ fn stage(h: &Home, offer: &Value, go: &[u8]) {
     kill("-HUP", &group);
 }
 
-/// The path of the file `name` in the test's directory.
-fn marker(h: &Home, name: &str) -> String {
-    h.s.0.join(name).to_str().unwrap().to_owned()
-}
-
-/// How many lines the file `name` has: one for each `prepare` or command that wrote it.
-fn count(h: &Home, name: &str) -> usize {
-    let text = std::fs::read_to_string(marker(h, name)).unwrap_or_default();
-    text.lines().count()
-}
-
 /// The stamps of the peer's workspaces, each as it reads.
 fn stamps(h: &Home) -> Vec<String> {
     let dir = std::fs::read_dir(h.s.state().join("pool/ws/examplemac"));
@@ -586,11 +588,11 @@ fn stamps(h: &Home) -> Vec<String> {
 #[test]
 fn stage_outlives_home_and_stamps() {
     let h = Home::new("serve-stage-outlives", PEER, NEEDS, false);
-    let prepare = format!("sleep 1; echo >> '{}'", marker(&h, "prepared"));
+    let prepare = format!("sleep 1; echo >> '{}'", h.marker("prepared").0);
     let offer = prepared(&prepare, KEY, &["true"]);
     stage(&h, &offer, &go(&h, &[("f", "x")]));
     until("the stamp", || stamps(&h) == [format!("{KEY}\n")]);
-    assert_eq!(count(&h, "prepared"), 1);
+    assert_eq!(h.marker("prepared").1, 1);
 }
 
 /// A stage, then `go` of the same commit and key while a lower workspace of the class is free: one
@@ -600,28 +602,28 @@ fn stage_outlives_home_and_stamps() {
 fn staged_workspace_reused_at_go() {
     let h = Home::new("serve-staged-reused", PEER, NEEDS, false);
     let (prepare, ran) = (
-        format!("echo >> '{}'", marker(&h, "prepared")),
-        marker(&h, "ran"),
+        format!("echo >> '{}'", h.marker("prepared").0),
+        h.marker("ran").0,
     );
     let offer = prepared(&prepare, KEY, &["/bin/sh", "-c", "echo >> \"$0\"", &ran]);
-    // Workspace 1 of the class, held through the stage, which then takes workspace 2.
-    let fnv = |h: u64, b: u8| (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3);
-    let class = format!("{:016x}", prepare.bytes().fold(0xcbf2_9ce4_8422_2325, fnv));
-    let ws = h.s.state().join("pool/ws/examplemac");
-    std::fs::create_dir_all(&ws).unwrap();
-    let held = File::create(ws.join(format!("{class}-1.lock"))).unwrap();
-    held.lock().unwrap();
     let repo = pool::Repo(h.repo());
     let commit = repo.snapshot(&[("f", "x")]);
     stage(&h, &offer, &pack(&repo, &commit, &[]));
     until("the stamp", || stamps(&h) == [format!("{KEY}\n")]);
-    drop(held);
+    // A lower workspace of the class than the staged one, free and stamped with nothing.
+    let ws = h.s.state().join("pool/ws/examplemac");
+    let names = std::fs::read_dir(&ws)
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name());
+    let class = names.filter_map(|n| Some(n.to_str()?.strip_suffix("-1.lock")?.to_owned()));
+    File::create(ws.join(format!("{}-0.lock", class.last().unwrap()))).unwrap();
     // The commit is a base now: `go` and a second stage send no pack, and nothing prepares again.
     let zero = format!("go {commit} 0\n");
     let s = open(&h, &offer, zero.as_bytes());
     assert_eq!(s.verdict(), "exit=0");
     stage(&h, &offer, zero.as_bytes());
-    assert_eq!((count(&h, "prepared"), count(&h, "ran")), (1, 1));
+    assert_eq!((h.marker("prepared").1, h.marker("ran").1), (1, 1));
 }
 
 /// `go` 1 s after a stage whose `prepare` takes 20 s: the run starts at once in another
@@ -630,22 +632,22 @@ fn staged_workspace_reused_at_go() {
 #[test]
 fn go_never_waits_for_stage() {
     let h = Home::new("serve-stage-busy", PEER, NEEDS, false);
-    let fast = marker(&h, "fast");
+    let fast = h.marker("fast").0;
     // The stage's `prepare` finds no `fast` and sleeps; the one at `go` finds it.
     let prepare = format!(
         "echo >> '{}'; [ -e '{fast}' ] || sleep 20",
-        marker(&h, "prepared")
+        h.marker("prepared").0
     );
     let offer = prepared(&prepare, KEY, &["true"]);
     stage(&h, &offer, &go(&h, &[("f", "x")]));
-    until("the stage's prepare", || count(&h, "prepared") == 1);
+    until("the stage's prepare", || h.marker("prepared").1 == 1);
     std::fs::write(&fast, "").unwrap();
     std::thread::sleep(Duration::from_secs(1));
     let at = Instant::now();
     let s = open(&h, &offer, &go(&h, &[("f", "x")]));
     assert_eq!(s.verdict(), "exit=0");
     assert!(at.elapsed() < Duration::from_secs(3), "{:?}", at.elapsed());
-    assert_eq!(count(&h, "prepared"), 2);
+    assert_eq!(h.marker("prepared").1, 2);
     let staged = h.s.hold_of("P:prepare").unwrap().1.pid.get().to_string();
     assert!(kill("-TERM", &staged));
     until("the stage's end", || h.s.hold_of("P:prepare").is_none());
@@ -657,18 +659,18 @@ fn go_never_waits_for_stage() {
 fn failed_stage_prepare_reruns_in_reservation() {
     let h = Home::new("serve-stage-fails", PEER, NEEDS, false);
     let (prepare, ran) = (
-        format!("echo >> '{}'; exit 1", marker(&h, "prepared")),
-        marker(&h, "ran"),
+        format!("echo >> '{}'; exit 1", h.marker("prepared").0),
+        h.marker("ran").0,
     );
     let offer = prepared(&prepare, KEY, &["/usr/bin/touch", &ran]);
     stage(&h, &offer, &go(&h, &[("f", "x")]));
     until("the stage's end", || {
-        count(&h, "prepared") == 1 && h.s.hold_of("P:prepare").is_none()
+        h.marker("prepared").1 == 1 && h.s.hold_of("P:prepare").is_none()
     });
     assert!(stamps(&h).is_empty());
     let s = open(&h, &offer, &go(&h, &[("f", "x")]));
     assert_eq!(s.verdict(), "lost=prepare exit=1");
-    assert_eq!((count(&h, "prepared"), count(&h, "ran")), (2, 0));
+    assert_eq!((h.marker("prepared").1, h.marker("ran").1), (2, 0));
 }
 
 /// Key A prepared; key B's `prepare` killed midway by the lease; key A then prepares again, since
@@ -676,10 +678,10 @@ fn failed_stage_prepare_reruns_in_reservation() {
 #[test]
 fn stamp_removed_before_prepare() {
     let h = Home::new("serve-stamp", PEER, NEEDS, false);
-    let hang = marker(&h, "hang");
+    let hang = h.marker("hang").0;
     let prepare = format!(
         "echo >> '{}'; [ ! -e '{hang}' ] || sleep 60",
-        marker(&h, "prepared")
+        h.marker("prepared").0
     );
     let run = |key| {
         open(
@@ -692,10 +694,10 @@ fn stamp_removed_before_prepare() {
     assert_eq!(stamps(&h), [format!("{KEY}\n")]);
     std::fs::write(&hang, "").unwrap();
     let b = run(OTHER);
-    until("B's prepare", || count(&h, "prepared") == 2);
+    until("B's prepare", || h.marker("prepared").1 == 2);
     drop(b);
     assert_eq!(stamps(&h), Vec::<String>::new());
     std::fs::remove_file(&hang).unwrap();
     assert_eq!(run(KEY).verdict(), "exit=0");
-    assert_eq!(count(&h, "prepared"), 3);
+    assert_eq!(h.marker("prepared").1, 3);
 }

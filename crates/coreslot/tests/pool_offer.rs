@@ -11,7 +11,11 @@ use std::collections::BTreeSet;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use home::{ALPHA, ANYWHERE, BOUND, Home, LINE, POOL, SETTLE, kill, lines, settled, until, within};
+use home::run::{calm, floor};
+use home::{
+    ALPHA, ANYWHERE, BOUND, Home, LINE, OFFER, POOL, READY, SETTLE, kill, lines, settled, until,
+    within,
+};
 
 /// What a run outside git says.
 const NOT_GIT: &str = "coreslot: this run stays here: not in a git work tree";
@@ -19,10 +23,6 @@ const NOT_GIT: &str = "coreslot: this run stays here: not in a git work tree";
 const BAD_POOL: &str = "coreslot: [pool] in config.toml: [pool] is not a table";
 /// A command that lasts until its run is finished or dropped: `$0` is the release file.
 const HELD: &str = "while [ ! -e \"$0\" ]; do sleep 0.1; done";
-/// A peer's answer that it is eligible.
-const OFFER: &str = r#"{"ev":"offer","eligible":true,"missing":[],"bases":[],"prepared":false}"#;
-/// A peer's answer that its proxy was admitted there.
-const READY: &str = r#"{"ev":"ready","d_s":null,"prepared":false,"forced":false}"#;
 
 /// Without `[pool]` an opted-in run waits as today: no ssh, no `pool/`, nothing said but its
 /// notice and its waiting line. Mutation: offer to `where`'s hosts when there is no `[pool]`.
@@ -86,9 +86,7 @@ fn never_offers() {
     let config = format!("[memory]\nreserve = \"3096M\"\n{POOL}");
     let mut r = Home::new("never-restart", &config, ANYWHERE, false);
     r.env.push(("CORESLOT_TESTHOOK_HEADROOM_MIB", "4096"));
-    let quiet = "CalmS 0\nPostKillS 0\nDecomp 0\nSwapIns 0\nHasPSI 0\n";
-    let roomy = "SwapFreeMiB 1048576\nVMVolumeFreeMiB 1048576\n";
-    r.s.readings(&format!("{quiet}{roomy}"));
+    r.s.readings(&calm(0));
     let release = r.s.0.join("release");
     let release = release.to_str().unwrap();
     let flags = ["--mem", "300M", "--", "/bin/sh", "-c", HELD, release];
@@ -102,13 +100,12 @@ fn never_offers() {
         run
     };
     let (older, run) = (start("a"), start("t"));
-    let floor = "SwapUsedMiB 1024\nSwapFreeMiB 0\nVMVolumeFreeMiB 0\nMemAvailableMiB 0\n";
-    r.s.readings(&format!("{quiet}{floor}"));
+    r.s.readings(&floor(1024));
     let err = settled(&run, 1);
     assert_eq!(r.sessions(None), 0, "{err}");
     // Ended here, while the release file exists: a run killed on drop leaves its command polling
     // for a file that the home's removal takes away.
-    r.s.readings(&format!("{quiet}{roomy}"));
+    r.s.readings(&calm(0));
     older.finish();
     run.finish();
 }
@@ -250,11 +247,6 @@ fn ssh_env_is_cleared() {
     assert!(argv.contains("pool-serve"), "{argv}");
 }
 
-/// Whether `host`'s first session has ended: its ssh, the shim, is gone.
-fn ended(h: &Home, host: &str) -> bool {
-    !kill("-0", &h.first(host, "pid"))
-}
-
 /// A `ready` that fails the confirm test (the run arrived 1 s ago) closes its session, and the
 /// next waiting line offers the run to that peer again. Mutation: decline the peer for the run,
 /// and the next line opens no session.
@@ -263,7 +255,7 @@ fn declined_ready_reoffered_later() {
     let h = Home::new("declined", ALPHA, ANYWHERE, true);
     h.set("alpha", "answer", &format!("{OFFER}\n{READY}"));
     let run = h.wait("t", &[]);
-    until("the declined session's end", || ended(&h, "alpha"));
+    until("the declined session's end", || h.ended("alpha", 0));
     assert_eq!(lines(&run), 1, "{}", run.stderr());
     let err = settled(&run, 2);
     assert_eq!(h.sessions(Some("alpha")), 2, "{err}");
@@ -293,7 +285,7 @@ fn interrupt_closes_sessions() {
     h.first("alpha", "req");
     h.first("beta", "req");
     assert!(kill("-INT", &run.child.borrow().id().to_string()));
-    let both = || ended(&h, "alpha") && ended(&h, "beta");
+    let both = || h.ended("alpha", 0) && h.ended("beta", 0);
     within(Duration::from_secs(1), "both sessions' end", both);
     assert_eq!(run.exited(BOUND), Some(130), "{}", run.stderr());
 }

@@ -454,3 +454,24 @@ fn nothing_has_run_and_nothing_is_created() {
         assert!(names.is_empty(), "{args:?}");
     }
 }
+
+/// `doctor --reset` leaves `pool/`, which is no part of the format. Mutation: count `pool` among
+/// the leftovers a reset removes.
+#[test]
+fn reset_leaves_corner() {
+    let s = Scratch::new("reset-pool");
+    drop(ok(Store::open(&s.state())));
+    let kept = [
+        "pool/repos/examplemac.git/HEAD",
+        "pool/ws/examplemac/plain-1.lock",
+        "pool/run/x/.lock",
+    ];
+    for rel in kept {
+        s.write(rel, "");
+    }
+    let (_, out, _) = doctor(&s.state(), &["--reset"]);
+    assert!(out.contains("reset: removed "), "{out}");
+    for rel in kept {
+        assert!(s.state().join(rel).exists(), "{rel}");
+    }
+}

@@ -21,7 +21,7 @@ use coreslot_core::spec::{Label, Mib};
 use coreslot_core::store::watch::WatchState;
 use coreslot_core::wire::bodies::{Hold, Ticket};
 use serde_json::Value;
-use support::{BOUND, Run, Scratch, until};
+use support::{BOUND, Run, Scratch, calm, floor, until};
 
 /// A command that waits for the file named by its first argument, at most 60 s.
 const WAIT: &str = "i=0; while [ ! -e \"$0\" ] && [ $i -lt 600 ]; do sleep 0.1; i=$((i+1)); done";
@@ -29,17 +29,6 @@ const WAIT: &str = "i=0; while [ ! -e \"$0\" ] && [ $i -lt 600 ]; do sleep 0.1; 
 const CONFIG: &str = "[memory]\nreserve = \"3096M\"\n[telemetry]\nenabled = true\n";
 /// The ask after a floor stop.
 const ASK: &str = "the whole machine ran out of memory (swap nearly full); free memory outside coreslot (close something)\n";
-/// A restart that needs no calm, and stop rounds with no pause between them.
-const NO_PAUSE: &str = "CalmS 0\nPostKillS 0\nDecomp 0\nSwapIns 0\nHasPSI 0\n";
-
-/// A calm machine with `used` MiB of swap in use, and one with no swap room left whose swap use
-/// grew to `used`.
-fn calm(used: u64) -> String {
-    format!("{NO_PAUSE}SwapUsedMiB {used}\nSwapFreeMiB 1048576\nVMVolumeFreeMiB 1048576\n")
-}
-fn floor(used: u64) -> String {
-    format!("{NO_PAUSE}SwapUsedMiB {used}\nSwapFreeMiB 0\nVMVolumeFreeMiB 0\nMemAvailableMiB 0\n")
-}
 
 /// A directory of its own for one test, its configuration `CONFIG`.
 fn scratch(name: &str) -> Scratch {

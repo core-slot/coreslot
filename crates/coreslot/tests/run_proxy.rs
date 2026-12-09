@@ -22,12 +22,10 @@ use coreslot_core::spec::PoolName;
 use coreslot_core::wire::bodies::Ticket;
 use coreslot_sys::spawn::{Child, Group, Search, SpawnSpec};
 use serde_json::{Value, json};
-use support::{BIN, Killed, Scratch, until};
+use support::{BIN, Killed, Scratch, calm, floor, until};
 
 /// A command that waits for the file named by its first argument, at most 60 s.
 const WAIT: &str = "i=0; while [ ! -e \"$0\" ] && [ $i -lt 600 ]; do sleep 0.1; i=$((i+1)); done";
-/// A restart that needs no calm, and stop rounds with no pause between them.
-const NO_PAUSE: &str = "CalmS 0\nPostKillS 0\nDecomp 0\nSwapIns 0\nHasPSI 0\n";
 
 /// A directory of its own for one test: a room of 1000 MiB in a headroom of 4096 MiB.
 fn scratch(name: &str) -> Scratch {
@@ -216,15 +214,6 @@ impl Scratch {
             d
         })
     }
-}
-
-/// A calm machine with `used` MiB of swap in use, and one with no swap room left whose swap use
-/// grew to `used`.
-fn calm(used: u64) -> String {
-    format!("{NO_PAUSE}SwapUsedMiB {used}\nSwapFreeMiB 1048576\nVMVolumeFreeMiB 1048576\n")
-}
-fn floor(used: u64) -> String {
-    format!("{NO_PAUSE}SwapUsedMiB {used}\nSwapFreeMiB 0\nVMVolumeFreeMiB 0\nMemAvailableMiB 0\n")
 }
 
 /// P, which arrives here 1 s after T but arrived 5 s ago at its home, waits ahead of T behind A.
