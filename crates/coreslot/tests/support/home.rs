@@ -236,8 +236,13 @@ pub fn settled(run: &Run, n: usize) -> String {
     run.stderr()
 }
 
-/// `kill SIG PID`: whether it found the process.
+/// `kill SIG PID`: whether it found the process. One process only: procps before 4.0.5 reads a
+/// negative pid by its first digit, so a group is signalled through `kill_group`.
 pub fn kill(sig: &str, pid: &str) -> bool {
+    assert!(
+        !pid.trim().starts_with('-'),
+        "a group through kill_group: {pid}"
+    );
     let mut kill = Command::new("/bin/kill");
     kill.args([sig, pid.trim()]).stderr(Stdio::null());
     kill.status().unwrap().success()
