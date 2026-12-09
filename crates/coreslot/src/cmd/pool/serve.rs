@@ -215,9 +215,9 @@ fn workspace(
 
 /// A stage of an offer this machine can take: `pack <commit> <n>` and the pack, a workspace
 /// checked out at the commit and let go; then, unless its stamp has the key, `prepare` started
-/// as a budgeted run, just ahead of its run's proxy here, that takes the workspace's lock without waiting once admitted (busy, it
-/// skips), in the tree, in a session of its own with no descriptor of this one: it outlives the
-/// session and the home, and nothing waits for it.
+/// as a budgeted run, just ahead of its run's proxy here, that takes the workspace's lock without
+/// waiting once admitted (busy, it skips), in the tree, in a session of its own with no
+/// descriptor of this one: it outlives the session and the home, and nothing waits for it.
 fn stage(
     (req, corner): (&OfferRequest, &Corner),
     event: &PeerEvent,

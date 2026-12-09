@@ -11,7 +11,8 @@ current and the CLI surface.
 ### Fixed
 
 - A run whose other machine says `ready` before a send would pay is offered there again the moment
-  it would, not at its next waiting line 30 s later; a run that arrived later no longer goes first.
+  it would, not at its next waiting line 30 s later, so it goes about 61 s after its arrival
+  rather than 91 s; runs that arrived within about a second of each other can still swap.
 - A label's `prepare` staged on another machine is queued there just ahead of its own run, so it
   runs while the run waits there rather than after it.
 - A host in `[pool.hosts]` named as this machine is left out, so one `config.toml` can list every

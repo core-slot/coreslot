@@ -57,9 +57,10 @@ When unsure, --restart=no.";
 /// The request of the run `opts`: its label (`--label`, else the automatic one), its need
 /// (`--mem`, else the needs file's `mem` for the label, else what the label's last counted runs
 /// in `store` needed, else 1 MiB for a container client, else the machine's cold start) and the
-/// label's typical run time; with `--arrival`, its arrival then, else with `--age` that long ago. It writes nothing: `paths`
-/// and `store` are `None` where the state directory cannot be located or read. A needs file that
-/// cannot be read, or a label entry that does not parse, is one notice and no entry.
+/// label's typical run time; with `--arrival`, its arrival then, else with `--age` that long
+/// ago. It writes nothing: `paths` and `store` are `None` where the state directory cannot be
+/// located or read. A needs file that cannot be read, or a label entry that does not parse, is
+/// one notice and no entry.
 pub fn request(opts: &RunOpts, paths: Option<&Paths>, store: Option<&Store>, io: &mut Io) -> Asked {
     let label = opts
         .label

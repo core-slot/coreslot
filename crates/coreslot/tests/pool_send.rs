@@ -327,9 +327,9 @@ fn pack_failure_stops_the_beat() {
 /// A stage whose `prepare` ran to its stamp there while the proxy waited, then `go`: `prepare` ran
 /// once, in the stage, and the command once. Its `prepare` is longer than a pipe holds, fits
 /// beside the peer's hold where the run does not, and is enqueued there after a pack of 2 s.
-/// Mutations: write the stage's line into its pipe
-/// before the stage runs, and it is cut: `prepare` runs at `go` instead; enqueue the stage's
-/// `prepare` at the run's age, behind its proxy, and it does not start while the hold lives.
+/// Mutations: write the stage's line into its pipe before the stage runs, and it is cut:
+/// `prepare` runs at `go` instead; enqueue the stage's `prepare` at the run's age, behind its
+/// proxy, and it does not start while the hold lives.
 #[test]
 fn staged_run_skips_prepare_end_to_end() {
     let (h, peer) = sent("send-staged", "", "[needs.\"t:prepare\"]\nmem = \"100M\"\n");

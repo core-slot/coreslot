@@ -39,7 +39,8 @@ pub struct OfferRequest {
     pub restart: String,
     pub mem_mib: Option<u64>,
     pub timeout_s: Option<u64>,
-    /// How long the run has waited, on the home's clock: no absolute time crosses machines.
+    /// How long the run has waited, on the home's clock: a home sends no time of its own clock,
+    /// and `ahead_of` is the peer's own, echoed back only to that peer, so no skew enters.
     pub age_ms: u64,
     pub needs: Vec<String>,
     pub prepare: Option<String>,
