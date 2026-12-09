@@ -45,8 +45,17 @@ fn early_ready_offered_again_when_due() {
     let h = Home::new("early-ready", ALPHA, ANYWHERE, true);
     h.set("alpha", "answer", &format!("{OFFER}\n{READY}"));
     let run = h.wait("t", &["--age", "57000"]);
-    assert_eq!(run.exited(Duration::from_secs(15)), Some(0), "{}", run.stderr());
-    assert!(run.stderr().contains("sent to alpha (waited 1m01s here)"), "{}", run.stderr());
+    assert_eq!(
+        run.exited(Duration::from_secs(15)),
+        Some(0),
+        "{}",
+        run.stderr()
+    );
+    assert!(
+        run.stderr().contains("sent to alpha (waited 1m01s here)"),
+        "{}",
+        run.stderr()
+    );
     assert_eq!(h.gos(), 1);
 }
 
