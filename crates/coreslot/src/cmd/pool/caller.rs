@@ -118,6 +118,30 @@ pub fn confirm(a: &Ask) -> bool {
         }
 }
 
+/// The least the run must have waited, since its first arrival, for [`confirm`] to take a peer's
+/// `ready`: nothing when it takes it whatever the wait (forced, or a known wait here that passes),
+/// `None` when no wait does (a known wait that fails), else at least 60 s and more than the bar.
+/// The time an early `ready`'s peer is offered the run again; `due_agrees_with_confirm` holds the
+/// two to one rule.
+pub fn due(a: &Ask) -> Option<Duration> {
+    let ship = if a.prepared || !a.has_prepare { 1 } else { 120 };
+    let d = match (a.d_there, a.d_here) {
+        (Some(there), Some(here)) => i128::from(there) - i128::from(here),
+        _ => 0,
+    };
+    let bar = (d + ship + MARGIN_S) * 1_000_000_000;
+    let ns = |w: Duration| i128::try_from(w.as_nanos()).unwrap_or(i128::MAX);
+    let least = match a.w_here {
+        _ if a.forced => 0,
+        Some(w) if ns(w) > bar => 0,
+        Some(_) => return None,
+        None => (bar + 1).max(ns(FLOOR)),
+    };
+    let secs = u64::try_from(least / 1_000_000_000).ok()?;
+    let nanos = u32::try_from(least % 1_000_000_000).ok()?;
+    Some(Duration::new(secs, nanos))
+}
+
 /// Where the run is likely to start: the peer with the smallest expected wait (unknown ones last,
 /// ties by name), or the home, `None`, when its own wait is known and smaller, or when there is
 /// no peer.
@@ -171,9 +195,10 @@ pub struct Session {
     answered: bool,
     pub bases: Vec<String>,
     pub prepared: bool,
-    /// The proxy waits there: it said `queued`, with `exp_s`.
+    /// The proxy waits there: it said `queued`, with `exp_s` and its arrival there.
     queued: bool,
     pub exp_s: Option<u64>,
+    arrival: Option<u64>,
     pub ready: Option<PeerEvent>,
 }
 
@@ -212,7 +237,9 @@ impl Session {
                 } => {
                     (self.answered, self.bases, self.prepared) = (true, bases, prepared);
                 }
-                PeerEvent::Queued { exp_s } => (self.exp_s, self.queued) = (exp_s, true),
+                PeerEvent::Queued { exp_s, arrival } => {
+                    (self.exp_s, self.arrival, self.queued) = (exp_s, arrival, true);
+                }
                 ready @ PeerEvent::Ready { .. } => self.ready = Some(ready),
                 PeerEvent::Withdrawn { why } => return Turn::Declined(format!("withdrawn: {why}")),
             }
@@ -290,6 +317,8 @@ pub struct Pool<'a> {
     w_here: Option<Duration>,
     /// The label's typical run time here.
     d_here: Option<u64>,
+    /// Each host whose `ready` came too early, and when the run is offered to it again.
+    again: BTreeMap<String, Instant>,
 }
 
 impl<'a> Pool<'a> {
@@ -354,6 +383,7 @@ impl<'a> Pool<'a> {
             key: (asked.entry.prepare.as_deref().map(|p| class(Some(p))))
                 .and_then(|class| prepare_key(&dir, &class, &asked.entry.prepare_key).ok()),
             stage: false,
+            ahead_of: None,
         };
         let end = || opts.timeout.and_then(|t| Instant::now().checked_add(t));
         kept.end = kept.end.or_else(end);
@@ -371,18 +401,22 @@ impl<'a> Pool<'a> {
             first_arrival: None,
             w_here: None,
             d_here: Some(asked.request.typical_s).filter(|&s| s > 0),
+            again: BTreeMap::new(),
         })
     }
 
-    /// Opens a session to each host without one that has not declined and is not backed off.
-    fn offer(&mut self, now: Instant) {
+    /// Opens a session to each host without one that has not declined and is not backed off;
+    /// with `again`, only to a host whose early `ready` the confirm test would now pass.
+    fn offer(&mut self, now: Instant, again: bool) {
         for (name, host) in self.hosts.clone() {
             let name = name.as_str().to_owned();
             let backed_off = self.kept.backoff.get(&name).is_some_and(|b| now < b.0);
             let declined = self.kept.declined.contains(&name);
-            if self.sessions.contains_key(&name) || declined || backed_off {
+            let due = self.again.get(&name).is_some_and(|&at| now >= at);
+            if self.sessions.contains_key(&name) || declined || backed_off || (again && !due) {
                 continue;
             }
+            self.again.remove(&name);
             match self.open(host.as_str(), now) {
                 Ok(s) => {
                     self.sessions.insert(name.clone(), s);
@@ -430,6 +464,7 @@ impl<'a> Pool<'a> {
             prepared: false,
             queued: false,
             exp_s: None,
+            arrival: None,
             ready: None,
         })
     }
@@ -490,12 +525,14 @@ impl<'a> Pool<'a> {
     fn stage(&mut self, name: &str, now: Instant) -> io::Result<()> {
         let host = self.hosts.iter().find(|(n, _)| n.as_str() == name);
         let host = host.ok_or(ErrorKind::NotFound)?.1.as_str();
-        let bases = self
-            .sessions
-            .get(name)
-            .map(|s| s.bases.clone())
-            .unwrap_or_default();
-        let line = json!({"host": host, "request": self.request(now), "bases": bases});
+        let session = self.sessions.get(name);
+        let bases = session.map(|s| s.bases.clone()).unwrap_or_default();
+        let ahead_of = session.and_then(|s| s.arrival);
+        let request = OfferRequest {
+            ahead_of,
+            ..self.request(now)
+        };
+        let line = json!({"host": host, "request": request, "bases": bases});
         let mut line = serde_json::to_vec(&line)?;
         line.push(b'\n');
         let ((in_r, in_w), (out_r, out_w)) = (io::pipe()?, io::pipe()?);
@@ -550,12 +587,16 @@ impl Around for Pool<'_> {
         self.serve(Instant::now());
     }
 
-    /// After a step that left the run waiting, a stage child that ended is recorded, and the
-    /// predicted peer is staged when it is due.
+    /// After a step that left the run waiting, a peer whose early `ready` is now due is offered the
+    /// run again, a stage child that ended is recorded, and the predicted peer is staged when it is
+    /// due.
     fn stepped(&mut self, w: Option<&Waiting>) {
         self.inner.stepped(w);
         if let Some(w) = w {
             self.w_here = w.expected;
+            if w.position <= OFFER_DEPTH {
+                self.offer(Instant::now(), true);
+            }
             self.reap_stages();
             if let Some(name) = self.stage_due().map(str::to_owned) {
                 let _ = self.stage(&name, Instant::now());
@@ -564,10 +605,10 @@ impl Around for Pool<'_> {
     }
 
     /// At most one `ready` a call: failing the confirm test, its session closes (the peer
-    /// releases) and a later line offers the run again; passing it, the session leaves the pool
-    /// with the run. Exactly one taker: adversary, races; anchor, this single-threaded wait,
-    /// which returns the one taken run, withdraws its ticket before `go` is written, and drops
-    /// every other session with the pool.
+    /// releases) and the peer is offered the run again once the test would pass, or at a later
+    /// line; passing it, the session leaves the pool with the run. Exactly one taker: adversary,
+    /// races; anchor, this single-threaded wait, which returns the one taken run, withdraws its
+    /// ticket before `go` is written, and drops every other session with the pool.
     fn taken(&mut self) -> Option<Taken> {
         let first_arrival = self.first_arrival?;
         let ready = self.sessions.iter().find(|(_, s)| s.ready.is_some());
@@ -591,9 +632,16 @@ impl Around for Pool<'_> {
             prepared,
             forced,
         };
+        if !confirm(&ask) {
+            if let Some(due) = due(&ask) {
+                let at = Instant::now() + due.saturating_sub(ask.waited);
+                self.again.insert(host, at);
+            }
+            return None;
+        }
         // The commit a stage shipped there, once its child ended with 0.
         let staged = self.kept.staged.get(&host).cloned().flatten();
-        confirm(&ask).then_some(Taken {
+        Some(Taken {
             host,
             session,
             first_arrival,
@@ -604,7 +652,7 @@ impl Around for Pool<'_> {
     fn line(&mut self, w: &Waiting, snap: Option<&Snapshot>) {
         self.inner.line(w, snap);
         if w.position <= OFFER_DEPTH {
-            self.offer(Instant::now());
+            self.offer(Instant::now(), false);
         }
     }
 
@@ -640,7 +688,8 @@ mod tests {
     /// The confirm test's rows, `d` = `d_there − d_here`, unknown on either side 0: a peer ships in
     /// 1 s when prepared or with no `prepare`, else in 120 s; with `W_here` unknown the run must
     /// have waited 60 s; a forced start passes. Mutations: drop the 60 s floor (the 30 s row
-    /// grants); a floor of 59 s (the 59 s row grants).
+    /// grants); a floor of 59 s (the 59 s row grants); a bar clamped at 0 (the known wait of 0
+    /// against a peer 100 s faster declines).
     #[test]
     fn confirm_table() {
         // W_here, waited, d_here, d_there, has_prepare, prepared: whether it grants.
@@ -656,6 +705,7 @@ mod tests {
             ((None, 59, Some(130), Some(10), true, true), false),
             ((None, 62, Some(10), Some(10), true, true), true),
             ((None, 61, Some(10), Some(10), true, true), false),
+            ((Some(0), 0, Some(300), Some(200), false, false), true),
         ];
         for (i, ((w, waited, d_here, d_there, has_prepare, prepared), want)) in
             rows.iter().enumerate()
@@ -672,6 +722,64 @@ mod tests {
             assert_eq!(confirm(&a), *want, "row {i}");
             assert!(confirm(&Ask { forced: true, ..a }), "row {i} forced");
         }
+    }
+
+    /// `due` is the least wait `confirm` grants at, over a grid of known and unknown waits, run
+    /// times on either side (a bar below 0 included) and shipping: `confirm` grants at `due` and
+    /// not 1 ns before it, and with `due` `None` at no wait. Mutations: `due` without the 60 s
+    /// floor, or with a bar clamped at 0, or met rather than passed, each fails a row.
+    #[test]
+    fn due_agrees_with_confirm() {
+        let secs = [None, Some(0), Some(10), Some(130), Some(200), Some(300)];
+        let waits = [
+            None,
+            Some(0),
+            Some(60),
+            Some(61),
+            Some(62),
+            Some(180),
+            Some(181),
+        ];
+        let probes = [0, 1, 59, 60, 61, 62, 180, 181, 600, 1 << 20].map(Duration::from_secs);
+        for a in grid(&waits, &secs) {
+            let at = |waited| confirm(&Ask { waited, ..a });
+            let row = format!(
+                "{:?} {:?} {:?} {} {}",
+                a.w_here, a.d_here, a.d_there, a.has_prepare, a.prepared
+            );
+            match due(&a) {
+                Some(due) => {
+                    assert!(at(due), "{row}: not at {due:?}");
+                    let before = due.checked_sub(Duration::from_nanos(1));
+                    assert!(before.is_none_or(|b| !at(b)), "{row}: before {due:?}");
+                }
+                None => assert!(probes.iter().all(|&p| !at(p)), "{row}: due None"),
+            }
+        }
+    }
+
+    /// An ask, not forced and with nothing waited, for every combination of a wait here, the two
+    /// run times and the two `prepare` flags.
+    fn grid(waits: &[Option<u64>], secs: &[Option<u64>]) -> Vec<Ask> {
+        let mut asks = Vec::new();
+        for &w in waits {
+            for &d_here in secs {
+                for &d_there in secs {
+                    for (has_prepare, prepared) in [(false, false), (true, false), (true, true)] {
+                        asks.push(Ask {
+                            w_here: w.map(Duration::from_secs),
+                            waited: Duration::ZERO,
+                            d_here,
+                            d_there,
+                            has_prepare,
+                            prepared,
+                            forced: false,
+                        });
+                    }
+                }
+            }
+        }
+        asks
     }
 
     /// The likely taker: the peer with the smallest expected wait, unknown ones last, ties by

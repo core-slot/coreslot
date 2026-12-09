@@ -74,6 +74,7 @@ mod tests {
             prepare: Some("make deps".into()),
             key: Some("ab".repeat(32)),
             stage: false,
+            ahead_of: None,
         }
     }
 

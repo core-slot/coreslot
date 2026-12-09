@@ -215,9 +215,9 @@ fn workspace(
 
 /// A stage of an offer this machine can take: `pack <commit> <n>` and the pack, a workspace
 /// checked out at the commit and let go; then, unless its stamp has the key, `prepare` started
-/// as a budgeted run that takes the workspace's lock without waiting once admitted (busy, it
-/// skips), in the tree, in a session of its own with no descriptor of this one: it outlives the
-/// session and the home, and nothing waits for it.
+/// as a budgeted run, just ahead of its run's proxy here, that takes the workspace's lock without
+/// waiting once admitted (busy, it skips), in the tree, in a session of its own with no
+/// descriptor of this one: it outlives the session and the home, and nothing waits for it.
 fn stage(
     (req, corner): (&OfferRequest, &Corner),
     event: &PeerEvent,
@@ -242,11 +242,13 @@ fn stage(
     };
     let mut lock = dir.clone().into_os_string();
     lock.push(".lock");
-    // The label last, as a word of its own: it may hold a space.
-    let head = format!(
-        "run --age={} --restart=yes --timeout=30m --label",
-        req.age_ms
-    );
+    // Ahead of the proxy, which waits for what it prepares; the home is no adversary here, its
+    // key login runs anything. The label last, as a word of its own: it may hold a space.
+    let at = match req.ahead_of {
+        Some(proxy) => format!("--arrival={}", proxy.saturating_sub(1)),
+        None => format!("--age={}", req.age_ms),
+    };
+    let head = format!("run {at} --restart=yes --timeout=30m --label");
     let mut args: Vec<OsString> = head.split(' ').map(OsString::from).collect();
     let label = format!("{}:prepare", req.label);
     args.extend([label.into(), "--lock".into(), lock, "--".into()]);
@@ -407,8 +409,8 @@ struct Reports {
 }
 
 impl Reports {
-    /// Reads once, and says the event of each whole line: `wait` as `queued`, `admitted` as
-    /// `ready`; another line is dropped. At its end the pipe is closed.
+    /// Reads once, and says the event of each whole line: `wait` as `queued`, with the proxy's
+    /// arrival, `admitted` as `ready`; another line is dropped. At its end the pipe is closed.
     fn read(&mut self, io: &mut Io, nonce: &str, prepared: &dyn Fn() -> bool) {
         let Some(from) = &mut self.from else {
             return;
@@ -424,7 +426,10 @@ impl Reports {
             let mut words = text.split_whitespace();
             let (what, n) = (words.next(), words.next().and_then(|w| w.parse().ok()));
             let event = match what {
-                Some("wait") => PeerEvent::Queued { exp_s: n },
+                Some("wait") => PeerEvent::Queued {
+                    exp_s: n,
+                    arrival: words.next().and_then(|w| w.parse().ok()),
+                },
                 Some("admitted") => PeerEvent::Ready {
                     d_s: n,
                     prepared: prepared(),
