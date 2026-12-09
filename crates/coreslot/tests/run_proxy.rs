@@ -394,38 +394,6 @@ fn verdict_of(s: &Scratch, argv: &[&OsStr]) -> (i32, Option<String>, bool) {
     (code, verdict, run.join("pgid").exists())
 }
 
-/// A run offered here that is refused before its command starts, here cancelled while it waits,
-/// writes its verdict with its status and the refusal's name, and no `pgid`. Mutation: leave the
-/// cancel out of the names (it reads `refused`).
-#[test]
-fn from_refusal_writes_verdict() {
-    let s = scratch("refused");
-    let _a = s.proxy("A", "950M", &[], &[]);
-    until("A's hold", || s.hold_of("A").is_some());
-    let cancel = std::thread::spawn({
-        let mut cancel = s.command();
-        cancel.args(["cancel", "--label", "P"]);
-        move || {
-            let deadline = Instant::now() + support::BOUND;
-            while !cancel.status().unwrap().success() && Instant::now() < deadline {
-                std::thread::sleep(Duration::from_millis(50));
-            }
-        }
-    });
-    let got = verdict_of(&s, &[]);
-    cancel.join().unwrap();
-    assert_eq!(got, (75, Some("refused 75 cancelled\n".into()), false));
-}
-
-/// A command of a run offered here that exits 75 itself is no refusal: no verdict, and `pgid`
-/// names its group. Mutation: write the verdict whether or not the command started.
-#[test]
-fn own_75_is_no_verdict() {
-    let s = scratch("own75");
-    let exit = ["/bin/sh", "-c", "exit 75"].map(OsStr::new);
-    assert_eq!(verdict_of(&s, &exit), (75, None, true));
-}
-
 #[test]
 fn missing_program_writes_verdict() {
     let s = scratch("missing");

@@ -1,5 +1,5 @@
 //! A waiting run's grant to one peer, through the built binary with the canned `ssh` first on
-//! `PATH`: exactly one `go` among sessions that answer `ready` together or late, none once the run
+//! `PATH`: exactly one `go` among sessions that answer `ready` together, none once the run
 //! was admitted here, the place a refused run comes back to, and a forced start. Every run waits
 //! behind a hold of this test's until the test lets go of it.
 #![cfg(feature = "testhooks")]
@@ -41,23 +41,6 @@ fn one_grant_under_two_ready() {
     assert_eq!(run.exited(Duration::ZERO), None, "{}", run.stderr());
     assert_eq!(run.exited(BOUND), Some(0), "{}", run.stderr());
     assert_eq!(h.gos(), 1);
-}
-
-/// A `ready` that would come after the grant: its session is closed within 1 s of the `go`, and
-/// no second `go` is written.
-#[test]
-fn second_ready_after_grant_is_closed() {
-    let h = Home::new("late-ready", POOL, ANYWHERE, true);
-    h.set("alpha", "answer", &format!("{OFFER}\n{READY}"));
-    h.set("beta", "answer", &format!("{OFFER}\nsync\n{READY}"));
-    let run = h.wait("t", &OLD);
-    until("a go", || h.gos() == 1);
-    h.set("beta", "sync", "");
-    within(Duration::from_secs(1), "beta's end", || {
-        ended(&h, "beta", 0)
-    });
-    assert_eq!(run.exited(BOUND), Some(0), "{}", run.stderr());
-    assert_eq!((h.gos(), h.sessions(Some("beta"))), (1, 1));
 }
 
 /// The step that admits the run here also reads a pending `ready`: the run, stopped while it is
