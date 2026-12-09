@@ -5,11 +5,13 @@
 //! and whether a person may stop it are each one predicate here.
 
 use std::ffi::OsStr;
+use std::io::Read;
 use std::os::fd::AsFd;
 use std::os::unix::ffi::OsStrExt;
 use std::time::Duration;
 
 use coreslot_sys::fs::{Dir, OpenHow, try_lock_exclusive};
+use serde::{Deserialize, Serialize};
 
 use crate::config::{self, Config, Machine, Mode};
 use crate::engine::Engine;
@@ -53,6 +55,8 @@ pub struct Snapshot {
     pub live: Vec<LiveHold>,
     /// The queue in queue order: by the order key an override gives, else the name's.
     pub tickets: Vec<TicketView>,
+    /// The runs sent to a peer that still run, oldest first.
+    pub sent: Vec<SentRun>,
     pub cancel_requests: Vec<TicketId>,
     pub start_requests: Vec<StartRequest>,
     pub degraded: Option<DegradedRecord>,
@@ -184,6 +188,15 @@ pub struct TicketView {
     /// The expected wait of PROTOCOL.md section 10.3, on the first live ticket only; `None` where
     /// the rule leaves it unknown.
     pub expected_wait: Option<Duration>,
+}
+
+/// A run this machine sent to a peer: the body of its file in `pool/away/`, which its run keeps
+/// locked until it removes it at its exit.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+pub struct SentRun {
+    pub label: String,
+    pub host: String,
+    pub since_ns: i64,
 }
 
 /// A pending start request, and when it was written; `None` when its body is malformed.
@@ -378,6 +391,7 @@ impl Snapshot {
             holds: Vec::new(),
             live: Vec::new(),
             tickets: Vec::new(),
+            sent: Vec::new(),
             cancel_requests,
             start_requests: Vec::new(),
             degraded: None,
@@ -560,6 +574,7 @@ impl Engine {
             section,
             holds: holds.collect(),
             tickets: tickets.collect(),
+            sent: if full { sent(st) } else { Vec::new() },
             live,
             mem,
             watch: watch_view,
@@ -599,6 +614,32 @@ fn queue(st: &Store, malformed: &mut usize) -> Result<Vec<Queued>, StateError> {
         }
     }
     Ok(out)
+}
+
+/// The runs in `pool/away/` whose lock is held, oldest first. A file whose lock is free is a
+/// killed run's, and one that cannot be read is skipped: this is for display only.
+fn sent(st: &Store) -> Vec<SentRun> {
+    let away = std::fs::read_dir(st.path().join("pool/away"));
+    let run = |e: std::fs::DirEntry| {
+        let file = std::fs::File::open(e.path()).ok()?;
+        if try_lock_exclusive(file.as_fd()).unwrap_or(true) {
+            return None;
+        }
+        let mut body = Vec::new();
+        (&file)
+            .take(MAX_BODY_BYTES as u64)
+            .read_to_end(&mut body)
+            .ok()?;
+        serde_json::from_slice(&body).ok()
+    };
+    let mut sent: Vec<SentRun> = away
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(run)
+        .collect();
+    sent.sort_by_key(|r| r.since_ns);
+    sent
 }
 
 /// The pending start requests, each with when it was written when its body says.

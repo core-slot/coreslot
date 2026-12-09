@@ -345,3 +345,69 @@ fn staged_run_skips_prepare_end_to_end() {
     assert_eq!(run.exited(BOUND), Some(0), "{}", run.stderr());
     assert_eq!((marker(&h, "prepared").1, marker(&h, "ran").1), (1, 1));
 }
+
+/// The home's `status` as text, and the `sent` of its document.
+fn shown(h: &Home) -> (String, serde_json::Value) {
+    let out = |args: &[&str]| h.s.command().args(args).output().unwrap().stdout;
+    let doc: serde_json::Value = serde_json::from_slice(&out(&["status", "--json"])).unwrap();
+    (
+        String::from_utf8(out(&["status"])).unwrap(),
+        doc["sent"].clone(),
+    )
+}
+
+/// While its command runs there, until the release file, the run is listed as sent in the home's
+/// `status`, as text and in the document; once it has ended, it is not.
+#[test]
+fn status_lists_sent_while_running() {
+    let (h, _peer) = sent("send-status", ANYWHERE, "");
+    let run = shell(
+        &h,
+        "echo started; while [ ! -e \"$0\" ]; do sleep 0.1; done",
+        "release",
+    );
+    until("started", || stdout(&run).starts_with("started"));
+    let (text, sent) = shown(&h);
+    let line = text.lines().find(|l| l.starts_with("sent: "));
+    assert!(line.is_some_and(|l| l.starts_with("sent: t to alpha (") && l.ends_with("s)")));
+    let now = i64::try_from(std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos()).unwrap();
+    let since = sent[0]["since_ns"].as_i64().unwrap_or(0);
+    assert!(now - 60_000_000_000 < since && since <= now, "{sent}");
+    let want = serde_json::json!([{"label": "t", "host": "alpha", "since_ns": since}]);
+    assert_eq!(sent, want);
+    assert_eq!(run.finish(), 0, "{}", run.stderr());
+    let (text, sent) = shown(&h);
+    assert!(!text.contains("\nsent: "), "{text}");
+    assert_eq!(sent, serde_json::json!([]));
+    let away = std::fs::read_dir(h.s.state().join("pool/away")).unwrap();
+    assert_eq!(away.count(), 0);
+}
+
+/// The away file of a run killed while sent, its lock free: `status` does not list it, and the
+/// next send removes it. Mutation: never remove one.
+#[test]
+fn stale_away_removed() {
+    let (h, _peer) = sent("send-stale-away", ANYWHERE, "");
+    let stale = h.s.state().join("pool/away/1-0");
+    std::fs::create_dir_all(stale.parent().unwrap()).unwrap();
+    std::fs::write(&stale, r#"{"label":"t","host":"alpha","since_ns":1}"#).unwrap();
+    assert_eq!(shown(&h).1, serde_json::json!([]));
+    assert_eq!(h.wait("t", &OLD).exited(BOUND), Some(0));
+    assert!(!stale.exists());
+}
+
+/// A sent run is in the run log of the peer that ran it, never in the home's.
+#[test]
+fn stats_does_not_count_sent() {
+    let (h, peer) = sent("send-stats", ANYWHERE, "");
+    assert_eq!(h.wait("t", &OLD).exited(BOUND), Some(0));
+    let stats = |s: &Scratch| {
+        s.command()
+            .args(["stats", "--label", "t"])
+            .output()
+            .unwrap()
+    };
+    let none = |s: &Scratch| String::from_utf8_lossy(&stats(s).stdout).contains("no runs recorded");
+    until("the peer's run log", || !none(&peer));
+    assert!(none(&h.s));
+}

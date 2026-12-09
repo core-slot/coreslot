@@ -483,6 +483,7 @@ mod tests {
             holds,
             live: vec![],
             tickets: vec![],
+            sent: vec![],
             cancel_requests: vec![],
             start_requests: vec![],
             degraded: None,

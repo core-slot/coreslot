@@ -110,6 +110,7 @@ pub(crate) fn snap(
             .collect(),
         live,
         tickets,
+        sent: Vec::new(),
         cancel_requests: Vec::new(),
         start_requests: Vec::new(),
         degraded: None,
