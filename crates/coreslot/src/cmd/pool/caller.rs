@@ -34,6 +34,8 @@ const BEAT_EVERY: Duration = Duration::from_secs(5);
 const BACKOFF: Duration = Duration::from_secs(60);
 const BACKOFF_MAX: Duration = Duration::from_secs(600);
 const SIGKILL: i32 = 9;
+/// What a line about `[pool]` starts with.
+const IN_CONFIG: &str = "coreslot: [pool] in config.toml";
 
 /// Options that keep a user's `~/.ssh/config` multiplexing and forwarding out of a session.
 const SSH_OPTIONS: [&str; 17] = [
@@ -192,7 +194,7 @@ impl Drop for Session {
 pub struct Pool<'a> {
     inner: &'a mut dyn Around,
     /// Each eligible host's name and what ssh is given.
-    hosts: Vec<(String, String)>,
+    hosts: Vec<(PoolName, PoolName)>,
     /// The request, but for its nonce, age and time left.
     offer: OfferRequest,
     end: Option<Instant>,
@@ -231,32 +233,16 @@ impl<'a> Pool<'a> {
         }
         let pool = match file::pool(paths) {
             Ok(pool) => pool?,
-            Err(e) => {
-                return say(&format!(
-                    "coreslot: [pool] in config.toml: {}; this run stays here",
-                    escaped(&e)
-                ));
-            }
+            Err(e) => return say(&format!("{IN_CONFIG}: {e}; this run stays here")),
         };
-        let named = |n: &PoolName| match where_ {
-            Where::Hosts(hosts) => hosts.contains(n),
-            _ => true,
-        };
+        let mut hosts = pool.hosts;
         if let Where::Hosts(named) = where_ {
-            for n in named
-                .iter()
-                .filter(|n| !pool.hosts.iter().any(|(k, _)| k == *n))
-            {
-                say::<()>(&format!(
-                    "coreslot: [pool] in config.toml: no host {}; ignoring it",
-                    n.as_str()
-                ));
+            hosts.retain(|(n, _)| named.contains(n));
+            for n in named.iter().filter(|n| !hosts.iter().any(|(k, _)| k == *n)) {
+                let n = n.as_str();
+                say::<()>(&format!("{IN_CONFIG}: no host {n}; ignoring it"));
             }
         }
-        let hosts = pool.hosts.iter().filter(|(n, _)| named(n));
-        let hosts: Vec<_> = hosts
-            .map(|(n, h)| (n.as_str().to_owned(), h.as_str().to_owned()))
-            .collect();
         if hosts.is_empty() {
             return None;
         }
@@ -264,28 +250,22 @@ impl<'a> Pool<'a> {
             Ok(id) => id,
             Err(e) => return say(&format!("coreslot: this run stays here: {}", e.0)),
         };
-        let label = String::from_utf8(asked.request.label.as_bytes().to_vec()).ok()?;
         let argv = opts.argv.iter().map(|a| a.to_str().map(str::to_owned));
-        let e = &asked.entry;
+        let restart = opts.restart == Some(true);
         let offer = OfferRequest {
             pool: POOL,
             nonce: String::new(),
             caller: pool.name.as_str().to_owned(),
             repo,
-            label,
+            label: String::from_utf8(asked.request.label.as_bytes().to_vec()).ok()?,
             argv: argv.collect::<Option<_>>()?,
             subdir,
-            restart: if opts.restart == Some(true) {
-                "yes"
-            } else {
-                "no"
-            }
-            .into(),
+            restart: String::from(if restart { "yes" } else { "no" }),
             mem_mib: opts.mem.map(|m| m.0),
             timeout_s: None,
             age_ms: 0,
-            needs: e.needs.clone(),
-            prepare: e.prepare.clone(),
+            needs: asked.entry.needs.clone(),
+            prepare: asked.entry.prepare.clone(),
             key: None,
             stage: false,
         };
@@ -306,11 +286,12 @@ impl<'a> Pool<'a> {
     /// Opens a session to each host without one that has not declined and is not backed off.
     fn offer(&mut self, now: Instant) {
         for (name, host) in self.hosts.clone() {
+            let name = name.as_str().to_owned();
             let backed_off = self.backoff.get(&name).is_some_and(|b| now < b.0);
             if self.sessions.contains_key(&name) || self.declined.contains(&name) || backed_off {
                 continue;
             }
-            match self.open(&name, &host, now) {
+            match self.open(&name, host.as_str(), now) {
                 Ok(s) => {
                     self.sessions.insert(name.clone(), s);
                     self.fresh.push(name);
@@ -384,10 +365,7 @@ impl<'a> Pool<'a> {
             self.sessions.remove(&name);
             if let Turn::Declined(why) = turn {
                 // Peer to home, a caller bug there and no adversary: its text is escaped.
-                say::<()>(&format!(
-                    "coreslot: waiting here; {name}: {}",
-                    escaped(&why)
-                ));
+                say::<()>(&format!("coreslot: waiting here; {name}: {why}"));
                 self.declined.insert(name);
             } else {
                 self.back_off(&name, now);
@@ -441,12 +419,9 @@ impl Around for Pool<'_> {
     }
 }
 
-/// Says `line` on stderr, for a run that has no other way to say it; nothing to return.
+/// Says `line` on stderr, escaped, for a run that has no other way to say it; nothing to return.
 fn say<T>(line: &str) -> Option<T> {
+    let line = escape_human(&Untrusted::new(line.as_bytes().to_vec()));
     let _ = writeln!(io::stderr(), "{line}");
     None
-}
-
-fn escaped(text: &str) -> String {
-    escape_human(&Untrusted::new(text.as_bytes().to_vec()))
 }

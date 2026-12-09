@@ -192,10 +192,15 @@ impl Drop for Killed {
 }
 
 /// Polls `cond` every 20 ms until it holds; the test fails after the bound.
-pub fn until(what: &str, mut cond: impl FnMut() -> bool) {
-    let deadline = Instant::now() + BOUND;
+pub fn until(what: &str, cond: impl FnMut() -> bool) {
+    within(BOUND, what, cond);
+}
+
+/// Polls `cond` every 20 ms until it holds; the test fails after `bound`.
+pub fn within(bound: Duration, what: &str, mut cond: impl FnMut() -> bool) {
+    let deadline = Instant::now() + bound;
     while !cond() {
-        assert!(Instant::now() < deadline, "no {what} after {BOUND:?}");
+        assert!(Instant::now() < deadline, "no {what} after {bound:?}");
         std::thread::sleep(Duration::from_millis(20));
     }
 }
