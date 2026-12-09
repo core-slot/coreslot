@@ -293,15 +293,26 @@ fn interrupt_closes_sessions() {
     assert_eq!(run.exited(BOUND), Some(130), "{}", run.stderr());
 }
 
-/// One of two peers answers a `ready` that passes the confirm test (the run arrived 120 s ago):
-/// the run leaves the pool, and the other session ends within 1 s. Mutation: leak the other
-/// sessions (`mem::forget` instead of drop), and it stays open.
+/// One of two peers answers a `ready` that passes the confirm test (the run arrived 120 s ago),
+/// after 2 s: the run leaves the pool, and the other session ends within 1 s. Requeued, the run
+/// offers again under its first `--timeout` end, at least 2 s less. Mutations: leak the other
+/// sessions (`mem::forget` instead of drop), and it stays open; count the end from the pool's
+/// rebuild, and the second offer has as much time left as the first.
 #[test]
 fn granted_session_leaves_the_pool() {
     let h = Home::new("granted", POOL, ANYWHERE, true);
     h.set("alpha", "answer", &format!("{OFFER}\n{READY}"));
-    let _run = h.wait("t", &["--age", "120000"]);
+    h.set("alpha", "delay", "2");
+    let _run = h.wait("t", &["--age", "120000", "--timeout", "600s"]);
     until("the granted session's end", || ended(&h, "alpha"));
     let other = || ended(&h, "beta");
     within(Duration::from_secs(1), "the other session's end", other);
+    let requeued = || !h.record("alpha", 1, "req").is_empty();
+    until("the offer after the requeue", requeued);
+    let left = |n| {
+        let req: serde_json::Value = serde_json::from_str(&h.record("alpha", n, "req")).unwrap();
+        req["timeout_s"].as_u64().unwrap()
+    };
+    let (first, second) = (left(0), left(1));
+    assert!(second + 2 <= first, "{first} {second}");
 }

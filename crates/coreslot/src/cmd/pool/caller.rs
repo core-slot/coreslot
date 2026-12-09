@@ -159,6 +159,8 @@ pub struct Kept {
     declined: BTreeSet<String>,
     /// Each peer staged once by this run, with the stage's commit once its child ended with 0.
     staged: BTreeMap<String, Option<String>>,
+    /// The run's `--timeout` end, from its first pool: a requeue does not extend it.
+    end: Option<Instant>,
 }
 
 /// One offer session to a peer, from its waiting line to the end of the run's wait.
@@ -355,11 +357,13 @@ impl<'a> Pool<'a> {
             key: None,
             stage: false,
         };
+        let end = || opts.timeout.and_then(|t| Instant::now().checked_add(t));
+        kept.end = kept.end.or_else(end);
         Some(Pool {
             inner,
             hosts,
             offer,
-            end: opts.timeout.and_then(|t| Instant::now().checked_add(t)),
+            end: kept.end,
             env: std::env::vars_os().collect(),
             sessions: BTreeMap::new(),
             fresh: Vec::new(),
