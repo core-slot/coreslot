@@ -130,8 +130,8 @@ fn own(
     restart::queued(io, launch, &engine, (asked, miss, awaiting), opts, env)
 }
 
-/// A run under `--await` until its first start: what it reports on descriptor 3 (`wait`,
-/// `admitted`, and its notices as `note` lines), the start line it reads on 4, and its stderr.
+/// A run under `--await` until its first start: what it reports on descriptor 3 (`wait` and
+/// `admitted`), the start line it reads on 4, and its stderr, silenced until then.
 pub struct Await {
     to: Option<File>,
     from: Option<File>,
@@ -147,14 +147,14 @@ pub struct StartLine {
 }
 
 impl Await {
-    /// Takes descriptors 3 and 4 close-on-exec, and sends what `io` says on stderr to 3.
+    /// Takes descriptors 3 and 4 close-on-exec, and drops what `io` says on stderr: no one
+    /// reads a run's notices before its start.
     fn take(io: &mut Io) -> Await {
         let (to, from) = (
             take_inherited(3).map(File::from),
             take_inherited(4).map(File::from),
         );
-        let note = to.as_ref().and_then(|f| f.try_clone().ok());
-        let stderr = io.swap_err(Box::new(Note(note)));
+        let stderr = io.swap_err(Box::new(std::io::sink()));
         Await { to, from, stderr }
     }
 
@@ -191,24 +191,6 @@ impl Await {
     /// The first start: `io`'s stderr back, 3 and 4 closed.
     fn end(self, io: &mut Io) {
         let _ = io.swap_err(self.stderr);
-    }
-}
-
-/// A notice of a run under `--await` before its first start: each line as `note <line>` on 3.
-struct Note(Option<File>);
-
-impl Write for Note {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        let lines = buf.split_inclusive(|&b| b == b'\n');
-        let text: Vec<u8> = lines.flat_map(|l| [b"note ", l].concat()).collect();
-        if let Some(f) = &mut self.0 {
-            let _ = f.write_all(&text);
-        }
-        Ok(buf.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
     }
 }
 

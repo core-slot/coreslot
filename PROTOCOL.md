@@ -2369,13 +2369,13 @@ Its hold and run-log line are the peer's. Its hidden options:
   run exits. When it is busy the run releases its hold and exits 0, its command not run.
 
 Under `--await`, until its first start, the run writes to descriptor 3 `wait <exp_s|->` at each
-waiting line, `admitted <typical_s|-> <0|1>` at its first admission (1 for a forced start), and
-`note <line>` for each line it would print on stderr. It then reads one JSON line on descriptor 4,
+waiting line and `admitted <typical_s|-> <0|1>` at its first admission (1 for a forced start),
+and prints nothing on stderr. It then reads one JSON line on descriptor 4,
 `{"dir", "tmpdir", "timeout_s"}`: it enters `dir`, gives its command `TMPDIR=tmpdir`, and its
 `--timeout` ends `timeout_s` from then, none when null. When 4 ends first, it releases its hold
 quietly: no run-log line, exit 0. After its first start it is an ordinary run.
 
-`pool-serve` relays `wait` as `queued` and `admitted` as `ready`, and drops `note`. A proxy that
+`pool-serve` relays `wait` as `queued` and `admitted` as `ready`. A proxy that
 exits before `go` is `withdrawn` by its verdict's `<name>`, `state` without one.
 
 ### 25.5 The grant
