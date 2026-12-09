@@ -462,15 +462,21 @@ fn forged_mark_passes() {
     assert_eq!(s.stderr(), trailer);
 }
 
-/// A `go` whose commit is `-x` or not a commit id, or whose length is not a number: `refused`,
-/// and the command never ran.
+/// A `go` whose commit is `-x`, not a commit id, or with no pack one the store lacks, or whose
+/// length is not a number: `refused`, and the command never ran.
 #[test]
 fn serve_rejects_bad_input() {
     let h = Home::new("serve-bad-go", PEER, "", true);
     let ran = h.s.0.join("ran");
     let commit = pool::Repo(h.repo()).snapshot(&[]);
     let argv = ["/usr/bin/touch", ran.to_str().unwrap()];
-    for bad in ["go -x 0\n", "go ABC 0\n", &format!("go {commit} x\n")] {
+    let unknown = format!("go {} 0\n", "0".repeat(40));
+    for bad in [
+        "go -x 0\n",
+        "go ABC 0\n",
+        &format!("go {commit} x\n"),
+        &unknown,
+    ] {
         let s = open(&h, &offer(100, 0, &argv), bad.as_bytes());
         assert_eq!(s.verdict(), "refused", "{bad}");
     }
@@ -548,14 +554,13 @@ fn prepared(prepare: &str, key: &str, argv: &[&str]) -> Value {
     offer
 }
 
-/// A stage of `offer` with `files` on the peer `h`, as the home's stage child sends it: the
-/// request, `pack <commit> <n>` and the pack, then the end of stdin. `pool-serve` exits 0 having
-/// said nothing, and its group is then hung up, as the end of an ssh session does.
-fn stage(h: &Home, offer: &Value, files: &[(&str, &str)]) {
+/// A stage of `offer` on the peer `h`, as the home's stage child sends it: the request, then `go`
+/// (`go <commit> <n>` and the pack) with `pack` for `go`, then the end of stdin. `pool-serve`
+/// exits 0 having said nothing, and its group is then hung up, as the end of an ssh session does.
+fn stage(h: &Home, offer: &Value, go: &[u8]) {
     let mut request = offer.clone();
     request["stage"] = json!(true);
-    // `go <commit> <n>` and the pack, `go` replaced by `pack`.
-    let pack = [format!("{request}\npack").as_bytes(), &go(h, files)[2..]].concat();
+    let pack = [format!("{request}\npack").as_bytes(), &go[2..]].concat();
     let mut child = serve(h).process_group(0).spawn().unwrap();
     child.stdin.take().unwrap().write_all(&pack).unwrap();
     let group = format!("-{}", child.id());
@@ -593,14 +598,15 @@ fn stamps(h: &Home) -> Vec<String> {
 fn stage_outlives_home_and_stamps() {
     let h = Home::new("serve-stage-outlives", PEER, NEEDS, false);
     let prepare = format!("sleep 1; echo >> '{}'", marker(&h, "prepared"));
-    stage(&h, &prepared(&prepare, KEY, &["true"]), &[("f", "x")]);
+    let offer = prepared(&prepare, KEY, &["true"]);
+    stage(&h, &offer, &go(&h, &[("f", "x")]));
     until("the stamp", || stamps(&h) == [format!("{KEY}\n")]);
     assert_eq!(count(&h, "prepared"), 1);
 }
 
-/// A stage, then `go` of the same tree and key while a lower workspace of the class is free: one
+/// A stage, then `go` of the same commit and key while a lower workspace of the class is free: one
 /// `prepare` and one command in all. Mutations: `take` ignores the key (two `prepare`s); `go`
-/// runs the stage's wrapper (no command).
+/// runs the stage's wrapper (no command); a pack of 0 bytes is indexed (`refused`).
 #[test]
 fn staged_workspace_reused_at_go() {
     let h = Home::new("serve-staged-reused", PEER, NEEDS, false);
@@ -616,11 +622,16 @@ fn staged_workspace_reused_at_go() {
     std::fs::create_dir_all(&ws).unwrap();
     let held = File::create(ws.join(format!("{class}-1.lock"))).unwrap();
     held.lock().unwrap();
-    stage(&h, &offer, &[("f", "x")]);
+    let repo = pool::Repo(h.repo());
+    let commit = repo.snapshot(&[("f", "x")]);
+    stage(&h, &offer, &pack(&repo, &commit, &[]));
     until("the stamp", || stamps(&h) == [format!("{KEY}\n")]);
     drop(held);
-    let s = open(&h, &offer, &go(&h, &[("f", "x")]));
+    // The commit is a base now: `go` and a second stage send no pack, and nothing prepares again.
+    let zero = format!("go {commit} 0\n");
+    let s = open(&h, &offer, zero.as_bytes());
     assert_eq!(s.verdict(), "exit=0");
+    stage(&h, &offer, zero.as_bytes());
     assert_eq!((count(&h, "prepared"), count(&h, "ran")), (1, 1));
 }
 
@@ -637,7 +648,7 @@ fn go_never_waits_for_stage() {
         marker(&h, "prepared")
     );
     let offer = prepared(&prepare, KEY, &["true"]);
-    stage(&h, &offer, &[("f", "x")]);
+    stage(&h, &offer, &go(&h, &[("f", "x")]));
     until("the stage's prepare", || count(&h, "prepared") == 1);
     std::fs::write(&fast, "").unwrap();
     std::thread::sleep(Duration::from_secs(1));
@@ -661,7 +672,7 @@ fn failed_stage_prepare_reruns_in_reservation() {
         marker(&h, "ran"),
     );
     let offer = prepared(&prepare, KEY, &["/usr/bin/touch", &ran]);
-    stage(&h, &offer, &[("f", "x")]);
+    stage(&h, &offer, &go(&h, &[("f", "x")]));
     until("the stage's end", || {
         count(&h, "prepared") == 1 && h.s.hold_of("P:prepare").is_none()
     });

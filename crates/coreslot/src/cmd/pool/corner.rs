@@ -237,22 +237,25 @@ impl Drop for RunDir {
 
 impl Store {
     /// Indexes a thin pack of exactly `n` bytes read from `input`, then points
-    /// `refs/coreslot/last/<caller>` at `commit`; above 50 packs, repacks.
+    /// `refs/coreslot/last/<caller>` at `commit`; above 50 packs, repacks. With `n` 0 there is no
+    /// pack: `commit` is one the store has, and `update-ref` refuses one it lacks.
     pub fn add_pack(&self, input: impl Read, n: u64, caller: &str, commit: &str) -> io::Result<()> {
         if PoolName::new(caller).is_none() || !valid_commit(commit) {
             return Err(io::ErrorKind::InvalidInput.into());
         }
-        // What follows the pack on a session's stdin is not the pack's, so git reads a copy.
-        let path = self.git_dir.join(format!("incoming-{}", nonce()));
-        let mut pack = File::create_new(&path)?;
-        fs::remove_file(&path)?;
-        if io::copy(&mut input.take(n), &mut pack)? != n {
-            return Err(io::ErrorKind::UnexpectedEof.into());
-        }
-        pack.rewind()?;
         let at = ("--git-dir", self.git_dir.as_path());
-        let index = ["index-pack", "--stdin", "--fix-thin"];
-        git_with(Input::Fd(pack.as_fd()), at, &index)?;
+        if n > 0 {
+            // What follows the pack on a session's stdin is not the pack's, so git reads a copy.
+            let path = self.git_dir.join(format!("incoming-{}", nonce()));
+            let mut pack = File::create_new(&path)?;
+            fs::remove_file(&path)?;
+            if io::copy(&mut input.take(n), &mut pack)? != n {
+                return Err(io::ErrorKind::UnexpectedEof.into());
+            }
+            pack.rewind()?;
+            let index = ["index-pack", "--stdin", "--fix-thin"];
+            git_with(Input::Fd(pack.as_fd()), at, &index)?;
+        }
         let name = format!("refs/coreslot/last/{caller}");
         git(at, &["update-ref", &name, commit])?;
         self.repack()
