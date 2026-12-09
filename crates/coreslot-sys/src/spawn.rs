@@ -372,10 +372,14 @@ impl Child {
 }
 
 /// Sends `sig` to the process group `pgid`, which may outlive its leader: false when no process
-/// is left in it. A number below 2 is refused, since 0 and 1 would signal far more than a group.
+/// is left in it. A number below 2 is refused, since 0 and 1 would signal far more than a group,
+/// and so is the caller's own group, which a wrong number read back would end with the caller.
 pub fn kill_group(pgid: i32, sig: i32) -> io::Result<bool> {
     let sig = Signal::from_named_raw(sig).ok_or(io::ErrorKind::InvalidInput)?;
-    let pgid = (pgid >= 2).then(|| Pid::from_raw(pgid)).flatten();
+    let own = rustix::process::getpgrp().as_raw_nonzero().get();
+    let pgid = (pgid >= 2 && pgid != own)
+        .then(|| Pid::from_raw(pgid))
+        .flatten();
     match rustix::process::kill_process_group(pgid.ok_or(io::ErrorKind::InvalidInput)?, sig) {
         Err(Errno::SRCH) => Ok(false),
         sent => Ok(sent.map(|()| true)?),
