@@ -15,7 +15,8 @@ current and the CLI surface.
   equal run times and no `prepare` left to run, about 61 s after its arrival rather than 91 s.
   Runs that arrived within about a second of each other can still swap.
 - A label's `prepare` staged on another machine is queued there just ahead of its own run, so it
-  runs while the run waits there rather than after it.
+  runs while the run waits there rather than after it. A staged `prepare` that prints, as
+  `npm ci` does, no longer fails at its first line there and leaves the run to `prepare` itself.
 - A host in `[pool.hosts]` named as this machine is left out, so one `config.toml` can list every
   machine.
 

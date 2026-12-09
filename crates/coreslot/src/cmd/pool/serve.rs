@@ -257,7 +257,9 @@ fn stage(
     let mut env: Vec<(OsString, OsString)> = std::env::vars_os().collect();
     env.push(("CORESLOT_POOL_TREE".into(), tree.into()));
     std::env::set_current_dir(&dir)?;
-    let (null, exe) = (File::open("/dev/null")?, std::env::current_exe()?);
+    // Written to as well: a `prepare` that prints would fail at its first line.
+    let null = File::options().read(true).write(true).open("/dev/null")?;
+    let exe = std::env::current_exe()?;
     let child = Child::spawn(&SpawnSpec {
         program: exe.as_os_str(),
         args: &args,
