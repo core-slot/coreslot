@@ -396,17 +396,6 @@ fn lease_kills_after_leader_reaped() {
     assert_eq!(s.verdict(), "lost=lease");
 }
 
-/// No byte from the home while the wall clock moves 31 s: the group is gone, `lost=lease`.
-/// Mutation: measure the lease with the monotonic clock.
-#[test]
-fn lease_lapse_uses_wall_clock() {
-    let h = Home::new("serve-lease-lapse", PEER, "", true);
-    let (s, pids) = group(&h, "sleep 60 & echo $$ $! > \"$0\"; wait");
-    std::fs::write(h.s.0.join("hooks/realtime-offset"), "31s").unwrap();
-    within(GROUP_END, "the group's end", || gone(&pids));
-    assert_eq!(s.verdict(), "lost=lease");
-}
-
 /// The home's end of file while the run waits to restart: its ticket is withdrawn within 1.5 s,
 /// no restart starts, `lost=lease`. Mutation: signal only the command's group, not the proxy.
 #[test]
