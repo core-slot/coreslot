@@ -52,7 +52,7 @@ rm -f "$2"
 "${SHELL:-/bin/sh}" -c "$3" && echo "$1" > "$2""#;
 
 /// Reads the request, evicts what has aged in the corner, and answers in one line marked with
-/// the request's nonce; an eligible offer goes on with its proxy. A request without a nonce
+/// the request's nonce; an offer with nothing missing goes on with its proxy. A request without a nonce
 /// cannot be answered: that is said on stderr, 64. A stage answers nothing marked: it exits 0
 /// once staged, else says why on stderr, 70.
 pub fn run(io: &mut Io) -> ExitStatus {
@@ -81,7 +81,7 @@ pub fn run(io: &mut Io) -> ExitStatus {
         return said.map_or_else(|s| s, |()| ExitStatus::Internal);
     }
     match (say(io, &nonce, &event), event, req) {
-        (ExitStatus::Ok, PeerEvent::Offer { eligible: true, .. }, Some(req)) => {
+        (ExitStatus::Ok, PeerEvent::Offer { missing, .. }, Some(req)) if missing.is_empty() => {
             offered(io, &nonce, (&req, &corner), &mut input)
         }
         (said, ..) => said,
@@ -101,9 +101,7 @@ fn answer(value: Value, corner: &Corner) -> (PeerEvent, Option<OfferRequest>) {
     }
     match serde_json::from_value::<OfferRequest>(value) {
         Err(_) => (withdrawn("invalid"), None),
-        Ok(req) => match answer_offer(&req, corner) {
-            Ok(event) | Err(event) => (event, Some(req)),
-        },
+        Ok(req) => (answer_offer(&req, corner), Some(req)),
     }
 }
 
@@ -225,7 +223,7 @@ fn stage(
     event: &PeerEvent,
     input: &mut Input,
 ) -> io::Result<()> {
-    if !matches!(event, PeerEvent::Offer { eligible: true, .. }) {
+    if !matches!(event, PeerEvent::Offer { missing, .. } if missing.is_empty()) {
         return Err(io::Error::other(format!("not taken here: {event:?}")));
     }
     let line = input.request()?;

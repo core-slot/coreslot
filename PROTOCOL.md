@@ -2337,16 +2337,16 @@ other line (a login shell's output), a marked line of another nonce, and a line 
 
 | `ev` | Keys | Meaning |
 |---|---|---|
-| `offer` | `eligible`, `missing`, `bases`, `prepared` | `missing` names each of `needs`, and the program of a command without `/`, that `PATH` does not find; `eligible` when none. `bases` are the commits the peer's store of `repo` names in `refs/coreslot/last/*`, `prepared` that a free workspace is stamped with `key` |
+| `offer` | `missing`, `bases`, `prepared` | `missing` names each of `needs`, and the program of a command without `/`, that `PATH` does not find; the peer can take the run when it is empty. `bases` are the commits the peer's store of `repo` names in `refs/coreslot/last/*`, `prepared` that a free workspace is stamped with `key` |
 | `queued` | `exp_s` | the proxy waits; its expected wait in seconds, null when unknown; at each of its waiting lines |
 | `ready` | `d_s`, `prepared`, `forced` | the proxy is admitted and holds its reservation; `d_s` the label's typical run time there, `forced` for a `coreslot start` there |
 | `withdrawn` | `why` | `protocol` (another `pool`), `invalid` (a request outside section 25.2's rules, an empty `argv`, or a `label` `coreslot run` would refuse), `state`, or the name of the proxy's refusal (section 25.4) |
 
-An `offer` that is not `eligible` and a `withdrawn` decline the run: the session ends.
+An `offer` with a `missing` name and a `withdrawn` decline the run: the session ends.
 
 ### 25.4 The proxy
 
-For an eligible offer `pool-serve` makes a run directory, `pool/run/<id>/`, and starts the
+For an offer with nothing `missing` `pool-serve` makes a run directory, `pool/run/<id>/`, and starts the
 **proxy**, in a process group of its own, with stdin `/dev/null` and the session's stdout and
 stderr:
 

@@ -12,8 +12,7 @@ use super::wire::{OfferRequest, PeerEvent, valid_id, valid_relative};
 /// Validates the offer and answers it, reading only: `missing` names each need not found on
 /// `PATH`, and the command's program when it has no slash; `bases` are the store's of `repo`
 /// when there is one; `prepared` says a free workspace is stamped with the key.
-pub fn answer_offer(req: &OfferRequest, corner: &Corner) -> Result<PeerEvent, PeerEvent> {
-    let withdrawn = |why: &str| PeerEvent::Withdrawn { why: why.into() };
+pub fn answer_offer(req: &OfferRequest, corner: &Corner) -> PeerEvent {
     // Checks against a caller bug, not an adversary: names and paths that stay in the corner, a
     // key that is an object id or none, and the label as `coreslot run` takes it.
     let valid = PoolName::new(&req.caller).is_some()
@@ -23,7 +22,9 @@ pub fn answer_offer(req: &OfferRequest, corner: &Corner) -> Result<PeerEvent, Pe
         && Label::new(req.label.clone().into_bytes()).is_ok()
         && req.key.as_deref().is_none_or(valid_id);
     let Some(program) = req.argv.first().filter(|_| valid) else {
-        return Err(withdrawn("invalid"));
+        return PeerEvent::Withdrawn {
+            why: "invalid".into(),
+        };
     };
     let mut missing: Vec<String> = req.needs.iter().filter(|n| !found(n)).cloned().collect();
     if !program.contains('/') && !found(program) && !missing.contains(program) {
@@ -33,12 +34,11 @@ pub fn answer_offer(req: &OfferRequest, corner: &Corner) -> Result<PeerEvent, Pe
     let key = req.key.as_deref();
     let prepared = key.is_some_and(|key| corner.prepared(&req.repo, &class, key));
     let bases = corner.bases(&req.repo).unwrap_or_default();
-    Ok(PeerEvent::Offer {
-        eligible: missing.is_empty(),
+    PeerEvent::Offer {
         missing,
         bases,
         prepared,
-    })
+    }
 }
 
 /// Whether `name` is found as the spawn primitive finds a program, and is executable.
@@ -80,15 +80,11 @@ mod tests {
     /// The offer's `missing`, `bases` and `prepared`; it panics on another answer.
     fn read(req: &OfferRequest, corner: &Corner) -> (Vec<String>, Vec<String>, bool) {
         match answer_offer(req, corner) {
-            Ok(PeerEvent::Offer {
-                eligible,
+            PeerEvent::Offer {
                 missing,
                 bases,
                 prepared,
-            }) => {
-                assert_eq!(eligible, missing.is_empty());
-                (missing, bases, prepared)
-            }
+            } => (missing, bases, prepared),
             other => panic!("{other:?}"),
         }
     }
@@ -144,7 +140,7 @@ mod tests {
             let mut req = offer();
             change(&mut req);
             match answer_offer(&req, &corner) {
-                Err(PeerEvent::Withdrawn { why }) => why,
+                PeerEvent::Withdrawn { why } => why,
                 other => panic!("{other:?}"),
             }
         };

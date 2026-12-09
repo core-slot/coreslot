@@ -118,25 +118,14 @@ pub fn confirm(a: &Ask) -> bool {
         }
 }
 
-/// Where the run is likely to start.
-#[derive(Debug, PartialEq, Eq)]
-pub enum Taker<'s> {
-    Home,
-    Peer(&'s str),
-}
-
-/// The peer with the smallest expected wait (unknown ones last, ties by name), or the home when
-/// its own wait is known and smaller, or when there is no peer.
-pub fn predict<'s>(w_here: Option<Duration>, peers: &'s [(String, Option<u64>)]) -> Taker<'s> {
+/// Where the run is likely to start: the peer with the smallest expected wait (unknown ones last,
+/// ties by name), or the home, `None`, when its own wait is known and smaller, or when there is
+/// no peer.
+pub fn predict(w_here: Option<Duration>, peers: &[(String, Option<u64>)]) -> Option<&str> {
     let best = peers.iter().min_by_key(|(n, exp)| (exp.is_none(), *exp, n));
-    match best {
-        Some((name, exp))
-            if w_here.is_none_or(|w| exp.is_some_and(|e| w >= Duration::from_secs(e))) =>
-        {
-            Taker::Peer(name)
-        }
-        _ => Taker::Home,
-    }
+    let (name, exp) = best?;
+    let here = |w: Duration| exp.is_some_and(|e| w >= Duration::from_secs(e));
+    w_here.is_none_or(here).then_some(name.as_str())
 }
 
 /// What a run's offers keep when its pool is rebuilt after a requeue.
@@ -215,11 +204,9 @@ impl Session {
         drain(&mut self.stderr, |_| {});
         for event in said {
             match event {
-                PeerEvent::Offer {
-                    eligible: false,
-                    missing,
-                    ..
-                } => return Turn::Declined(format!("missing {}", missing.join(", "))),
+                PeerEvent::Offer { missing, .. } if !missing.is_empty() => {
+                    return Turn::Declined(format!("missing {}", missing.join(", ")));
+                }
                 PeerEvent::Offer {
                     bases, prepared, ..
                 } => {
@@ -401,7 +388,7 @@ impl<'a> Pool<'a> {
                     self.sessions.insert(name.clone(), s);
                     self.fresh.push(name);
                 }
-                Err(_) => self.back_off(&name, now),
+                Err(_) => self.kept.back_off(&name, now),
             }
         }
     }
@@ -479,13 +466,9 @@ impl<'a> Pool<'a> {
                 say::<()>(&format!("coreslot: waiting here; {name}: {why}"));
                 self.kept.declined.insert(name);
             } else {
-                self.back_off(&name, now);
+                self.kept.back_off(&name, now);
             }
         }
-    }
-
-    fn back_off(&mut self, name: &str, now: Instant) {
-        self.kept.back_off(name, now);
     }
 
     /// The predicted taker among the peers where the run waits, when it is one this run has not
@@ -493,20 +476,12 @@ impl<'a> Pool<'a> {
     pub fn stage_due(&mut self) -> Option<&str> {
         let waiting = self.sessions.iter().filter(|(_, s)| s.queued);
         let peers: Vec<_> = waiting.map(|(n, s)| (n.clone(), s.exp_s)).collect();
-        let Taker::Peer(host) = predict(self.w_here, &peers) else {
-            return None;
-        };
-        let (host, s) = self.sessions.get_key_value(host)?;
+        let (host, s) = self.sessions.get_key_value(predict(self.w_here, &peers)?)?;
         if s.prepared || self.kept.staged.contains_key(host) {
             return None;
         }
         self.kept.staged.insert(host.clone(), None);
         Some(host)
-    }
-
-    /// The commit the stage shipped to `host`, once its child ended with 0.
-    pub fn staged_ok(&self, host: &str) -> Option<String> {
-        self.kept.staged.get(host).cloned().flatten()
     }
 
     /// Starts `coreslot pool-stage` for the peer `name` in the run's directory: on its stdin the
@@ -615,7 +590,8 @@ impl Around for Pool<'_> {
             prepared,
             forced,
         };
-        let staged = self.staged_ok(&host);
+        // The commit a stage shipped there, once its child ended with 0.
+        let staged = self.kept.staged.get(&host).cloned().flatten();
         confirm(&ask).then_some(Taken {
             host,
             session,
@@ -706,11 +682,11 @@ mod tests {
         let three: Vec<_> = peers(&[("down", Some(40)), ("alpha", None), ("beta", Some(40))]);
         let unknown: Vec<_> = peers(&[("beta", None), ("alpha", None)]);
         let s = |n| Some(Duration::from_secs(n));
-        assert_eq!(predict(None, &three), Taker::Peer("beta"));
-        assert_eq!(predict(s(40), &three), Taker::Peer("beta"));
-        assert_eq!(predict(s(39), &three), Taker::Home);
-        assert_eq!(predict(None, &unknown), Taker::Peer("alpha"));
-        assert_eq!(predict(s(9999), &unknown), Taker::Home);
-        assert_eq!(predict(None, &[]), Taker::Home);
+        assert_eq!(predict(None, &three), Some("beta"));
+        assert_eq!(predict(s(40), &three), Some("beta"));
+        assert_eq!(predict(s(39), &three), None);
+        assert_eq!(predict(None, &unknown), Some("alpha"));
+        assert_eq!(predict(s(9999), &unknown), None);
+        assert_eq!(predict(None, &[]), None);
     }
 }
