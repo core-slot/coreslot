@@ -36,6 +36,20 @@ fn one_grant_under_two_ready() {
     assert_eq!(h.gos(), 1);
 }
 
+/// A `ready` that comes before the confirm test passes is declined, and the peer is offered the
+/// run again once it would pass, not at the next waiting line: a run that has waited 57 s, whose
+/// peer answers at once, goes 61 s after its arrival. Mutation: offer only at the waiting lines,
+/// and it goes at 1m27s, past the bound.
+#[test]
+fn early_ready_offered_again_when_due() {
+    let h = Home::new("early-ready", ALPHA, ANYWHERE, true);
+    h.set("alpha", "answer", &format!("{OFFER}\n{READY}"));
+    let run = h.wait("t", &["--age", "57000"]);
+    assert_eq!(run.exited(Duration::from_secs(15)), Some(0), "{}", run.stderr());
+    assert!(run.stderr().contains("sent to alpha (waited 1m01s here)"), "{}", run.stderr());
+    assert_eq!(h.gos(), 1);
+}
+
 /// The step that admits the run here also reads a pending `ready`: the run, stopped while it is
 /// started by hand and the peer says `ready`, wakes to both, runs here, every session ends within
 /// 1 s, and no `go` is written. Mutation: ask for the taken run before the step's result, and a

@@ -99,23 +99,30 @@ pub struct Ask {
     pub forced: bool,
 }
 
-/// Whether a peer's `ready` takes the run: it saves more than the difference of the run times,
-/// the shipping and a margin, against the known wait here or, unknown, against what the run has
-/// waited, at least 60 s. An unknown run time on either side makes the difference 0; the shipping
-/// is 1 s, or 120 s for a `prepare` the peer has not done. A forced start always takes it.
-pub fn confirm(a: &Ask) -> bool {
+/// How long the run must have waited, since its first arrival, for a peer's `ready` to take it:
+/// the `ready` must save at least the difference of the run times, the shipping and a margin,
+/// against the known wait here (nothing when it does, `None`, never, when it does not) or,
+/// unknown, against what the run has waited, at least 60 s. An unknown run time on either side
+/// makes the difference 0; the shipping is 1 s, or 120 s for a `prepare` the peer has not done.
+/// A forced start needs nothing. The confirm test, and the time an early `ready`'s peer is offered
+/// the run again.
+pub fn due(a: &Ask) -> Option<Duration> {
     let ship = if a.prepared || !a.has_prepare { 1 } else { 120 };
     let d = match (a.d_there, a.d_here) {
         (Some(there), Some(here)) => i128::from(there) - i128::from(here),
         _ => 0,
     };
-    let bar = (d + ship + MARGIN_S) * 1_000_000_000;
-    let ns = |w: Duration| i128::try_from(w.as_nanos()).unwrap_or(i128::MAX);
-    a.forced
-        || match a.w_here {
-            Some(w) => ns(w) > bar,
-            None => a.waited >= FLOOR && ns(a.waited) > bar,
-        }
+    let bar = Duration::from_secs(u64::try_from(d + ship + MARGIN_S).unwrap_or(0));
+    match a.w_here {
+        _ if a.forced => Some(Duration::ZERO),
+        Some(w) => (w >= bar).then_some(Duration::ZERO),
+        None => Some(bar.max(FLOOR)),
+    }
+}
+
+/// Whether a peer's `ready` takes the run: it has waited what [`due`] asks.
+pub fn confirm(a: &Ask) -> bool {
+    due(a).is_some_and(|due| a.waited >= due)
 }
 
 /// Where the run is likely to start: the peer with the smallest expected wait (unknown ones last,
@@ -290,6 +297,8 @@ pub struct Pool<'a> {
     w_here: Option<Duration>,
     /// The label's typical run time here.
     d_here: Option<u64>,
+    /// Each host whose `ready` came too early, and when the run is offered to it again.
+    again: BTreeMap<String, Instant>,
 }
 
 impl<'a> Pool<'a> {
@@ -371,18 +380,22 @@ impl<'a> Pool<'a> {
             first_arrival: None,
             w_here: None,
             d_here: Some(asked.request.typical_s).filter(|&s| s > 0),
+            again: BTreeMap::new(),
         })
     }
 
-    /// Opens a session to each host without one that has not declined and is not backed off.
-    fn offer(&mut self, now: Instant) {
+    /// Opens a session to each host without one that has not declined and is not backed off;
+    /// with `again`, only to a host whose early `ready` the confirm test would now pass.
+    fn offer(&mut self, now: Instant, again: bool) {
         for (name, host) in self.hosts.clone() {
             let name = name.as_str().to_owned();
             let backed_off = self.kept.backoff.get(&name).is_some_and(|b| now < b.0);
             let declined = self.kept.declined.contains(&name);
-            if self.sessions.contains_key(&name) || declined || backed_off {
+            let due = self.again.get(&name).is_some_and(|&at| now >= at);
+            if self.sessions.contains_key(&name) || declined || backed_off || (again && !due) {
                 continue;
             }
+            self.again.remove(&name);
             match self.open(host.as_str(), now) {
                 Ok(s) => {
                     self.sessions.insert(name.clone(), s);
@@ -550,12 +563,16 @@ impl Around for Pool<'_> {
         self.serve(Instant::now());
     }
 
-    /// After a step that left the run waiting, a stage child that ended is recorded, and the
-    /// predicted peer is staged when it is due.
+    /// After a step that left the run waiting, a peer whose early `ready` is now due is offered the
+    /// run again, a stage child that ended is recorded, and the predicted peer is staged when it is
+    /// due.
     fn stepped(&mut self, w: Option<&Waiting>) {
         self.inner.stepped(w);
         if let Some(w) = w {
             self.w_here = w.expected;
+            if w.position <= OFFER_DEPTH {
+                self.offer(Instant::now(), true);
+            }
             self.reap_stages();
             if let Some(name) = self.stage_due().map(str::to_owned) {
                 let _ = self.stage(&name, Instant::now());
@@ -564,7 +581,8 @@ impl Around for Pool<'_> {
     }
 
     /// At most one `ready` a call: failing the confirm test, its session closes (the peer
-    /// releases) and a later line offers the run again; passing it, the session leaves the pool
+    /// releases) and the peer is offered the run again once the test would pass, or at a later
+    /// line; passing it, the session leaves the pool
     /// with the run. Exactly one taker: adversary, races; anchor, this single-threaded wait,
     /// which returns the one taken run, withdraws its ticket before `go` is written, and drops
     /// every other session with the pool.
@@ -591,9 +609,16 @@ impl Around for Pool<'_> {
             prepared,
             forced,
         };
+        if !confirm(&ask) {
+            if let Some(due) = due(&ask) {
+                let at = Instant::now() + due.saturating_sub(ask.waited);
+                self.again.insert(host, at);
+            }
+            return None;
+        }
         // The commit a stage shipped there, once its child ended with 0.
         let staged = self.kept.staged.get(&host).cloned().flatten();
-        confirm(&ask).then_some(Taken {
+        Some(Taken {
             host,
             session,
             first_arrival,
@@ -604,7 +629,7 @@ impl Around for Pool<'_> {
     fn line(&mut self, w: &Waiting, snap: Option<&Snapshot>) {
         self.inner.line(w, snap);
         if w.position <= OFFER_DEPTH {
-            self.offer(Instant::now());
+            self.offer(Instant::now(), false);
         }
     }
 
@@ -639,8 +664,10 @@ mod tests {
 
     /// The confirm test's rows, `d` = `d_there − d_here`, unknown on either side 0: a peer ships in
     /// 1 s when prepared or with no `prepare`, else in 120 s; with `W_here` unknown the run must
-    /// have waited 60 s; a forced start passes. Mutations: drop the 60 s floor (the 30 s row
-    /// grants); a floor of 59 s (the 59 s row grants).
+    /// have waited 60 s; a forced start passes. What the test asks is the time an early `ready` is
+    /// offered again: the bar with the wait here unknown, never when a known one fails it.
+    /// Mutations: drop the 60 s floor (the 30 s row grants); a floor of 59 s (the 59 s row
+    /// grants); a strict bar (the 180 s row declines).
     #[test]
     fn confirm_table() {
         // W_here, waited, d_here, d_there, has_prepare, prepared: whether it grants.
@@ -648,14 +675,16 @@ mod tests {
             ((Some(62), 0, Some(10), Some(10), true, true), true),
             ((Some(60), 0, Some(10), Some(10), true, true), false),
             ((Some(181), 0, None, None, true, false), true),
-            ((Some(180), 0, None, None, true, false), false),
+            ((Some(180), 0, None, None, true, false), true),
+            ((Some(179), 0, None, None, true, false), false),
             ((Some(62), 0, None, None, false, false), true),
             ((Some(62), 0, None, Some(500), false, false), true),
             ((None, 30, Some(130), Some(10), true, true), false),
             ((None, 60, Some(130), Some(10), true, true), true),
             ((None, 59, Some(130), Some(10), true, true), false),
             ((None, 62, Some(10), Some(10), true, true), true),
-            ((None, 61, Some(10), Some(10), true, true), false),
+            ((None, 61, Some(10), Some(10), true, true), true),
+            ((None, 60, Some(10), Some(10), true, true), false),
         ];
         for (i, ((w, waited, d_here, d_there, has_prepare, prepared), want)) in
             rows.iter().enumerate()
@@ -672,6 +701,20 @@ mod tests {
             assert_eq!(confirm(&a), *want, "row {i}");
             assert!(confirm(&Ask { forced: true, ..a }), "row {i} forced");
         }
+        let ask = |w_here: Option<u64>, d_here, d_there| Ask {
+            w_here: w_here.map(Duration::from_secs),
+            waited: Duration::ZERO,
+            d_here,
+            d_there,
+            has_prepare: false,
+            prepared: false,
+            forced: false,
+        };
+        let s = |n| Some(Duration::from_secs(n));
+        assert_eq!(due(&ask(None, None, None)), s(61));
+        assert_eq!(due(&ask(None, Some(130), Some(10))), s(60));
+        assert_eq!(due(&ask(Some(61), None, None)), s(0));
+        assert_eq!(due(&ask(Some(60), None, None)), None);
     }
 
     /// The likely taker: the peer with the smallest expected wait, unknown ones last, ties by
