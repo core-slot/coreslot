@@ -279,21 +279,9 @@ pub fn pool(paths: &Paths) -> Result<Option<Pool>, String> {
     Ok(Some(Pool { name, hosts }))
 }
 
-/// The host name up to its first dot, lower-case, every other character `-`, at most 63 bytes;
-/// `None` when that is no pool name.
+/// The host name up to its first dot, made a pool name; `None` when nothing is left.
 fn default_name(host: &str) -> Option<PoolName> {
-    let short = host
-        .split('.')
-        .next()
-        .unwrap_or_default()
-        .to_ascii_lowercase();
-    let keep = |c: char| c.is_ascii_lowercase() || c.is_ascii_digit();
-    let name: String = short
-        .chars()
-        .map(|c| if keep(c) { c } else { '-' })
-        .take(63)
-        .collect();
-    PoolName::new(&name)
+    PoolName::lossy(host.split('.').next().unwrap_or_default(), 63)
 }
 
 /// The table `name` of `raw`, which must be a table when present.
@@ -606,8 +594,8 @@ mod tests {
     }
 
     /// The default name is the host name up to its first dot, lower-case, every other character
-    /// `-`, at most 63 bytes; none when that is no pool name. Mutation: keeping the domain
-    /// reddens the first row.
+    /// `-`, leading `-` dropped, at most 63 bytes; none when nothing is left. Mutation: keeping
+    /// the domain reddens the first row.
     #[test]
     fn the_default_name_is_the_short_host_name() {
         let long = "a".repeat(70);
@@ -615,8 +603,8 @@ mod tests {
             ("Example_Mac.local", Some("example-mac")),
             ("examplemac", Some("examplemac")),
             (long.as_str(), Some(&long[..63])),
-            ("-lead.local", None),
-            ("", None),
+            ("-lead.local", Some("lead")),
+            ("-.local", None),
         ];
         for (host, want) in rows {
             let got = default_name(host);
