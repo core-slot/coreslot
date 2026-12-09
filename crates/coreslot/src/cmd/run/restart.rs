@@ -24,6 +24,7 @@ use super::tick::Shared;
 use super::wait::{self, Around, Waited, after};
 use super::{Await, or_dash};
 use crate::cli::{OnTimeout, RunOpts};
+use crate::cmd::pool::caller::Pool;
 use crate::exit::{ExitStatus, Io};
 use crate::support::{self, RealClock, command_text};
 
@@ -67,7 +68,14 @@ pub fn queued(
             miss,
             awaiting: awaiting.as_mut(),
         };
-        let waited = wait::wait(engine, (&req, end), opts, &mut launch.events, io, &mut own);
+        // The pool's sessions end with the wait, however it ends; a restart is never offered.
+        let waited = if reasons.is_empty()
+            && let Some(mut pool) = Pool::new(&mut own, opts, asked, engine.paths())
+        {
+            wait::wait(engine, (&req, end), opts, &mut launch.events, io, &mut pool)
+        } else {
+            wait::wait(engine, (&req, end), opts, &mut launch.events, io, &mut own)
+        };
         let grant = match waited {
             Waited::Granted(g) => g,
             w => {

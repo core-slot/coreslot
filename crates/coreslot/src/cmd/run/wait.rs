@@ -50,6 +50,9 @@ pub trait Around {
     fn stepped(&mut self, _w: Option<&Waiting>) {}
     /// With each waiting line a person reads, and the snapshot it was read from.
     fn line(&mut self, _w: &Waiting, _snap: Option<&Snapshot>) {}
+    /// After each step and each line, with the loop the wait sleeps in: the only way a hook
+    /// reaches it, since `wait` holds it while the hooks run.
+    fn register(&mut self, _events: &mut EventLoop) {}
 }
 
 /// Waits for `req`'s grant on `engine` until `end`, the run's `--timeout`, with `opts`'s
@@ -110,12 +113,14 @@ pub fn wait<'e>(
             (Ok(Step::Waiting(w)), read) => (w, read),
             (Err(r), _) => return leave(ticket, Waited::Refused(r)),
         };
+        around.register(events);
         let now = RealClock.now().mono;
         if now >= next_line {
             let snap = engine.snapshot(Some(&mut sampler), || RealClock.now()).ok();
             let text = line.render(req, &w, gap(now, waiting), snap.as_ref());
             let _ = io.err(&text);
             around.line(&w, snap.as_ref());
+            around.register(events);
             next_line = after(now, LINE_EVERY);
         }
         // `due` counts from the clock the step last read, before it waited for the section.

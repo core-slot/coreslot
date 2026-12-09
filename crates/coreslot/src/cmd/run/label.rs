@@ -97,7 +97,7 @@ fn shape(argv: &[OsString]) -> Vec<u8> {
 /// The name of the repository the directory `dir` belongs to, from git's common directory
 /// `common`, which every worktree of a repository shares: the name of its parent when it is
 /// `.git`, else its own less a `.git` suffix (a submodule's or a bare repository's).
-fn repo_name(dir: &Path, common: &[u8]) -> Option<Vec<u8>> {
+pub(crate) fn repo_name(dir: &Path, common: &[u8]) -> Option<Vec<u8>> {
     let common = common.trim_ascii();
     if common.is_empty() {
         return None;
