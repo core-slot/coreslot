@@ -8,6 +8,8 @@ current and the CLI surface.
 
 ## Unreleased
 
+## v0.18.0 (2026-12-09)
+
 A pool of machines, with no server. A run that waits on one machine can also wait in the queues of
 the other machines of its pool, at its own place, and run on the first that admits it; its output
 and exit status come back. Nothing changes until `[pool]` names other machines and a label's
@@ -17,6 +19,10 @@ and exit status come back. Nothing changes until `[pool]` names other machines a
 
 - `[pool]` in `config.toml`, this machine's name and the `ssh` destinations of the others; the
   keys `where`, `needs`, `prepare` and `prepare_key` of `needs.toml`; `run --where local|auto`.
+  This machine's name defaults to its host name up to the first dot, lower-cased, every other
+  character `-`, a leading `-` dropped.
+- A sent run's line `coreslot: sent to <host> …` adds the size when its pack is over 50 MB, since
+  untracked files that are not ignored travel with it; it warns and never refuses.
 - A sent run's working tree goes as a commit on `HEAD` with the repository's history, the whole
   history at the first send; ignored files, untracked secret-looking files, which it names, and the
   environment stay. On the other machine it runs in a workspace of its own, after the label's
@@ -28,6 +34,12 @@ and exit status come back. Nothing changes until `[pool]` names other machines a
   `sent: <label> to <host>`; `status --json` has `pool_from` on holds and tickets and a top-level
   `sent`, and ticket and hold bodies the optional key `pool_from`
   ([`PROTOCOL.md` section 25](PROTOCOL.md#25-the-pool)). The local record has a `sent` event.
+
+### Changed
+
+- The `prepare` key is the `git hash-object` id of the label's class and of `prepare_key`'s files.
+  A peer that ran a pre-release build of the pool finds no stamp with the new key, so each of its
+  workspaces runs `prepare` once more.
 
 ## v0.17.1 (2026-12-09)
 
