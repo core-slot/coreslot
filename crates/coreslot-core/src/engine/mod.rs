@@ -72,22 +72,17 @@ impl Engine {
     }
 
     /// The configuration, read afresh as every attempt reads it, with this machine's settings
-    /// applied over it key by key (PROTOCOL.md section 7.15), the values they replace kept in
-    /// `configured`: every reader of the mode, the level and the reserve reads them here. An
-    /// invalid configuration is a state error whatever the settings say.
+    /// (PROTOCOL.md section 7.15): its reserve, and its mode over the configuration's, which is
+    /// kept in `configured`. Every reader of the mode and the reserve reads them here. An invalid
+    /// configuration is a state error whatever the settings say.
     pub fn config(&self) -> Result<Config, StateError> {
         crate::store::count(crate::store::Count::Config);
         let mut c = config::read(&self.paths)?;
         let s = self.store.settings();
         if let Some(mode) = s.watch_mode {
-            c.configured.watch_mode = Some(std::mem::replace(&mut c.mode, mode));
+            c.configured = Some(std::mem::replace(&mut c.mode, mode));
         }
-        if let Some(level) = s.level {
-            c.configured.level = Some(std::mem::replace(&mut c.level, level));
-        }
-        if let Some(reserve) = s.reserve {
-            c.configured.reserve = Some(std::mem::replace(&mut c.reserve_extra, reserve));
-        }
+        c.reserve_pct = s.reserve_pct;
         Ok(c)
     }
 }
@@ -209,92 +204,63 @@ pub(crate) mod tests {
         assert_eq!(over(dir.as_os_str()), [reset]);
     }
 
-    /// Every read of the configuration reads the file afresh and applies each override of the
-    /// settings over the file's value, keeping the file's in `configured`, and only for the keys
-    /// overridden. Mutation: fill `configured` with the override's value, and the overridden rows
-    /// redden.
+    /// Every read of the configuration applies the settings: the reserve, absent 0, and the mode
+    /// over the file's, which `configured` keeps only while it is overridden. Mutations: fill
+    /// `configured` with the override's value, and the observe row reddens; read a reserve of 0
+    /// as 10 % in `Engine::config`, and the first row reddens.
     #[test]
-    fn config_applies_every_override() {
-        use crate::config::{Level, Settings};
+    fn reserve_absent_keeps_nothing() {
+        use crate::config::Settings;
         use crate::spec::Mib;
         let s = Scratch::new();
-        let Ok(e) = Engine::with_paths(paths_in(&s)) else {
-            panic!("the engine did not open");
-        };
-        let file = "[watch]\nmode = \"enforce\"\n[memory]\nlevel = \"medium\"\nreserve = 1\n";
-        std::fs::write(&e.paths().config_file, file).unwrap();
-        let over = Settings {
-            watch_mode: Some(Mode::Observe),
-            level: Some(Level::Light),
-            reserve: Some(Mib(4096)),
-        };
-        let configured = Settings {
-            watch_mode: Some(Mode::Enforce),
-            level: Some(Level::Medium),
-            reserve: Some(Mib(1024)),
-        };
-        let none = Settings::default();
-        let rows: [(Settings, _, Settings); 4] = [
-            (none, (Mode::Enforce, Level::Medium, Mib(1024)), none),
-            (over, (Mode::Observe, Level::Light, Mib(4096)), configured),
+        let e = ticket::tests::engine(&s, "[watch]\nmode = \"enforce\"\n");
+        let observe = Some(Mode::Observe);
+        let rows = [
+            (Settings::default(), (Mode::Enforce, Mib(0), None)),
             (
                 Settings {
-                    level: over.level,
-                    ..none
+                    watch_mode: observe,
+                    reserve_pct: 25,
                 },
-                (Mode::Enforce, Level::Light, Mib(1024)),
-                Settings {
-                    level: configured.level,
-                    ..none
-                },
+                (Mode::Observe, Mib(4096), Some(Mode::Enforce)),
             ),
-            (none, (Mode::Enforce, Level::Medium, Mib(1024)), none),
         ];
-        for (set, want, was) in rows {
+        for (set, want) in rows {
             let section = entered(e.store().enter(Duration::from_secs(5)));
             section
                 .update_settings(|s| *s = set)
                 .unwrap_or_else(|e| panic!("{}", e.text()));
             drop(section);
             let c = e.config().unwrap_or_else(|e| panic!("{}", e.text()));
-            let got = ((c.mode, c.level, c.reserve_extra), c.configured);
-            assert_eq!(got, (want, was), "{set:?}");
+            let got = (c.mode, c.kept(Mib(16384)), c.configured);
+            assert_eq!(got, want, "{set:?}");
         }
-    }
-
-    /// An invalid configuration stays a state error under a valid override of the very key.
-    /// Mutation: take the defaults for an invalid file, and the override makes it valid.
-    #[test]
-    fn invalid_level_is_a_config_error_under_override() {
-        let s = Scratch::new();
-        let e = ticket::tests::engine(&s, "[memory]\nlevel = \"huge\"\n");
-        std::fs::write(s.state().join("settings"), r#"{"level":"light"}"#).unwrap();
-        assert!(e.config().is_err());
     }
 
     /// A configuration read again with the bytes it was last parsed from is not parsed again;
     /// changed bytes are, even of the same length, and an invalid file is refused at every read.
     /// Mutations: parse at every read, and the second and sixth rows count a parse; key the
-    /// parse on the length, and the last row reads the old reserve.
+    /// parse on the length, and the last row reads the old mode.
     #[test]
     fn config_is_parsed_once_per_change_of_its_bytes() {
+        use Mode::{Enforce, Observe};
         let s = Scratch::new();
         let e = ticket::tests::engine(&s, "");
         let read = |body: &str| {
             std::fs::write(&e.paths().config_file, body).unwrap();
-            let got = e.config().ok().map(|c| c.reserve_extra.0);
+            let got = e.config().ok().map(|c| c.mode);
             (got, config::file::parses())
         };
         config::file::parses();
-        let two = "[memory]\nreserve = \"2G\"\n";
-        let (three, bad) = ("[memory]\nreserve = 3\n", "[memory]\nreserve = \"x\"\n");
-        assert_eq!(read(two), (Some(2048), 1));
-        assert_eq!(read(two), (Some(2048), 0));
-        assert_eq!(read(three), (Some(3072), 1));
+        let two = "[watch]\nmode = \"observe\"\n";
+        let (three, bad) = ("[watch]\nmode = \"enforce\"\n", "[watch]\nmode = \"x\"\n");
+        assert_eq!(read(two), (Some(Observe), 1));
+        assert_eq!(read(two), (Some(Observe), 0));
+        assert_eq!(read(three), (Some(Enforce), 1));
         assert_eq!(read(bad), (None, 1));
         assert_eq!(read(bad), (None, 1));
-        assert_eq!(read(three), (Some(3072), 0));
-        assert_eq!(read(two), (Some(2048), 1));
-        assert_eq!(read(&two.replace('2', "3")), (Some(3072), 1));
+        assert_eq!(read(three), (Some(Enforce), 0));
+        assert_eq!(read(two), (Some(Observe), 1));
+        assert_eq!(read(&three.replace('"', "'")), (Some(Enforce), 1));
     }
 }

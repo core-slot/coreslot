@@ -83,7 +83,7 @@ fn never_offers() {
     }
 
     // A restart: t, admitted beside an older run, is stopped at the floor and waits again.
-    let config = format!("[memory]\nreserve = \"2072M\"\n{POOL}");
+    let config = format!("[memory]\nreserve = \"3096M\"\n{POOL}");
     let mut r = Home::new("never-restart", &config, ANYWHERE, false);
     r.env.push(("CORESLOT_TESTHOOK_HEADROOM_MIB", "4096"));
     let quiet = "CalmS 0\nPostKillS 0\nDecomp 0\nSwapIns 0\nHasPSI 0\n";

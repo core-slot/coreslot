@@ -227,26 +227,36 @@ fn restart_no_a_mark_and_observe_stop_nothing() {
     );
 }
 
-/// At level light, with the headroom above the floor (the margin, no extra) but below what
-/// admission keeps free, the lone run starts by the idle rule and its tick writes no shortage:
-/// the level's share never enters the watchdog's. Mutation: read `kept` for the shortage in the
-/// tick, and it is the share less the 512 MiB above the margin.
+/// The watchdog's shortage reads its own floor of 1 GiB, never the reserve: at 25 % with the
+/// headroom between the floor and what the reserve keeps, a second run waits and a tick of the
+/// first writes no shortage; at 0 % with 512 MiB of headroom, the tick writes 512. Mutation: read
+/// `kept` for the shortage in the tick, and both rows redden.
 #[test]
-fn the_shortage_ignores_the_level() {
-    use std::os::unix::fs::DirBuilderExt;
-    let s = Scratch::new("level");
-    let state = s.0.join("state");
-    std::fs::DirBuilder::new()
-        .mode(0o700)
-        .create(&state)
-        .unwrap();
-    std::fs::write(state.join("config.toml"), "[memory]\nlevel = \"light\"\n").unwrap();
-    s.readings(CALM);
-    let headroom = [("CORESLOT_TESTHOOK_HEADROOM_MIB", "1536")];
-    let a = s.start("A", &["--restart=no"], WAIT, &headroom);
-    s.ticked("A");
-    assert_eq!(s.store().read_watch().short.0, 0);
-    assert_eq!(a.finish(), 0, "{}", a.stderr());
+fn stop_floor_is_its_own() {
+    let short_at = |name, pct: u8, headroom: &str| {
+        let s = Scratch::new(name);
+        s.readings(CALM);
+        let env = [("CORESLOT_TESTHOOK_HEADROOM_MIB", headroom)];
+        let a = s.start("A", &["--restart=no"], WAIT, &env);
+        s.ticked("A");
+        let store = s.store();
+        let sec = store.enter(BOUND).ok().unwrap();
+        assert!(sec.update_settings(|x| x.reserve_pct = pct).is_ok());
+        drop(sec);
+        if pct > 0 {
+            let b = s.start("B", &["--restart=yes", "--no-wait"], WAIT, &env);
+            assert_eq!(b.exited(BOUND), Some(75), "{}", b.stderr());
+        }
+        let after = s.store().now_ns();
+        until("a tick after the reserve", || {
+            s.store().read_watch().sampled_ns > after
+        });
+        let short = s.store().read_watch().short.0;
+        assert_eq!(a.finish(), 0, "{}", a.stderr());
+        short
+    };
+    assert_eq!(short_at("floor25", 25, "1536"), 0);
+    assert_eq!(short_at("floor0", 0, "512"), 512);
 }
 
 /// A run started at a terminal, in its foreground group, starts its command in that group, which

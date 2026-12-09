@@ -73,8 +73,9 @@ pub struct SectionInfo {
 pub struct MemView {
     /// What the live holds reserve together.
     pub reserved: Mib,
-    /// What admission keeps free: the margin, the level's share and the extra.
+    /// What admission keeps free: the reserve's percent of the machine.
     pub reserve: Mib,
+    pub reserve_pct: u8,
     pub total: Mib,
     /// `None`, and the two rooms with it, when the headroom cannot be read.
     pub headroom: Option<Mib>,
@@ -82,30 +83,17 @@ pub struct MemView {
     pub room: Option<i64>,
     /// The headroom less the reserve: a container request's room.
     pub real_room: Option<i64>,
-    pub settings: SettingsView,
+    /// What everything outside coreslot uses: the machine less the headroom and the live holds'
+    /// footprints, never below 0; `None` with the headroom.
+    pub outside: Option<Mib>,
 }
 
-/// The memory setting in force: the level and its share of the machine, and the extra, each with
-/// whether this machine's settings set it (PROTOCOL.md section 7.15).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct SettingsView {
-    pub level: config::Level,
-    pub level_by_hand: bool,
-    pub share: Mib,
-    pub extra: Mib,
-    pub reserve_by_hand: bool,
-}
-
-impl SettingsView {
-    /// The setting of `c` on a machine of `total`.
-    pub fn of(c: &Config, total: Mib) -> SettingsView {
-        SettingsView {
-            level: c.level,
-            level_by_hand: c.configured.level.is_some(),
-            share: c.share(total),
-            extra: c.reserve_extra,
-            reserve_by_hand: c.configured.reserve.is_some(),
-        }
+impl MemView {
+    /// `outside` as a whole percent of the machine, rounded down.
+    pub fn outside_pct(&self) -> Option<u64> {
+        let pct = |o: Mib| u128::from(o.0) * 100 / u128::from(self.total.0.max(1));
+        self.outside
+            .map(|o| u64::try_from(pct(o)).unwrap_or(u64::MAX))
     }
 }
 
@@ -327,17 +315,20 @@ pub(crate) fn hold_view(
 }
 
 /// The memory of a machine `m` with the live holds `live` at `now`, under the configuration `c`.
-pub(crate) fn mem_view(c: &Config, m: &Machine, live: &[LiveHold], now: WallNs) -> MemView {
+pub fn mem_view(c: &Config, m: &Machine, live: &[LiveHold], now: WallNs) -> MemView {
     let (total, reserved) = (m.total, live.iter().map(|h| reserve(h, now, m.total)));
     let kept = c.kept(total);
+    let footprints = (live.iter().filter_map(|h| h.body.as_ref())).map(|b| b.footprint);
+    let used = footprints.fold(Mib(0), Mib::saturating_add);
     MemView {
         reserved: reserved.fold(Mib(0), Mib::saturating_add),
         reserve: kept,
+        reserve_pct: c.reserve_pct,
         total,
         headroom: m.headroom,
         room: (m.headroom).map(|hr| room(hr, kept, live, now, total)),
         real_room: (m.headroom).map(|hr| room_of(hr, kept, std::iter::empty())),
-        settings: SettingsView::of(c, total),
+        outside: (m.headroom).map(|hr| total.saturating_sub(hr).saturating_sub(used)),
     }
 }
 
@@ -554,7 +545,7 @@ impl Engine {
             sampled_ns: watch.sampled_ns,
             fresh,
             mode: cfg.as_ref().map_or(Mode::default(), |c| c.mode),
-            configured: cfg.as_ref().ok().and_then(|c| c.configured.watch_mode),
+            configured: cfg.as_ref().ok().and_then(|c| c.configured),
             enforce_round_live: !d.observed && live.iter().any(listed),
             next_victim: fresh
                 .then(|| stop_preview(d, &watch.holds, &live, Mib(1), HostNs(host_now)))
@@ -720,37 +711,6 @@ mod tests {
             assert_eq!((got.0.as_str(), got.1.as_str()), want, "{a} {b}");
         }
         assert_eq!(format_size(Mib(1536)), "1.5 GiB");
-    }
-
-    /// The level's share comes off the room and the container room alike, live hold or not, and
-    /// adds to the memory kept free. Mutation: `kept` without the share reddens the medium row.
-    #[test]
-    fn room_reads_the_share() {
-        let total = Mib(32768);
-        let m = Machine {
-            total,
-            headroom: Some(Mib(20000)),
-        };
-        let live = [hold(|b| b.need = Mib(3000))];
-        let view = |level| {
-            let c = Config {
-                level,
-                ..Config::default()
-            };
-            let v = mem_view(&c, &m, &live, NOW);
-            (v.room.unwrap(), v.real_room.unwrap(), v.reserve)
-        };
-        let max = view(config::Level::Max);
-        for level in [config::Level::Medium, config::Level::Light] {
-            let share = Config {
-                level,
-                ..Config::default()
-            }
-            .share(total);
-            let s = i64::try_from(share.0).unwrap();
-            let want = (max.0 - s, max.1 - s, max.2.saturating_add(share));
-            assert_eq!(view(level), want, "{level:?}");
-        }
     }
 
     // A run measures its hold while its command lives and its sample is at most 6 s old. Mutation:

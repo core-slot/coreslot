@@ -114,14 +114,14 @@ pub fn restart_missing(opts: &RunOpts, asked: &Asked) -> Option<UsageError> {
 }
 
 /// The notice of a run whose `need` is more than the machine of `total` has above what admission
-/// keeps free, `kept`: it is admitted only when no other job runs.
+/// keeps free, `kept`: it is admitted only when no other job runs and the reserve is free.
 pub fn over_text(need: Mib, total: Mib, kept: Mib) -> Option<String> {
     let bound = Mib(total.0.saturating_sub(kept.0));
     (need > bound).then(|| {
         let (need, bound) = (format_mib(need), format_mib(bound));
         format!(
             "coreslot: needs {need}, more than the {bound} the machine has above its reserve; \
-             starts only when no other coreslot job runs"
+             starts only when no other coreslot job runs and the reserve is free"
         )
     })
 }
@@ -226,9 +226,9 @@ mod tests {
         let rows = [(2048, 8192, 7168), (1024, 8192, 7168), (1, 4096, 8192)];
         let got = rows.map(|(n, t, r)| over_text(Mib(n), Mib(t), Mib(r)));
         let want = "coreslot: needs 2 GiB, more than the 1 GiB the machine has above its reserve; \
-                    starts only when no other coreslot job runs";
+                    starts only when no other coreslot job runs and the reserve is free";
         let zero = "coreslot: needs 1 MiB, more than the 0 MiB the machine has above its reserve; \
-                    starts only when no other coreslot job runs";
+                    starts only when no other coreslot job runs and the reserve is free";
         assert_eq!(got, [Some(want.into()), None, Some(zero.into())]);
     }
 

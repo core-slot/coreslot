@@ -270,7 +270,7 @@ client is live loses the reservations of its holds and is not supported. The CLI
 --reset` runs inside the admission section and checks that no holds or tickets exist that some
 process still locks; only then does it remove the entries of `queue/`, `holds/`, `cancel/`,
 `start/`, `order/`, `quiet/` and `nostop/` (a start request, an override and a mark name a waiting or running job, and none survives), strays and temporaries included, `gen`, `watch.json`, `trim.json`,
-`settings` (a reset returns the machine to the configuration's mode, level and reserve) and
+`settings` (a reset returns the machine to the configuration's mode and a reserve of 0) and
 `degraded`, and the four names an earlier format may have left, the `vmwait/` and `res/`
 directories, `yield.json` and `watch-mode`;
 then it writes `FORMAT` naming format 8. It keeps `admit.lock`, `config.toml`, `needs.toml`, `log/`
@@ -307,12 +307,10 @@ nothing is known of, is `max(1, min(4096, memory / 4))` MiB.
 
 ### 5.2 Sizes
 
-A size, in the configuration's `reserve`, the needs file's `mem` and
-the CLI's `--mem`, is a number of 1 to 6 ASCII decimal digits, optionally followed by `.` and 1 to 3 digits,
+A size, in the needs file's `mem` and the CLI's `--mem`, is a number of 1 to 6 ASCII decimal digits, optionally followed by `.` and 1 to 3 digits,
 then optionally `G` (GiB, also meant without a suffix) or `M` (MiB). Its value is the number in
 MiB, rounded up to a whole MiB (`"9.5G"` is 9 728 MiB, `"768M"` is 768 MiB, `"3"` is 3 072 MiB). In
-a TOML file a size may also be an integer, which counts GiB. A size of 0 is valid where the key
-allows it (`reserve`) and invalid where it does not (a need). Any other value (a negative
+a TOML file a size may also be an integer, which counts GiB. A size of 0 is invalid. Any other value (a negative
 number, `"1.5T"`, more than 6 digits or 3 decimals, a boolean, a float, a table) is invalid.
 
 A need is at most `1073741824` MiB (1 PiB; section 7.3). Memory has no granularity: a need is
@@ -334,10 +332,6 @@ and a client detects that without blocking (it never waits on a FIFO).
 The file is TOML 1.0:
 
 ```toml
-[memory]
-level = "max"         # or "medium" or "light": the share of memory kept free (section 12.1)
-reserve = "0"         # kept free on top of the 1 GiB margin and the level's share
-
 [watch]
 mode = "enforce"      # or "observe": everything but the stop (section 23.6)
 
@@ -345,18 +339,16 @@ mode = "enforce"      # or "observe": everything but the stop (section 23.6)
 enabled = false       # true: record the wait of every run and a sample of the machine
 ```
 
-- `[memory]`: `level`, `"max"`, `"medium"` or `"light"`; `reserve`, a size (section 5.2), 0
-  allowed. Both enter what admission keeps free (section 12.1); this machine's settings may
-  replace either, and `[watch] mode` (section 7.15).
-- `[watch]`: `mode`, `"enforce"` or `"observe"`. A key that
+- `[watch]`: `mode`, `"enforce"` or `"observe"`; this machine's settings may replace it (section
+  7.15). A key that
   is absent takes the release's default. The defaults and
   the values of the examples are not part of the format: a minor release may change them
   (introduction). The watchdog's thresholds and waits are constants (section 22).
 - `[telemetry]`: `enabled`, a boolean, default `false`. With `true` the machine samples are
   recorded too (section 23.6). A `telemetry` that is not a table, or an `enabled` that is not a
   boolean, reads as disabled and is not an error.
-- `memory` and `watch`, when present, MUST be tables; any other value of one of them is
-  invalid. Other tables and keys are ignored.
+- `watch`, when present, MUST be a table; any other value of it is invalid. Other tables and
+  keys, `[memory]` included, are ignored.
 
 A missing file means the defaults, with no notice. A file that is not valid TOML or violates the
 rules above is an invalid configuration: a state error (section 14). Clients read the file afresh
@@ -689,32 +681,30 @@ Format 8 has no file of this number; the sections after it keep theirs.
 ### 7.15 settings
 
 `$S/settings` holds this machine's runtime overrides of the configuration: the watchdog's mode
-(section 23.6), the memory level and the extra reserve (section 12.1). It is optional: a client
+(section 23.6) and the reserve (section 12.1). It is optional: a client
 that never changes them writes none, and its absence is normal. It is one JSON object:
 
 ```json
-{"watch_mode": "observe", "level": "light", "reserve_mib": 4096, "set_ns": 1795300000000000000}
+{"watch_mode": "observe", "reserve_pct": 20, "set_ns": 1795300000000000000}
 ```
 
 | Key | Type | Content |
 |---|---|---|
 | `watch_mode` | string | optional; `"observe"` or `"enforce"`, in place of `[watch] mode` |
-| `level` | string | optional; `"max"`, `"medium"` or `"light"`, in place of `[memory] level` |
-| `reserve_mib` | integer | optional; 0 or more, in place of `[memory] reserve`, in MiB |
+| `reserve_pct` | integer | optional; 0 to 100, the percent of `memory` kept free (section 12.1); absent is 0 |
 | `set_ns` | integer | when it was last written, informative |
 
-Each key is read alone: the **effective** mode, level and reserve are the file's key while the file
-parses and the key holds one of its values; otherwise the configuration's (section 5.3). A file
+Each key is read alone: the **effective** mode and reserve are the file's key while the file parses
+and the key holds one of its values; otherwise the configuration's mode (section 5.3) and 0. A file
 above 4 KiB or one that is not a JSON object reads as no override; a key with any other value, such
-as an unknown mode or a negative or fractional `reserve_mib`, reads as that key's absence alone.
+as an unknown mode or a `reserve_pct` that is not a whole number up to 100, reads as that key's absence alone.
 An invalid configuration stays a state error (section 14) whatever the file says: an override never
 repairs it. Keys match exactly: a key in another case is unknown, and an unknown key is ignored.
 An override has no end time: a file that carries an `until_ns` reads as a standing override until
-it is removed. A rewrite keeps the keys it does not know, and one that leaves none of the three
-removes the file. Every reader reads the effective values: the mode both ticks (section 23.1, the
+it is removed. A rewrite keeps the keys it does not know, and one that leaves no mode and a reserve
+of 0 removes the file. Every reader reads the effective values: the mode both ticks (section 23.1, the
 restart waiter's included, section 12.4), the stop rounds they write (section 23.5) and whatever a
-client reports; the level and the reserve every admission attempt (section 12.1) and the shortage
-(section 23.5). It is written and removed only inside the section, replaced with a plain `rename`
+client reports; the reserve every admission attempt (section 12.1). It is written and removed only inside the section, replaced with a plain `rename`
 (section 11), without a `gen` bump; it is read with no section. The file itself is checked as in
 section 4.2. Being in `$S`, it is per machine; the configuration file stays each machine's
 default, and an override wins over a later edit of it until removed. A reset removes it (section
@@ -724,11 +714,10 @@ configuration, and it refuses nothing; it changes only what the configuration al
 user change. A setting by hand has no end, and `status` saying so is the reminder.
 
 > **Implementation note.** `coreslot watch observe|enforce` writes `watch_mode` and
-> `coreslot watch config` removes it; `coreslot memory max|medium|light` writes `level`,
-> `coreslot memory --reserve SIZE` writes `reserve_mib`, and `coreslot memory config` removes both.
-> `status` shows the mode's source in its watch line and, at a level other than `max` or with an
-> extra, a `memory:` line; `status --json` carries `watch.mode`, `watch.mode_source`,
-> `watch.mode_until_ns` (always 0) and the `settings` object whether or not a job runs.
+> `coreslot watch config` removes it; `coreslot memory <N>%` writes `reserve_pct`, and `coreslot
+> memory` prints it. `status` shows the mode's source in its watch line and, at a reserve above 0, a
+> `memory:` line; `status --json` carries `watch.mode`, `watch.mode_source`, `watch.mode_until_ns`
+> (always 0) and `mem.reserve_pct`.
 
 ### 7.16 Start request
 
@@ -1020,12 +1009,12 @@ The room is
 
 ```
 room = headroom − kept − Σ over live holds of max(0, need − footprint)
-kept = margin + memory × share / 100 + reserve
+kept = memory × reserve_pct / 100
 ```
 
-where `headroom` and `memory` are the readings of section 5.1, `margin` is 1024 MiB (section 22),
-`share` the percentage of the configuration's `level` (section 5.3; the product is rounded down to
-a whole MiB) and `reserve` its extra; `kept` is what admission keeps free beyond every need,
+where `headroom` and `memory` are the readings of section 5.1 and `reserve_pct` the effective
+reserve (section 7.15; the product is rounded down to a whole MiB); `kept` is what admission keeps
+free beyond every need,
 and a **live hold** is a well-formed hold of `holds/` whose probe fails because some process holds
 it. A live hold contributes what it reserves, `need`, less its `footprint_mib`, and nothing when
 the footprint is the larger or `need` is 0 (a run outside the budget). A live hold whose
@@ -1049,7 +1038,8 @@ Inside the section the head, a waiter that may pass it (section 10.3) or a conta
 2. reads the configuration and the machine's memory (section 5.1); an invalid configuration or an
    unknown `memory` is a state error (section 14);
 3. lists the live holds and computes the room;
-4. applies the **idle rule**: when no hold is live, the head starts whatever the numbers say; idle
+4. applies the **idle rule**: when no hold is live, the head starts whatever its request once the
+   headroom is at least `kept`, and leaves the section and waits until then; idle
    means "no coreslot job running", never machine load. When a hold is live and the headroom is
    known, the head leaves the section and waits unless its request fits. When the headroom is
    unknown nothing gates the head. A head whose request does not fit MAY delay its idle start
@@ -1455,7 +1445,7 @@ itself.
 | child's own | the command ran (`128 + signal` when killed) |
 | 130 | interrupted while waiting (`Ctrl-C`) |
 | 75 | refusal (section 14), including giving up after 3 stops (section 24); `cancel`: the request was not published (no such waiting ticket, an ambiguous label, a state error, a format it does not implement, or the admission section held for longer than its bound); `start`: the request was not published, for the same reasons, while a run that does not answer within the wait is exit 0; `move`: nothing was moved, for the same reasons or because the ticket it is placed by is not waiting; `trim`: no request was written (no such live hold, a hold whose command has exited, no state directory yet, a state error, a format it does not implement, or the admission section held for longer than its bound), while a hold that reserves nothing, which has nothing to lower, and a run that does not answer within the wait are exit 0; `stop`: nothing was sent (no such live hold, a hold that is not `victim` or whose command has exited, a `pid` not known to be its run's process or a process table that cannot be read, a signal that fails because the process exited meanwhile or is not the user's, no state directory yet, a state error, or a format it does not implement); `watch`: the mode was not changed (no state directory yet, a state error, a format it does not implement, or the admission section held for longer than its bound); `memory`: the setting was not changed (a state error, a format it does not implement, or the admission section held for longer than its bound), while a configuration that is invalid after the change is exit 75 too, with the setting kept; `quiet` and `no-stop`: nothing was marked (no live ticket or hold with that id, a state error, a format it does not implement, or the admission section held for longer than its bound), and with `--off` no such mark was found on the id or on a live hold of its ticket's run; `doctor --clear`: the record is kept because `FORMAT` is malformed or names a format it does not implement; `doctor --reset`: nothing is removed because something is live (a hold, a ticket, a client inside the admission section) |
-| 64 | usage error, including `trim --to` with a SIZE above the need the hold asked (no request is written) |
+| 64 | usage error, including `trim --to` with a SIZE above the need the hold asked (no request is written) and `memory` with anything but one whole percent from `0%` to `100%` |
 | 126 / 127 | the command is not executable / not found |
 | 70 | internal error: something other than a state error, a refusal or a usage error stopped the command from running |
 | 3 | `status`: runs fail open, because degraded mode is recorded or a state error (an unusable directory, a malformed `FORMAT` or one naming a format this client does not implement, an invalid configuration) stands; `doctor`: degraded mode is recorded and nothing else is wrong |
@@ -1574,7 +1564,7 @@ generation). One generation is kept.
 ## 21. Worked examples
 
 All examples use one Linux machine: `MemTotal` is 16 GiB (`memory = 16384`), the configuration
-sets no `[memory]`, so admission keeps the 1 GiB margin free (level `max`, no extra), the watchdog's constants are those of section 22, and `$S`
+has no `settings`, so admission keeps nothing free beyond the needs, the watchdog's constants are those of section 22, and `$S`
 is `/home/ana/.local/state/coreslot`. `FORMAT` is `coreslot-protocol 8`
 unless stated. Listings show the entries under `$S` that matter; `[L]` marks a file whose lock is
 held by a live process. `T0` is 2026-10-11T12:00:00Z, `1791720000000000000` ns. Each example is
@@ -1662,8 +1652,8 @@ holds/01791719000000000000-0000006500-000002-pool_a   [L]
 watch.json                                            (sampled 1.2 s ago, level green)
 ```
 
-Inside the section: no `cancel/01791720540000000000-0000007300-000003`. The room is `7168 − 1024 −
-max(0, 4096 − 1536) = 3584` MiB; the need, 3 072 MiB, fits. The re-election (section 12.1 step 5)
+Inside the section: no `cancel/01791720540000000000-0000007300-000003`. The room is `7168 −
+max(0, 4096 − 1536) = 4608` MiB; the need, 3 072 MiB, fits. The re-election (section 12.1 step 5)
 lists `queue/` again and finds no ticket ahead of its own. The stored sample is fresh and green, and
 no level has cleared lately, so the gate holds nothing back. It publishes
 `holds/.tmp-0000007300-000004` as the hold below, closes and unlinks its ticket, bumps `gen`, and
@@ -1814,7 +1804,7 @@ At 12:14:40 the detector's bucket reaches 10 and the sample leaves the level red
 holds are live: `pool:a` (arrival 11:43:20, need 4 096 MiB, footprint 1 536 MiB), `gate:big`
 (arrival 12:09:00, 3 072 / 1 984), `lint` (pid 7400, arrival 12:13:00, 2 048 / 2 300) and `watcher`
 (pid 7500, arrival 12:14:00, 1 024 / 900), whose label has `no_restart = true`. The headroom reads
-600 MiB against the 1 024 MiB margin: the machine is `1024 − 600 = 424` MiB short.
+600 MiB against the 1 024 MiB stop floor: the machine is `1024 − 600 = 424` MiB short.
 
 1. The ticker that took the sample builds the stop list from the victims, newest arrival first,
    never the oldest live hold: `watcher` is not a victim; `lint` is next and its footprint, 2 300
@@ -1845,7 +1835,7 @@ holds are live: `pool:a` (arrival 11:43:20, need 4 096 MiB, footprint 1 536 MiB)
 At 12:20:00 (`1791721200000000000`) pid 6500 holds 4 096 MiB for `pool:a`, admitted at 11:43:20;
 its tree uses 640 MiB, and its largest reading of the last minute was 700 MiB. Pid 7300's
 `gate:big`, enqueued at 12:19:00 with a need of 3 072 MiB, is head. The headroom reads 5 120 MiB,
-so the room is `5120 − 1024 − max(0, 4096 − 640) = 640` MiB and the head waits (section 12.1).
+so the room is `5120 − max(0, 4096 − 640) = 1664` MiB and the head waits (section 12.1).
 
 Before:
 
@@ -1881,7 +1871,7 @@ hold is far older than a minute. The margin is `max(256, 4096 / 10) = 409` MiB, 
 
 Pid 8100 reads `trimmed`, prints `coreslot: pool:a reserves 1.1 GiB now (asked 4 GiB) and follows
 what it uses` and exits 0. At its next admission attempt (section 22) the head computes the room
-again, with no `gen` bump to wait for: `5120 − 1024 − max(0, 1109 − 640) = 3627` MiB, and its 3 072
+again, with no `gen` bump to wait for: `5120 − max(0, 1109 − 640) = 4651` MiB, and its 3 072
 MiB fit. The stored sample is fresh and green, so it publishes its hold, unlinks its ticket, bumps
 `gen` and leaves.
 
@@ -1952,8 +1942,7 @@ memory frees up. Had a red round come, it would list a run that arrived after 12
 | tick | every 2 s while the command runs; one machine sample per period |
 | stored sample | the period's below 1.5 s; fresh up to 6 s; a gap above 6 s or a 1 s clock skew |
 | restart | gives up after 3 stops; margin `max(256 MiB, need / 10)` |
-| memory margin | 1 024 MiB kept free at every level (section 12.1) |
-| level shares | of the machine's memory kept free besides: `max` 0 %, `medium` 10 %, `light` 25 % |
+| stop floor | 1 024 MiB of headroom a stop round frees (section 23.5) |
 | stall share smoothing | time constant 10 s (`stall_ewma`) |
 | trim window (CLI) | 60 s of readings |
 | calm | 10 s: the spacing's window after a level clears, and what a restart waits for |
@@ -2115,10 +2104,10 @@ has `victim` true. Rounds are one at a time.
    outside the budget never counts). A red
    round takes the victims that have a normal share (section 23.3). A floor round takes every
    such victim first and only then the learning ones, newest first within each. It takes victims
-   until their footprints sum to at least the **shortage**, `max(margin + reserve − headroom, 0)` MiB
+   until their footprints sum to at least the **shortage**, `max(stop floor − headroom, 0)` MiB
    of the sample it just took (the room counts reservations not yet used, which free no memory), and
-   at least one. The level's share (section 12.1) never enters the shortage: moving the level
-   changes only what admission keeps free and never stops a job. With only the oldest hold or holds that are not victims left, the list is empty.
+   at least one. The reserve (section 12.1) never enters the shortage: raising it changes only what
+   admission keeps free and never stops a job. With only the oldest hold or holds that are not victims left, the list is empty.
 
    A red round may pass over its newest victim when that victim is **nearly finished**, without
    counting its footprint, and go on to the next one; a floor round passes over none.

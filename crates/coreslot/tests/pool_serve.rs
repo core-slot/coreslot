@@ -19,7 +19,7 @@ use home::{Home, SETTLE, kill, until, within};
 use serde_json::{Value, json};
 
 /// A peer with a room of 1000 MiB in a headroom of 4096 MiB.
-const PEER: &str = "[memory]\nreserve = \"2072M\"\n";
+const PEER: &str = "[memory]\nreserve = \"3096M\"\n";
 const NONCE: &str = "0123456789abcdef0123456789abcdef";
 /// How long after the lease's end, or the proxy's death, the command's group is gone: the 5 s
 /// between SIGTERM and SIGKILL, and some.
