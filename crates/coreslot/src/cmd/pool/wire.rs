@@ -43,7 +43,7 @@ pub struct OfferRequest {
     pub age_ms: u64,
     pub needs: Vec<String>,
     pub prepare: Option<String>,
-    /// The `prepare` stamp's key, 64 lowercase hex, computed by the home.
+    /// The `prepare` stamp's key, an object id computed by the home.
     pub key: Option<String>,
     /// A stage session: a pack follows, and no proxy starts.
     pub stage: bool,
@@ -221,18 +221,10 @@ pub fn valid_relative(s: &str) -> bool {
     !s.starts_with('/') && s.split('/').all(|c| c != "..")
 }
 
-/// A commit id, SHA-1 or SHA-256: it also keeps a value starting with `-` from reaching `git`.
-pub fn valid_commit(s: &str) -> bool {
-    matches!(s.len(), 40 | 64) && lower_hex(s)
-}
-
-/// A `prepare` key: 64 lowercase hex.
-pub fn valid_key(s: &str) -> bool {
-    s.len() == 64 && lower_hex(s)
-}
-
-fn lower_hex(s: &str) -> bool {
-    s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+/// A git object id, SHA-1 or SHA-256, as a commit and a `prepare` key are: it also keeps a value
+/// starting with `-` from reaching `git`.
+pub fn valid_id(s: &str) -> bool {
+    matches!(s.len(), 40 | 64) && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 #[cfg(test)]
@@ -332,7 +324,7 @@ mod tests {
             assert_eq!(valid_relative(path), ok, "{path:?}");
         }
         let (c40, c64) = ("0a".repeat(20), "0a".repeat(32));
-        assert!(valid_commit(&c40) && valid_commit(&c64) && valid_key(&c64));
+        assert!(valid_id(&c40) && valid_id(&c64));
         let dash = format!("-x{}", "0".repeat(38));
         let bad = [
             &c40[1..],
@@ -342,10 +334,7 @@ mod tests {
             "",
         ];
         for commit in bad {
-            assert!(!valid_commit(commit), "{commit:?}");
-        }
-        for key in [c40.as_str(), &c64[1..], &c64.to_uppercase(), ""] {
-            assert!(!valid_key(key), "{key:?}");
+            assert!(!valid_id(commit), "{commit:?}");
         }
     }
 
@@ -353,7 +342,7 @@ mod tests {
     #[test]
     fn nonces_are_32_hex_and_differ() {
         let (a, b) = (nonce(), nonce());
-        assert!(a.len() == 32 && valid_key(&a.repeat(2)), "{a}");
+        assert!(a.len() == 32 && valid_id(&a.repeat(2)), "{a}");
         assert_ne!(a, b);
     }
 }

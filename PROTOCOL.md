@@ -2327,7 +2327,7 @@ other line (a login shell's output), a marked line of another nonce, and a line 
 | `timeout_s` | integer or null | what is left of the run's `--timeout`, at least 1 |
 | `age_ms` | integer | since the run's first arrival, on the home's wall clock |
 | `needs`, `prepare` | array of strings, string or null | the label's (section 5.4) |
-| `key` | string or null | the `prepare` key (section 25.7) |
+| `key` | string or null | the `prepare` key (section 25.7), an object id: 40 or 64 lowercase hex |
 | `stage` | boolean | a stage session (section 25.7) |
 
 ### 25.3 What a peer says
@@ -2459,8 +2459,8 @@ A label with `prepare` runs its command through the go wrapper: unless the stamp
 removes the stamp and runs `prepare` inside the reservation, writes a failure's status into the run
 directory's `prepare-failed` and exits with it (`lost=prepare`), and stamps after exit 0; then it
 `exec`s the command. `prepare` is never skipped over a half-made workspace, and `go` never waits
-for a lock. The key is 64 lowercase hex: four 64-bit FNV-1a lanes over `<class>\n` and the
-`git hash-object` ids of the `prepare_key` files, lane `i` starting with the byte `i`, so that
+for a lock. The key is the `git hash-object --stdin` id, in the home's repository, of `<class>\n`
+and the `git hash-object` ids of the `prepare_key` files, so that
 without `prepare_key` a workspace runs `prepare` once; with a file missing there is no key, and
 `prepare` runs at every `go`. The class is `plain` without `prepare`,
 else 16 hex of the 64-bit FNV-1a of `prepare`.

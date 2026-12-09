@@ -183,7 +183,7 @@ fn linked_worktrees_share_repo_id() {
     };
     let (main, linked) = (offered(0, &r), offered(1, &wt));
     assert_eq!(main["repo"], linked["repo"]);
-    assert_eq!(main["key"].as_str().unwrap().len(), 64, "{main}");
+    assert_eq!(main["key"].as_str().unwrap().len(), 40, "{main}");
     assert_eq!(main["key"], linked["key"]);
     write(&wt, &[("k.lock", "2")]);
     assert_ne!(offered(2, &wt)["key"], main["key"]);

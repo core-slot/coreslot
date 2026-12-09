@@ -12,7 +12,7 @@ use coreslot_core::spec::PoolName;
 use coreslot_sys::fs::try_lock_exclusive;
 use coreslot_sys::spawn::{Input, Output};
 
-use super::wire::{nonce, valid_commit, valid_key};
+use super::wire::{nonce, valid_id};
 use crate::support;
 
 const DAY: u64 = 86_400;
@@ -146,7 +146,7 @@ impl Corner {
         ];
         let out = git(("--git-dir", &git_dir), &each)?;
         let mut tips: Vec<String> = (String::from_utf8_lossy(&out).lines())
-            .filter(|l| valid_commit(l))
+            .filter(|l| valid_id(l))
             .map(String::from)
             .collect();
         tips.sort_unstable();
@@ -239,7 +239,7 @@ impl Store {
     /// `refs/coreslot/last/<caller>` at `commit`; above 50 packs, repacks. With `n` 0 there is no
     /// pack: `commit` is one the store has, and `update-ref` refuses one it lacks.
     pub fn add_pack(&self, input: impl Read, n: u64, caller: &str, commit: &str) -> io::Result<()> {
-        if PoolName::new(caller).is_none() || !valid_commit(commit) {
+        if PoolName::new(caller).is_none() || !valid_id(commit) {
             return Err(io::ErrorKind::InvalidInput.into());
         }
         let at = ("--git-dir", self.git_dir.as_path());
@@ -321,7 +321,7 @@ impl Workspace {
     /// alternates, and made again when half-made: no worktree registration can go stale.
     pub fn checkout(&self, store: &Store, commit: &str) -> io::Result<()> {
         // A check against a caller bug; it also keeps a leading `-` from reaching git.
-        if !valid_commit(commit) {
+        if !valid_id(commit) {
             return Err(io::ErrorKind::InvalidInput.into());
         }
         let dot_git = self.tree.join(".git");
@@ -349,21 +349,16 @@ impl Workspace {
     /// The key the `prepare` stamp starts with, when it is one.
     pub fn stamp_key(&self) -> Option<String> {
         let stamp = fs::read_to_string(&self.stamp).ok()?;
-        let key = stamp.split_whitespace().next().filter(|k| valid_key(k));
+        let key = stamp.split_whitespace().next().filter(|k| valid_id(k));
         key.map(String::from)
     }
 }
 
 /// A workspace's class: `plain` without `prepare`, else 16 hex of a 64-bit FNV-1a of it.
 pub fn class(prepare: Option<&str>) -> String {
-    let hash = |p: &str| format!("{:016x}", fnv1a(p.as_bytes()));
+    let fnv = |h: u64, b: u8| (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3);
+    let hash = |p: &str| format!("{:016x}", p.bytes().fold(0xcbf2_9ce4_8422_2325, fnv));
     prepare.map_or_else(|| "plain".into(), hash)
-}
-
-/// The 64-bit FNV-1a of `bytes`.
-pub fn fnv1a<'a>(bytes: impl IntoIterator<Item = &'a u8>) -> u64 {
-    let fnv = |h: u64, b: &u8| (h ^ u64::from(*b)).wrapping_mul(0x0100_0000_01b3);
-    bytes.into_iter().fold(0xcbf2_9ce4_8422_2325, fnv)
 }
 
 /// [`support::git`] within `GIT_DEADLINE`, with this process's environment (in `pool-serve`, the

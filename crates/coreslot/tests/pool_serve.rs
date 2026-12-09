@@ -29,7 +29,7 @@ const NONCE: &str = "0123456789abcdef0123456789abcdef";
 const GROUP_END: Duration = Duration::from_secs(7);
 /// The peer's own sizing of a stage's `prepare`, a run of the label `P:prepare` without `--mem`.
 const NEEDS: &str = "[needs.\"P:prepare\"]\nmem = \"100M\"\n";
-/// Two `prepare` keys: 64 lowercase hex, as the home's digest of `prepare`'s inputs is.
+/// Two `prepare` keys: object ids, as the home's digest of `prepare`'s inputs is.
 const KEY: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 const OTHER: &str = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
 
