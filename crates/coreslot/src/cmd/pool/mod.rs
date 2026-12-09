@@ -5,6 +5,4 @@ pub mod corner;
 pub mod offer;
 pub mod send;
 pub mod serve;
-// The home does not grant yet: its `go` line, stream filter and trailer parse are unused.
-#[allow(dead_code)]
 pub mod wire;
