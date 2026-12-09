@@ -527,8 +527,8 @@ fn out_dir(corner: &Path) -> io::Result<std::path::PathBuf> {
     Ok(out)
 }
 
-/// A new file in `out`, removed from it at once: a killed run leaves nothing.
-fn unlinked(out: &Path) -> io::Result<File> {
+/// A new file in `out`, removed from it at once: a killed run or session leaves nothing.
+pub(super) fn unlinked(out: &Path) -> io::Result<File> {
     let path = out.join(nonce());
     let file = File::options()
         .read(true)

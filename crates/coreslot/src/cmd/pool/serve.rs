@@ -238,7 +238,7 @@ fn stage(
         .as_ref()
         .filter(|&key| ws.stamp_key().as_ref() != Some(key));
     let (dir, stamp) = (ws.tree.clone(), ws.stamp.clone());
-    ws.release();
+    drop(ws);
     let (Some(prepare), Some(key)) = (&req.prepare, due) else {
         return Ok(());
     };
@@ -304,10 +304,7 @@ fn went(
         },
         _ => Verdict::LostWorker,
     };
-    if let Ok(ws) = ws {
-        ws.release();
-    }
-    drop(run);
+    drop((ws, run));
     let text = |mark: Vec<u8>| String::from_utf8_lossy(&mark).trim_end().to_owned();
     let _ = io.out(&text(end_mark(nonce)));
     let _ = io.err(&text(verdict.trailer(nonce)));

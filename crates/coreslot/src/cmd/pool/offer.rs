@@ -129,7 +129,7 @@ mod tests {
         let ws = ws.unwrap();
         std::fs::write(&ws.stamp, format!("{} 3\n", "ab".repeat(32))).unwrap();
         assert_eq!(read(&req, &corner), (vec![], vec![snap.clone()], false));
-        ws.release();
+        drop(ws);
         until(|| read(&req, &corner) == (vec![], vec![snap.clone()], true));
         let other = OfferRequest {
             key: Some("cd".repeat(32)),
