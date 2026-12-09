@@ -8,7 +8,7 @@ use crate::engine::errors::Refusal;
 
 impl Engine {
     /// Changes this machine's settings by `f` in the section, entered within `bound`; a key set
-    /// holds until it is set again or cleared (`watch config`, `memory config`), and every reader
+    /// holds until it is set again or cleared (`watch config`), and every reader
     /// reads them through `Engine::config`. It bumps no `gen`. A section held for the whole bound
     /// and another format refuse, having written nothing.
     pub fn update_settings(

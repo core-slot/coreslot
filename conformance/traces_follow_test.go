@@ -5,7 +5,6 @@ package conformance
 import (
 	"testing"
 
-	"github.com/core-slot/coreslot/internal/config"
 	"github.com/core-slot/coreslot/internal/store"
 )
 
@@ -14,12 +13,12 @@ import (
 // reserved_mib is what the holds reserve and the room subtracts exactly that less what each
 // uses. The readings hook lowers the window's floor to 1 s, and three lines of the label carrying a
 // window of 1 s make it 2 s. The headroom is of a machine's scale, so that the bound (the machine's
-// memory less the margin and the reserve) holds big's need. Mutation: no run follows (follows false) → the
+// memory less the reserve) holds big's need. Mutation: no run follows (follows false) → the
 // waiter never starts, red.
 func TestTraceFollowAdmitsWaiter(t *testing.T) {
 	e := State(t)
-	e.headroomMiB = 7000 + config.MarginMiB
-	e.WriteConfig("[memory]\nreserve = \"1000M\"\n") // a room of 6000 beside the margin: 4 GiB and 3 GiB do not fit together
+	e.headroomMiB = 7000
+	e.WriteConfig("[memory]\nreserve = \"1000M\"\n") // a room of 6000: 4 GiB and 3 GiB do not fit together
 	readings := calm(0)
 	readings["TailFloorS"], readings["TailDefaultS"] = 1, 2
 	e.SetReadings(readings)

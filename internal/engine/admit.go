@@ -60,8 +60,8 @@ func (t *Ticket) admitEntry(ctx context.Context, single bool, at *attempt) (g *G
 	}
 
 	// 2-4. The room: the headroom less the reserve and what the live holds still have to grow
-	// into. With no hold live the head starts whatever the numbers say; a headroom that cannot be
-	// read gates nothing. A container request's room leaves the holds out, except the VM growth
+	// into. With no hold live the head starts whatever its need once the headroom covers the
+	// reserve (step 7); a headroom that cannot be read gates nothing. A container request's room leaves the holds out, except the VM growth
 	// they reserve when the request is gated. The room and the level gate are the Mac test: when
 	// it fails, a note goes at once.
 	cfg, m, err := t.e.reading()
@@ -103,7 +103,7 @@ func (t *Ticket) admitEntry(ctx context.Context, single bool, at *attempt) (g *G
 			return nil, false, err
 		}
 	}
-	if m.HeadroomOK && len(holds) > 0 && need > room {
+	if m.HeadroomOK && (len(holds) > 0 && need > room || len(holds) == 0 && m.HeadroomMiB < cfg.ReserveMiB) {
 		t.out.Reason = ReasonRoomShort
 		return nil, false, t.unnote(sec)
 	}

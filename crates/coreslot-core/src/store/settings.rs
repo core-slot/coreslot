@@ -1,15 +1,14 @@
-//! `settings` (PROTOCOL.md section 7.15): this machine's runtime overrides of the configuration,
-//! the watchdog's mode, the memory level and the extra reserve. Its keys match exactly; a key with
-//! a value it cannot use is that key's absence alone, and an override lasts until it is removed.
+//! `settings` (PROTOCOL.md section 7.15): this machine's settings, the watchdog's mode over the
+//! configuration's and the memory reserve. Its keys match exactly; a key with a value it cannot
+//! use is that key's absence alone, and a setting lasts until it is changed.
 
 use std::ffi::OsStr;
 use std::io::ErrorKind::NotFound;
 
 use serde_json::{Map, Value};
 
-use crate::config::{Level, Mode, Settings};
+use crate::config::{Mode, Settings};
 use crate::errors::{Op, StateError};
-use crate::spec::Mib;
 use crate::store::Store;
 use crate::store::layout::Entry;
 use crate::store::section::Section;
@@ -24,13 +23,15 @@ fn settings_of(m: &Map<String, Value>) -> Settings {
     let mode = name("watch_mode").and_then(|n| MODES.iter().find(|m| m.0 == n));
     Settings {
         watch_mode: mode.map(|m| m.1),
-        level: name("level").and_then(Level::named),
-        reserve: m.get("reserve_mib").and_then(Value::as_u64).map(Mib),
+        reserve_pct: (m.get("reserve_pct").and_then(Value::as_u64))
+            .and_then(|p| u8::try_from(p).ok())
+            .filter(|p| *p <= 100)
+            .unwrap_or(0),
     }
 }
 
 impl Store {
-    /// The overrides: none at all when the file is missing, above 4 KiB, not a JSON object or
+    /// The settings: none at all when the file is missing, above 4 KiB, not a JSON object or
     /// cannot be read. Read with no section.
     pub fn settings(&self) -> Settings {
         let file = self.read_object(Entry::Settings, MAX_SETTINGS_BYTES);
@@ -41,9 +42,9 @@ impl Store {
 }
 
 impl Section<'_> {
-    /// Reads the overrides, applies `f` and writes them back with the time they were set, keeping
-    /// the keys it does not know; with no override left the file is removed, and removing none is
-    /// no error. No `gen` bump.
+    /// Reads the settings, applies `f` and writes them back with the time they were set, keeping
+    /// the keys it does not know; with none left, no mode and a reserve of 0, the file is removed,
+    /// and removing none is no error. No `gen` bump.
     pub fn update_settings(&self, f: impl FnOnce(&mut Settings)) -> Result<(), StateError> {
         let file = self
             .store
@@ -65,8 +66,10 @@ impl Section<'_> {
         let body = |m: &mut Map<String, Value>| {
             let keys = [
                 ("watch_mode", mode.map(|m| m.0.into())),
-                ("level", s.level.map(|l| l.name().into())),
-                ("reserve_mib", s.reserve.map(|r| r.0.into())),
+                (
+                    "reserve_pct",
+                    (s.reserve_pct > 0).then(|| s.reserve_pct.into()),
+                ),
                 ("set_ns", Some(set_ns.into())),
             ];
             for (key, v) in keys {
@@ -90,8 +93,6 @@ impl Section<'_> {
 #[allow(clippy::unwrap_used, clippy::indexing_slicing)]
 mod tests {
     use super::*;
-    use crate::config::Level;
-    use crate::spec::Mib;
     use crate::store::policy::tests::{Scratch, ok, open};
     use crate::store::section::tests::{WAIT, entered};
     use crate::store::trim::tests::padded;
@@ -113,17 +114,13 @@ mod tests {
         let sec = entered(store.enter(WAIT));
         let all = Settings {
             watch_mode: Some(Mode::Observe),
-            level: Some(Level::Medium),
-            reserve: Some(Mib(4096)),
+            reserve_pct: 25,
         };
         ok(sec.update_settings(|s| *s = all));
         assert_eq!(store.settings(), all);
         let b = body(&p);
         assert_eq!((&b["later"][0], &b["Mode"]), (&1.into(), &"x".into()));
-        assert_eq!(
-            (&b["level"], &b["reserve_mib"]),
-            (&"medium".into(), &4096.into())
-        );
+        assert_eq!(b["reserve_pct"], 25);
         assert!(b["set_ns"].as_i64().unwrap() > 1 << 60);
         ok(sec.update_settings(|s| *s = Settings::default()));
         ok(sec.update_settings(|s| *s = Settings::default()));
@@ -168,8 +165,8 @@ mod tests {
         let s = Scratch::new();
         let store = open(&s);
         let p = s.state().join("settings");
-        for bad in [r#""huge""#, "-1", "1.5", r#""4G""#] {
-            let text = format!(r#"{{"watch_mode":"observe","level":{bad},"reserve_mib":{bad}}}"#);
+        for bad in [r#""huge""#, "-1", "1.5", r#""20%""#, "101", "256"] {
+            let text = format!(r#"{{"watch_mode":"observe","reserve_pct":{bad}}}"#);
             std::fs::write(&p, text).unwrap();
             let want = Settings {
                 watch_mode: Some(Mode::Observe),
@@ -179,24 +176,22 @@ mod tests {
         }
     }
 
-    /// Clearing the level and the reserve keeps the file while the mode is set; clearing the mode
-    /// too removes it. Mutation: never unlink, and the file remains.
+    /// The level and the reserve in MiB an older coreslot wrote are not read, and a rewrite keeps
+    /// them. Mutation: read `reserve_mib` as the reserve, and the first row reddens.
     #[test]
-    fn memory_config_removes_its_keys() {
+    fn old_keys_are_not_read() {
         let s = Scratch::new();
         let store = open(&s);
         let p = s.state().join("settings");
+        std::fs::write(&p, r#"{"level":"light","reserve_mib":4096}"#).unwrap();
+        assert_eq!(store.settings(), Settings::default());
         let sec = entered(store.enter(WAIT));
-        ok(sec.update_settings(|s| {
-            (s.watch_mode, s.level) = (Some(Mode::Observe), Some(Level::Light));
-            s.reserve = Some(Mib(0));
-        }));
-        ok(sec.update_settings(|s| (s.level, s.reserve) = (None, None)));
+        ok(sec.update_settings(|s| s.reserve_pct = 10));
         let b = body(&p);
-        assert_eq!(b.as_object().unwrap().len(), 2, "{b}");
-        assert_eq!(b["watch_mode"], "observe");
-        ok(sec.update_settings(|s| s.watch_mode = None));
-        assert!(!p.exists());
+        assert_eq!(
+            (&b["level"], &b["reserve_mib"]),
+            (&"light".into(), &4096.into())
+        );
     }
 
     /// `watch` and `memory`, writing one after the other, keep each other's keys; `watch config`
@@ -207,18 +202,17 @@ mod tests {
         let store = open(&s);
         let sec = entered(store.enter(WAIT));
         ok(sec.update_settings(|s| s.watch_mode = Some(Mode::Observe)));
-        ok(sec.update_settings(|s| s.level = Some(Level::Light)));
+        ok(sec.update_settings(|s| s.reserve_pct = 20));
         let both = Settings {
             watch_mode: Some(Mode::Observe),
-            level: Some(Level::Light),
-            reserve: None,
+            reserve_pct: 20,
         };
         assert_eq!(store.settings(), both);
         ok(sec.update_settings(|s| s.watch_mode = None));
-        let level = Settings {
-            level: Some(Level::Light),
+        let reserve = Settings {
+            reserve_pct: 20,
             ..Settings::default()
         };
-        assert_eq!(store.settings(), level);
+        assert_eq!(store.settings(), reserve);
     }
 }

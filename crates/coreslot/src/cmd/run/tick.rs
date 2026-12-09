@@ -8,6 +8,7 @@ use std::os::fd::AsFd;
 use std::os::unix::fs::FileExt;
 use std::time::Duration;
 
+use coreslot_core::config::file::STOP_FLOOR;
 use coreslot_core::config::{self, Mode};
 use coreslot_core::engine::Engine;
 use coreslot_core::engine::decide::Clock;
@@ -388,11 +389,10 @@ impl<'a> Shared<'a> {
         let room_mib = m
             .headroom
             .map_or(0, |hr| room(hr, kept, &live, now.wall, m.total));
-        // The watchdog defends the floor, never the level's share: moving the level never widens
-        // a stop round.
+        // The watchdog defends its own floor, never the reserve: raising it never widens a round.
         let short = m
             .headroom
-            .map_or(Mib(0), |hr| cfg.floor().saturating_sub(hr));
+            .map_or(Mib(0), |hr| STOP_FLOOR.saturating_sub(hr));
         let observe = cfg.mode == Mode::Observe;
         let round = host.map_or(Err(NoRound::Calm), |h| {
             let (d, at) = (&mut w.detector, h.wall_ns);

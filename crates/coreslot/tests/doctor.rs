@@ -40,9 +40,8 @@ impl Drop for Scratch {
     }
 }
 
-/// `coreslot doctor <args>` with `CORESLOT_STATE_DIR` set to `state` and 1536 MiB of headroom (the
-/// 1 GiB margin and 512 MiB): its exit code, stdout and stderr. It is killed, and the test fails,
-/// past 30 s.
+/// `coreslot doctor <args>` with `CORESLOT_STATE_DIR` set to `state` and 1536 MiB of headroom: its
+/// exit code, stdout and stderr. It is killed, and the test fails, past 30 s.
 fn doctor(state: &Path, args: &[&str]) -> (i32, String, String) {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_coreslot"));
     cmd.arg("doctor")
@@ -112,7 +111,7 @@ const FIX: &str = "`coreslot doctor --clear` removes the record";
 fn each_exit_status_says_why() {
     let s = Scratch::new("exits");
     let st = ok(Store::open(&s.state()));
-    s.write("config.toml", "[memory]\nreserve = \"0\"\n");
+    s.write("config.toml", "[watch]\nmode = \"enforce\"\n");
     let (code, out, err) = doctor(&s.state(), &[]);
     let dir = s.state().display().to_string();
     assert_eq!((code, err.as_str()), (0, ""), "{out}");
@@ -131,8 +130,8 @@ fn each_exit_status_says_why() {
         ],
     );
     if cfg!(feature = "testhooks") {
-        // A present configuration with no extra: free is the headroom less the 1 GiB margin.
-        has(&out, &["\nmem: reserved 0 MiB, free 512 MiB\n"]);
+        // A present configuration at a reserve of 0: free is the whole headroom.
+        has(&out, &["\nmem: reserved 0 MiB, free 1.5 GiB\n"]);
     }
     s.write("config.toml", "[telemetry]\nenabled = true\n");
     has(
@@ -170,15 +169,15 @@ fn each_exit_status_says_why() {
         &["clear: no degraded record\n"],
     );
 
-    s.write("config.toml", "[memory]\nreserve = \"lots\"\n");
+    s.write("config.toml", "[watch]\nmode = \"lots\"\n");
     let (code, out, _) = doctor(&s.state(), &[]);
     assert_eq!(code, 1, "{out}");
     has(
         &out,
         &[
             &format!(
-                "\nPROBLEM: configuration {dir}/config.toml: [memory] reserve: \"lots\" is not a \
-                  size: want a number of GiB, such as 3 or 2.5G, or of MiB, such as 768M\n"
+                "\nPROBLEM: configuration {dir}/config.toml: [watch] mode \"lots\": want \
+                  \"enforce\" or \"observe\"\n"
             ),
             "\n1 problem found\n",
         ],
