@@ -250,8 +250,7 @@ fn offer_then_queued_then_ready() {
     let ready = json!({"ev": "ready", "d_s": null, "prepared": false, "forced": false});
     assert_eq!(s.next("ready"), ready);
     let events = s.events();
-    let offer =
-        json!({"ev": "offer", "eligible": true, "missing": [], "bases": [], "prepared": false});
+    let offer = json!({"ev": "offer", "missing": [], "bases": [], "prepared": false});
     assert_eq!((&events[0], events.last().unwrap()), (&offer, &ready));
     let middle = &events[1..events.len() - 1];
     assert!(

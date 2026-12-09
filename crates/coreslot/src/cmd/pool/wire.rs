@@ -53,8 +53,8 @@ pub struct OfferRequest {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "ev", rename_all = "lowercase")]
 pub enum PeerEvent {
+    /// The peer can take the run when `missing` is empty.
     Offer {
-        eligible: bool,
         missing: Vec<String>,
         bases: Vec<String>,
         prepared: bool,

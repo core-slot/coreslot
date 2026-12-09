@@ -19,8 +19,7 @@ use coreslot_core::store::publish::HoldLock;
 pub use run::{BOUND, Run, Scratch, until, within};
 
 /// A peer's answers that it is eligible, and that its proxy was admitted there.
-pub const OFFER: &str =
-    r#"{"ev":"offer","eligible":true,"missing":[],"bases":[],"prepared":false}"#;
+pub const OFFER: &str = r#"{"ev":"offer","missing":[],"bases":[],"prepared":false}"#;
 pub const READY: &str = r#"{"ev":"ready","d_s":null,"prepared":false,"forced":false}"#;
 /// A pool of the peers `alpha` and `beta`.
 pub const POOL: &str =
@@ -54,7 +53,7 @@ echo $$ > "$r.pid"
 IFS= read -r req || exit 0
 printf '%s\n' "$req" > "$r.req"
 nonce=$(printf '%s\n' "$req" | sed -n 's/.*"nonce":"\([0-9a-f]*\)".*/\1/p')
-answer='{"ev":"offer","eligible":true,"missing":[],"bases":[],"prepared":false}'
+answer='{"ev":"offer","missing":[],"bases":[],"prepared":false}'
 [ -f "$d/$host.answer" ] && answer=$(cat "$d/$host.answer")
 m="$(printf '\036')coreslot-pool $nonce"
 printf '%s\n' "$answer" | while IFS= read -r l; do

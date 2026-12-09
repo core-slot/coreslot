@@ -175,7 +175,7 @@ fn offer_deadline_kills_session() {
 #[test]
 fn missing_line_once() {
     let h = Home::new("missing", ALPHA, ANYWHERE, true);
-    let answer = r#"{"ev":"offer","eligible":false,"missing":["node","x\u001b[2J"],"bases":[],"prepared":false}"#;
+    let answer = r#"{"ev":"offer","missing":["node","x\u001b[2J"],"bases":[],"prepared":false}"#;
     h.set("alpha", "answer", answer);
     let run = h.wait("t", &[]);
     let want = "coreslot: waiting here; alpha: missing node, x\\x1b[2J\n";
