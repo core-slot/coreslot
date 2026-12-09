@@ -410,7 +410,7 @@ struct Doc<'a> {
     generation: u64,
     reconciled_ns: i64,
     config_error: String,
-    /// No key of the configuration is lenient any more, so there is never a warning.
+    /// Always empty: the one lenient key, `[pool]`, is named by the run that reads it.
     config_warnings: [&'a str; 0],
     degraded: Option<DegradedDoc>,
     section: SectionDoc,
