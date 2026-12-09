@@ -38,6 +38,25 @@ fn a_request_over_the_room_waits_until_no_hold_is_live() {
     }
 }
 
+// With no hold live the head waits while the headroom is below the reserve, whatever its need,
+// and starts once it is not, or once it cannot be read. Mutation: drop the idle rule's clause, and
+// the head starts at 1000.
+#[test]
+fn idle_rule_waits_for_the_reserve() {
+    for (headroom, want) in [
+        (Some(1000), SHORT),
+        (Some(1024), admit(How::Idle)),
+        (None, admit(How::Idle)),
+    ] {
+        let s = snap(headroom, vec![ticket(1, 1, 1)], Vec::new(), 0);
+        assert_eq!(
+            step(&s, &mut observer(1, 1, 0), History::default()).0,
+            want,
+            "{headroom:?}"
+        );
+    }
+}
+
 // With the headroom unknown nothing gates the head by room, a restart included. Mutation: read
 // an unknown headroom as no room, and both wait.
 #[test]

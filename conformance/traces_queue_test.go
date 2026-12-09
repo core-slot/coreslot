@@ -17,7 +17,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/core-slot/coreslot/internal/config"
 	"github.com/core-slot/coreslot/internal/engine"
 	"github.com/core-slot/coreslot/internal/spec"
 	"github.com/core-slot/coreslot/internal/store"
@@ -263,7 +262,7 @@ func TestFreshMachineRunsQuietly(t *testing.T) {
 		t.Errorf("environment %v, want a grant", r.Env)
 	}
 	rep := e.Status()
-	if want := int64(confHeadroomMiB - config.MarginMiB); rep.Mem.FreeMiB != want {
+	if want := int64(confHeadroomMiB); rep.Mem.FreeMiB != want {
 		t.Errorf("mem %+v, want %d MiB free", rep.Mem, want)
 	}
 	if rep.Degraded != nil || rep.ConfigError != "" || rep.FormatError != "" || rep.Format != store.Format {
@@ -811,7 +810,7 @@ func TestOversizeRunsAlone(t *testing.T) {
 	e.ReleaseChild("O")
 	o.ExitCode(0)
 	// The notice comes once, first; the wait that follows opens with its line and the reason.
-	if !regexp.MustCompile(`^coreslot: needs 2 GiB, more than the \d+(\.\d)? [MG]iB the machine has above its reserve; starts only when no other coreslot job runs\n` +
+	if !regexp.MustCompile(`^coreslot: needs 2 GiB, more than the \d+(\.\d)? [MG]iB the machine has above its reserve; starts only when no other coreslot job runs and the reserve is free\n` +
 		`coreslot: waiting for mem 2 GiB: position 1 \([^)]*\); needs 2 GiB, \d+ MiB free; holders: X pid \d+ mem 128 MiB \([^)]*\); if your tool has a time limit, [^\n]*\n$`).
 		MatchString(o.Stderr()) {
 		t.Errorf("stderr %q, want the oversize notice once, then the first waiting line", o.Stderr())

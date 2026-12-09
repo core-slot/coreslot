@@ -35,7 +35,7 @@ brew install core-slot/tap/coreslot
 Without Homebrew, on macOS (Apple silicon):
 
 ```sh
-curl -fsSL https://github.com/core-slot/coreslot/releases/download/v0.16.0/coreslot_0.16.0_darwin_arm64.tar.gz | tar -xzf - coreslot
+curl -fsSL https://github.com/core-slot/coreslot/releases/download/v0.16.1/coreslot_0.16.1_darwin_arm64.tar.gz | tar -xzf - coreslot
 sudo install -d /usr/local/bin && sudo install coreslot /usr/local/bin/   # or any directory on your PATH
 ```
 
@@ -248,8 +248,8 @@ archive, clear the attribute once with `xattr -d com.apple.quarantine ./coreslot
 0.14.0 or earlier:** 0.15 does not use an older state directory; its runs start unbudgeted with a
 notice until `coreslot doctor --reset`, which keeps the run log, so no command learns its memory
 need again. Do not run 0.14 and 0.15 on one machine. **From 0.15 to 0.16:** set again a watchdog
-mode set with `coreslot watch`, and note that a configured `[memory] reserve` now adds to a 1 GiB
-margin instead of replacing it. To
+mode set with `coreslot watch`. **From 0.16:** `[memory]` is no longer read, and a level or reserve
+set with `coreslot memory` reads as a reserve of 0; set it again as `coreslot memory <N>%`. To
 uninstall, remove the binary, the state directory and `~/.config/coreslot/`, and `~/.coreslot-fw/`
 if an earlier release left it.
 
@@ -385,11 +385,12 @@ machines was measured.
 percentile of what the label's last 20 runs held, else 1 MiB for a command named `docker`,
 `docker-compose` or `podman`, else the smaller of 4 GiB and a quarter of the machine's memory. The
 room is the free memory (on macOS free, speculative, purgeable and file-backed pages; on Linux
-`MemAvailable`), less what it keeps free (a 1 GiB margin, a share of the machine's memory set by
-the memory level, and an extra reserve), less what each running command may still grow into. A command starts when its need fits the room; otherwise it waits in one first-in, first-out
+`MemAvailable`), less the reserve kept free for your own work (none by default), less what each
+running command may still grow into. A command starts when its need fits the room; otherwise it waits in one first-in, first-out
 queue. A command that fits may start ahead of a head that does not when its earlier runs say it ends
 before the head could start, or, one at a time, while macOS reports normal memory pressure; a
-command with no earlier run never does. When no coreslot command runs, the head always starts.
+command with no earlier run never does. When no coreslot command runs, the head starts once the
+reserve is free.
 After a command's peak, a learned or default need shrinks to what it has used lately plus a margin
 ([`PROTOCOL.md` sections 10 and 12](PROTOCOL.md#12-admission)).
 
@@ -426,10 +427,6 @@ Every key is optional. `~/.config/coreslot/config.toml` (the home directory come
 database, not `$HOME`):
 
 ```toml
-[memory]
-level = "max"         # "medium" or "light" keep 10 % or 25 % of memory free besides the 1 GiB margin
-reserve = "0"         # an extra kept free on top of both
-
 [watch]
 mode = "enforce"      # "observe": everything but the kill
 
@@ -437,10 +434,12 @@ mode = "enforce"      # "observe": everything but the kill
 enabled = false       # true: keep a local record of what each run waited for
 ```
 
-`coreslot memory light` (or `max`, `medium`, `--reserve 2G`) sets this machine's level and extra
-reserve without editing the file, until `coreslot memory config` goes back to it; with no argument it
-prints the setting in force. The watchdog's shortage reads only the margin and the extra, never the
-level's share, so a lighter level makes runs wait sooner but stops none of them sooner.
+By default coreslot may use all of the machine's memory: measurements run on the default, a reserve
+would only lower them, and no fixed reserve covers a sudden burst such as many new browser tabs.
+`coreslot memory 20%` keeps 20 % of this machine's memory free for your own work until set again
+(`0%` goes back to the default); with no argument it prints the reserve and what everything outside
+coreslot uses. The watchdog never reads the reserve, so raising it makes runs wait sooner but stops
+none of them.
 
 `needs.toml`, beside it, pins what a label needs or spares it from stop rounds. A label with a space
 or an `@` is not a bare TOML key, so quote it:

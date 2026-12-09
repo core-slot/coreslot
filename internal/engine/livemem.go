@@ -121,7 +121,7 @@ func (e *Engine) sampler(cfg config.Config, m config.Machine) func() (watch.Samp
 		}
 		if m.HeadroomOK {
 			s.RoomMiB = state.Room(m.HeadroomMiB, cfg.ReserveMiB, reservations(holds, now))
-			s.ShortMiB = max(cfg.ReserveMiB-m.HeadroomMiB, 0)
+			s.ShortMiB = max(config.StopFloorMiB-m.HeadroomMiB, 0)
 		}
 		return s, nil
 	}

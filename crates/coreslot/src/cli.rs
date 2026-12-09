@@ -4,7 +4,6 @@ use std::ffi::{OsStr, OsString};
 use std::path::PathBuf;
 use std::time::Duration;
 
-use coreslot_core::config::Level;
 use coreslot_core::engine::cancel::TicketRef;
 use coreslot_core::engine::order::Place;
 use coreslot_core::spec::{
@@ -116,18 +115,10 @@ pub enum WatchTo {
     Config,
 }
 
-/// `memory`: the level to set, or `Config` to follow the configuration's level and extra again,
-/// and the extra to set; neither prints the setting.
+/// `memory`: the reserve to set, a whole percent of the machine's memory; none prints it.
 #[derive(Debug, Default, PartialEq)]
 pub struct MemoryOpts {
-    pub level: Option<MemoryTo>,
-    pub reserve: Option<Mib>,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum MemoryTo {
-    Level(Level),
-    Config,
+    pub reserve_pct: Option<u8>,
 }
 
 #[derive(Debug, Default, PartialEq)]
@@ -276,14 +267,12 @@ const STOP_USAGE: &str = "usage: coreslot stop <hold-id>";
 const WATCH_USAGE: &str = "usage: coreslot watch observe | enforce
        coreslot watch config";
 
-const MEMORY_USAGE: &str = "usage: coreslot memory [max | medium | light] [--reserve SIZE]
-       coreslot memory config
+const MEMORY_USAGE: &str = "usage: coreslot memory [<N>%]
 
-Sets how much memory admission keeps free on this machine beyond every job's need,
-until set again: max keeps the 1 GiB margin alone, medium 10 % of the machine's
-memory besides, light 25 %; --reserve keeps SIZE more (such as 4G or 512M, 0
-allowed). config returns to the configuration's level and reserve. With neither,
-prints the setting. A running job is never stopped for it.";
+Keeps N % of this machine's memory free for your own work, until set again: N is
+a whole number from 0 (the default: coreslot may use all of it) to 100 (nothing
+new starts). Without N, prints the reserve and what everything outside coreslot
+uses. A running job is never stopped for it; new ones wait.";
 
 const DOCTOR_USAGE: &str = "usage: coreslot doctor [--clear] [--reset]";
 
@@ -429,24 +418,14 @@ fn command(a: &mut Args) -> Result<Command, Stop> {
             }
         }
         "memory" => {
-            let g = a.given(MEMORY_USAGE, "reserve=", false)?;
-            let bad = "memory takes max, medium, light or config";
-            let want = "want a size such as 4G or 512M, 0 allowed";
-            let reserve = a.convert(&g, "reserve", |v| parse_size(v.as_encoded_bytes()), want)?;
-            let level = match g.operands.as_slice() {
+            let g = a.given(MEMORY_USAGE, "", false)?;
+            let bad = "memory takes a whole percent from 0% to 100%, such as 20%";
+            let reserve_pct = match g.operands.as_slice() {
                 [] => None,
-                [v] if v == "config" => Some(MemoryTo::Config),
-                [v] => Some(MemoryTo::Level(
-                    v.to_str()
-                        .and_then(Level::named)
-                        .ok_or_else(|| a.fail(bad))?,
-                )),
+                [v] => Some(percent(v).ok_or_else(|| a.fail(bad))?),
                 _ => return Err(a.fail(bad)),
             };
-            if level == Some(MemoryTo::Config) && reserve.is_some() {
-                return Err(a.fail("memory config takes no --reserve"));
-            }
-            Command::Memory(MemoryOpts { level, reserve })
+            Command::Memory(MemoryOpts { reserve_pct })
         }
         "doctor" => {
             let g = a.given(DOCTOR_USAGE, "clear reset", false)?;
@@ -675,6 +654,12 @@ fn days(v: &OsStr) -> Option<u32> {
     parse_digits(v.as_encoded_bytes()).filter(|d| (1..=MAX_REPORT_DAYS).contains(d))
 }
 
+/// A whole percent from 0 to 100 written with its sign, such as `20%`.
+fn percent(v: &OsStr) -> Option<u8> {
+    let digits = v.as_encoded_bytes().strip_suffix(b"%")?;
+    parse_digits(digits).and_then(|n| u8::try_from(n).ok().filter(|&n| n <= 100))
+}
+
 fn size(v: &OsStr) -> Option<Mib> {
     parse_size(v.as_encoded_bytes()).filter(|mib| mib.0 > 0)
 }
@@ -840,11 +825,7 @@ pub mod tests {
         watch observe => Observe
         watch enforce => Enforce
         watch config => Config
-        memory => MemoryOpts { level: None, reserve: None }
-        memory light => MemoryOpts { level: Some(Level(Light)), reserve: None }
-        memory max --reserve 4G => MemoryOpts { level: Some(Level(Max)), reserve: Some(Mib(4096)) }
-        memory --reserve=0 => MemoryOpts { level: None, reserve: Some(Mib(0)) }
-        memory config => MemoryOpts { level: Some(Config), reserve: None }
+        memory => MemoryOpts { reserve_pct: None }
         doctor --reset --clear => DoctorOpts { clear: true, reset: true }
         stats --label b --json => StatsOpts { label: Some(Label([98])), json: true }
         stats --label= => StatsOpts { label: None, json: false }
@@ -922,10 +903,8 @@ pub mod tests {
         trim % --to 0 => --to 0: want a size of more than 0, such as 6G or 6144M
         stop % % => stop takes one hold id (the id coreslot status shows on a hold's line)
         watch off => watch takes observe, enforce or config
-        memory huge => memory takes max, medium, light or config
-        memory light medium => memory takes max, medium, light or config
-        memory config --reserve 1G => memory config takes no --reserve
-        memory --reserve x => --reserve x: want a size such as 4G or 512M, 0 allowed
+        memory 20 => memory takes a whole percent from 0% to 100%, such as 20%
+        memory --reserve 4G => invalid option '--reserve'
         status extra => status: unexpected arguments
         doctor x => doctor: unexpected arguments
         version extra => version takes no arguments

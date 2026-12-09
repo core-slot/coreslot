@@ -38,7 +38,7 @@ fn scratch(name: &str) -> Scratch {
         .unwrap();
     std::fs::write(
         s.state().join("config.toml"),
-        "[memory]\nreserve = \"2072M\"\n",
+        "[memory]\nreserve = \"3096M\"\n",
     )
     .unwrap();
     s

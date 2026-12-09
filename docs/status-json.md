@@ -26,7 +26,6 @@ escape one before printing it to a terminal.
 | `section` | object | the admission section |
 | `mem` | object or null | the memory budget; null when the configuration or the machine's free memory cannot be read |
 | `watch` | object | the watchdog |
-| `settings` | object or null | what admission keeps free and where it comes from; null when `mem` is |
 | `holds` | array | the live holds, in name order |
 | `tickets` | array | the queue, in queue order |
 | `cancel_requests` | array of string | pending cancel requests (ticket ids) |
@@ -118,9 +117,12 @@ telemetry's `waiting` line sees that line clamp its own `room_mib` at 0.
 | `reserved_mib` | int | the sum of what the live holds reserve, each hold's `need_mib` below |
 | `free_mib` | int | the room, never below 0 |
 | `machine_mib` | int | the machine's memory |
-| `reserve_mib` | int | what admission keeps free in all: the 1 GiB margin, the level's share and the extra reserve |
+| `reserve_mib` | int | what admission keeps free: `reserve_pct` of `machine_mib`, rounded down |
+| `reserve_pct` | int | the reserve `coreslot memory` set on this machine, 0 to 100; 0 by default |
 | `headroom_mib` | int | the headroom admission read |
 | `room_mib` | int | `headroom_mib` less `reserve_mib` less the holds' unused needs; may be below 0 |
+| `outside_mib` | int | the memory in use outside coreslot: `machine_mib` less `headroom_mib` less the live holds' footprints, never below 0 |
+| `outside_pct` | int | `outside_mib` as a whole percent of `machine_mib`, rounded down |
 
 ## `watch`
 
@@ -136,21 +138,6 @@ The watchdog, from the newest shared sample.
 | `mode` | string | the watchdog's mode on this machine, `enforce` or `observe`, whether or not a job runs |
 | `mode_source` | string | where the mode comes from: `config` (`[watch] mode`) or `override` (`coreslot watch`, this machine only) |
 | `mode_until_ns` | int | always 0: an override lasts until it is switched back |
-
-## `settings`
-
-What admission keeps free on this machine, besides the fixed 1 GiB margin
-([`PROTOCOL.md` section 12.1](../PROTOCOL.md#121-steps)). A source is `override` when
-`coreslot memory` set the value on this machine, `config` when it comes from `[memory]` or its
-default.
-
-| key | type | meaning |
-|---|---|---|
-| `level` | string | the memory level: `max`, `medium` or `light` |
-| `level_source` | string | `config` or `override` |
-| `share_mib` | int | the level's share of the machine's memory: 0 %, 10 % or 25 % of `mem.machine_mib` |
-| `reserve_extra_mib` | int | the extra reserve on top of the margin and the share |
-| `reserve_source` | string | `config` or `override` |
 
 ## `holds[]`
 
