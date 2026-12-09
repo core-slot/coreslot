@@ -294,11 +294,9 @@ fn say_left_out(io: &mut Io, left_out: &[String]) {
 /// How a run sent to a peer ended there.
 pub enum Sent {
     Exit(ExitStatus),
-    /// Lost before its command started there: back in the queue at its first arrival, the host
-    /// backed off from when the session failed.
-    Requeue {
-        back_off: bool,
-    },
+    /// Lost before its command started there, refused, or its snapshot or pack failed here: back
+    /// in the queue at its first arrival, the host backed off.
+    Requeue,
 }
 
 /// Sends the run `t` took. Its snapshot and the thin pack against the peer's bases and the
@@ -309,7 +307,7 @@ pub enum Sent {
 /// From the pack's last byte until it returns, an away file shows the run sent, of `label`.
 pub fn go(mut t: Taken, label: &Label, corner: &Path, events: &mut EventLoop, io: &mut Io) -> Sent {
     let Some(stdin) = t.session.stdin.take() else {
-        return requeue(io, &t.host, true);
+        return requeue(io, &t.host, false);
     };
     let mut bases = std::mem::take(&mut t.session.bases);
     bases.extend(t.staged.take());
@@ -325,7 +323,7 @@ pub fn go(mut t: Taken, label: &Label, corner: &Path, events: &mut EventLoop, io
         Some((snap, pack, n))
     });
     let Some((snap, mut pack, n)) = built else {
-        return requeue(io, &t.host, false);
+        return requeue(io, &t.host, true);
     };
     if !LEFT_SAID.swap(true, Ordering::Relaxed) {
         say_left_out(io, &snap.left_out);
@@ -335,7 +333,7 @@ pub fn go(mut t: Taken, label: &Label, corner: &Path, events: &mut EventLoop, io
         .and_then(|()| to.write_all(&go_line(&snap.commit, n)))
         .and_then(|()| io::copy(&mut pack, &mut to));
     if written.is_err() {
-        return requeue(io, &t.host, true);
+        return requeue(io, &t.host, false);
     }
     let now = RealClock.now().wall.0;
     let waited = now.saturating_sub(t.first_arrival.0);
@@ -423,12 +421,15 @@ impl Drop for Away {
     }
 }
 
-/// The line of a run back in the queue.
-fn requeue(io: &mut Io, host: &str, back_off: bool) -> Sent {
-    let _ = io.err(&format!(
-        "coreslot: {host} did not take the run; back in the queue here"
-    ));
-    Sent::Requeue { back_off }
+/// The line of a run back in the queue: its snapshot or pack failed `here`, or `host` did not
+/// take it.
+fn requeue(io: &mut Io, host: &str, here: bool) -> Sent {
+    let why = match here {
+        true => format!("the run's snapshot or pack for {host} failed here"),
+        false => format!("{host} did not take the run"),
+    };
+    let _ = io.err(&format!("coreslot: {why}; back in the queue here"));
+    Sent::Requeue
 }
 
 /// Writes an empty line on `to` at once and then every 5 s until `stop`; a failed write ends it.

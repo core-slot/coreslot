@@ -90,11 +90,9 @@ pub fn queued(
             let corner = engine.paths().state_dir.join("pool");
             match send::go(*taken, &req.label, &corner, &mut launch.events, io) {
                 Sent::Exit(status) => return status,
-                Sent::Requeue { back_off } => {
+                Sent::Requeue => {
                     kept.unstage(&host);
-                    if back_off {
-                        kept.back_off(&host, std::time::Instant::now());
-                    }
+                    kept.back_off(&host, std::time::Instant::now());
                     req.arrival = Some(first);
                 }
             }

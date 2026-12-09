@@ -9,7 +9,7 @@ mod home;
 
 use std::time::{Duration, Instant};
 
-use home::{ALPHA, ANYWHERE, BOUND, Home, LINE, POOL, kill, lines, until, within};
+use home::{ALPHA, ANYWHERE, BOUND, Home, LINE, POOL, SETTLE, kill, lines, settled, until, within};
 
 /// A peer's answer that it is eligible.
 const OFFER: &str = r#"{"ev":"offer","eligible":true,"missing":[],"bases":[],"prepared":false}"#;
@@ -93,7 +93,9 @@ fn local_admission_races_ready() {
 }
 
 /// The first `go` is refused there: the run comes back ahead of a run published meanwhile, its
-/// first arrival kept. Mutation: requeue with no arrival, and it comes back behind that run.
+/// first arrival kept, and alpha, backed off, is offered nothing at that line or the next, so one
+/// pack in all. Mutations: requeue with no arrival, and it comes back behind that run; no backoff
+/// on `refused`, and alpha is offered the run again at once.
 #[test]
 fn requeue_keeps_first_arrival() {
     let h = Home::new("requeue-place", ALPHA, ANYWHERE, true);
@@ -112,6 +114,10 @@ fn requeue_keeps_first_arrival() {
         err.contains("alpha did not take the run; back in the queue here"),
         "{err}"
     );
+    std::thread::sleep(SETTLE);
+    assert_eq!(h.sessions(Some("alpha")), 1, "{err}");
+    settled(&run, 3);
+    assert_eq!((h.sessions(Some("alpha")), h.gos()), (1, 1));
 }
 
 /// A forced start there, 1 s after the run's arrival here, is granted without the confirm test.
