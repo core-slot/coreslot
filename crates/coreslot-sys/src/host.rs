@@ -15,6 +15,15 @@ pub fn local_time_of_day(s: i64) -> Option<(i64, i64, i64)> {
     (!got.is_null()).then_some(hms)
 }
 
+/// This machine's host name; `None` when it cannot be read or is no UTF-8.
+pub fn hostname() -> Option<String> {
+    let mut buf = [0u8; 256];
+    // SAFETY: the buffer is valid for writes of its length, which the call never passes.
+    let got = unsafe { libc::gethostname(buf.as_mut_ptr().cast(), buf.len()) };
+    let name = buf.split(|&b| b == 0).next().unwrap_or_default();
+    (got == 0).then(|| String::from_utf8(name.to_vec()).ok())?
+}
+
 pub struct HostCounters {
     pub decompressions: u64,
     pub swapins: u64,

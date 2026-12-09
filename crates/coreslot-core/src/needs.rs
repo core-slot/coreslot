@@ -11,7 +11,7 @@
 use std::fmt;
 use std::path::{Path, PathBuf};
 
-use crate::spec::{Label, Mib};
+use crate::spec::{Label, Mib, PoolName};
 
 /// The needs file that goes with the configuration file `cfg_path`.
 pub fn path_for(cfg_path: &Path) -> PathBuf {
@@ -29,12 +29,28 @@ pub struct Needs {
 }
 
 /// What the needs file says about one label.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Entry {
     /// The run is never stopped to free memory.
     pub no_restart: bool,
     /// The run's need; `None` when the entry leaves it out.
     pub mem: Option<Mib>,
+    /// The hosts of the pool a waiting run may be offered to.
+    pub where_: Where,
+    /// Commands that must be found on the machine that takes the run.
+    pub needs: Vec<String>,
+    /// Run in that machine's workspace when the files of `prepare_key` changed.
+    pub prepare: Option<String>,
+    pub prepare_key: Vec<String>,
+}
+
+/// A label's `where`: it permits offering a run to those hosts, never pins it to one.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum Where {
+    #[default]
+    Never,
+    Anywhere,
+    Hosts(Vec<PoolName>),
 }
 
 /// Why the needs file, or one of its entries, cannot be read.
@@ -101,8 +117,60 @@ impl Needs {
                 .as_bool()
                 .ok_or_else(|| bad("no_restart", "want a boolean".into()))?;
         }
+        if let Some(value) = table.get("where") {
+            let want = r#"want "anywhere", "local" or a list of host names"#;
+            entry.where_ = where_(value).ok_or_else(|| bad("where", want.into()))?;
+        }
+        if let Some(value) = table.get("needs") {
+            let name = |n: &str| !n.is_empty() && !n.contains('/');
+            let names = strings(value, name);
+            entry.needs =
+                names.ok_or_else(|| bad("needs", "want a list of command names".into()))?;
+        }
+        if let Some(value) = table.get("prepare") {
+            let line = value.as_str().filter(|s| !s.is_empty());
+            let line = line.ok_or_else(|| bad("prepare", "want a command line".into()))?;
+            entry.prepare = Some(line.to_owned());
+        }
+        if let Some(value) = table.get("prepare_key") {
+            let inside =
+                |p: &str| !p.is_empty() && !p.starts_with('/') && !p.split('/').any(|c| c == "..");
+            let want = "want a list of paths inside the repository";
+            entry.prepare_key =
+                strings(value, inside).ok_or_else(|| bad("prepare_key", want.into()))?;
+        }
         Ok(Some(entry))
     }
+}
+
+/// `where`: "anywhere", "local", or a list of host names, which never sends when empty.
+fn where_(value: &toml::Value) -> Option<Where> {
+    match value.as_str() {
+        Some("anywhere") => Some(Where::Anywhere),
+        Some("local") => Some(Where::Never),
+        Some(_) => None,
+        None => {
+            let hosts = value
+                .as_array()?
+                .iter()
+                .map(|v| v.as_str().and_then(PoolName::new));
+            let hosts = hosts.collect::<Option<Vec<_>>>()?;
+            Some(if hosts.is_empty() {
+                Where::Never
+            } else {
+                Where::Hosts(hosts)
+            })
+        }
+    }
+}
+
+/// A list of strings, each of which `ok` takes.
+fn strings(value: &toml::Value, ok: impl Fn(&str) -> bool) -> Option<Vec<String>> {
+    let each = value
+        .as_array()?
+        .iter()
+        .map(|v| v.as_str().filter(|s| ok(s)).map(String::from));
+    each.collect()
 }
 
 /// A value written as a size above 0, a string or a TOML integer of GiB, in MiB.
@@ -184,13 +252,14 @@ mem = 1
                 Entry {
                     mem: Some(Mib(2048)),
                     no_restart: true,
+                    ..Entry::default()
                 },
             ),
             (
                 "b",
                 Entry {
                     mem: Some(Mib(3072)),
-                    no_restart: false,
+                    ..Entry::default()
                 },
             ),
         ] {
@@ -245,9 +314,68 @@ mem = 1
             needs.lookup(&label("good")),
             Ok(Some(Entry {
                 mem: Some(Mib(1024)),
-                no_restart: false
+                ..Entry::default()
             }))
         );
+    }
+
+    // The pool keys: `where` is "anywhere", "local", or a list of host names, empty for never;
+    // `needs` command names; `prepare` a command line; `prepare_key` paths inside the repository.
+    // Mutations: read `where = []` as anywhere → "d" red; accept a path above the repository in
+    // `prepare_key` → its bad row red.
+    #[test]
+    fn pool_keys() {
+        let needs = parse(
+            r#"
+[needs."a"]
+where = "anywhere"
+needs = ["node", "npm"]
+prepare = "npm ci"
+prepare_key = ["package-lock.json", "sub/x.lock"]
+[needs."b"]
+where = ["alpha", "beta.local"]
+[needs."c"]
+where = "local"
+[needs."d"]
+where = []
+"#,
+        )
+        .unwrap();
+        let strings = |s: &[&str]| s.iter().map(|&s| s.to_owned()).collect::<Vec<_>>();
+        let a = Entry {
+            where_: Where::Anywhere,
+            needs: strings(&["node", "npm"]),
+            prepare: Some("npm ci".into()),
+            prepare_key: strings(&["package-lock.json", "sub/x.lock"]),
+            ..Entry::default()
+        };
+        let hosts = ["alpha", "beta.local"].map(|h| PoolName::new(h).unwrap());
+        let b = Entry {
+            where_: Where::Hosts(hosts.to_vec()),
+            ..Entry::default()
+        };
+        let got = ["a", "b", "c", "d"].map(|n| needs.lookup(&label(n)).unwrap().unwrap());
+        assert_eq!(got, [a, b, Entry::default(), Entry::default()]);
+        for key in [
+            r#"where = "somewhere""#,
+            "where = 1",
+            r#"where = ["Alpha"]"#,
+            r#"where = ["-x"]"#,
+            r#"needs = "node""#,
+            "needs = [1]",
+            r#"needs = [""]"#,
+            r#"needs = ["bin/node"]"#,
+            "prepare = 1",
+            r#"prepare = """#,
+            r#"prepare_key = "x""#,
+            r#"prepare_key = ["/etc/x"]"#,
+            r#"prepare_key = ["a/../../x"]"#,
+        ] {
+            let needs = parse(&format!("[needs.\"a\"]\n{key}\n")).unwrap();
+            let err = needs.lookup(&label("a")).unwrap_err().0;
+            let name = key.split_whitespace().next().unwrap();
+            assert!(err.contains("\"a\"") && err.contains(name), "{key}: {err}");
+        }
     }
 
     #[test]
@@ -270,7 +398,7 @@ mem = 1
             load(&link).unwrap().lookup(&label("a")),
             Ok(Some(Entry {
                 mem: Some(Mib(768)),
-                no_restart: false
+                ..Entry::default()
             }))
         );
         std::fs::write(&real, [0xff, b'\n']).unwrap();

@@ -35,12 +35,16 @@ pub enum NeedSource {
 
 /// A run's request, where its need came from, whether a stop round must never stop it (its
 /// label is `no_restart` in the needs file, or its command is a container client, which a stop
-/// would kill while its container goes on), and its label's counted runs, from the run's one read.
+/// would kill while its container goes on), its label's counted runs, from the run's one read,
+/// and its label's needs file entry, whose pool keys say where it may be offered.
 pub struct Asked {
     pub request: Request,
     pub source: NeedSource,
     pub no_restart: bool,
     pub stats: LabelStats,
+    // The pool's offer reads it.
+    #[allow(dead_code)]
+    pub entry: Entry,
 }
 
 /// What a run that could be stopped and says nothing of `--restart` is told.
@@ -96,6 +100,7 @@ pub fn request(opts: &RunOpts, paths: Option<&Paths>, store: Option<&Store>, io:
         source,
         no_restart,
         stats,
+        entry,
     }
 }
 
