@@ -32,9 +32,12 @@ pub const SETTLE: Duration = Duration::from_millis(1500);
 /// The canned `ssh`: a `/bin/sh` script that plays the peer named by the argument before the
 /// remote command. `down` exits 255; `alpha` and `beta` answer the request line with canned lines
 /// marked with its nonce, an eligible offer or the JSON lines of `<host>.answer` in `DIR`, the
-/// shim's directory, after `<host>.delay` seconds when that file is there; then read stdin to its
-/// end. Each session records its environment, argv, pid, request, and each later stdin line with
-/// the second it came; nothing touches the network.
+/// shim's directory, after `<host>.delay` seconds when that file is there; an answer line `sync`
+/// waits for the file `<host>.sync` instead. Then they read stdin to its end: after a `go` line,
+/// its pack's bytes, then, `<host>.hold` seconds later when that file is there, the end mark and
+/// the trailer `exit=0`, or the one `<host>.verdict` holds, which it then removes. Each session
+/// records its environment, argv, pid, request, the answer lines it said, and each later stdin
+/// line with the second it came, `go` lines included; nothing touches the network.
 const SSH: &str = r#"#!/bin/sh
 d='DIR'
 for a; do host=$last; last=$a; done
@@ -49,8 +52,20 @@ printf '%s\n' "$req" > "$r.req"
 nonce=$(printf '%s\n' "$req" | sed -n 's/.*"nonce":"\([0-9a-f]*\)".*/\1/p')
 answer='{"ev":"offer","eligible":true,"missing":[],"bases":[],"prepared":false}'
 [ -f "$d/$host.answer" ] && answer=$(cat "$d/$host.answer")
-printf '%s\n' "$answer" | sed "s/^/$(printf '\036')coreslot-pool $nonce /"
-while IFS= read -r line; do printf '%s %s\n' "$(date +%s)" "$line" >> "$r.stdin"; done
+m="$(printf '\036')coreslot-pool $nonce"
+printf '%s\n' "$answer" | while IFS= read -r l; do
+  [ "$l" != sync ] && printf '%s %s\n' "$m" "$l" | tee -a "$r.said"
+  while [ "$l" = sync ] && [ ! -e "$d/$host.sync" ]; do sleep 0.01; done
+done
+while IFS= read -r line; do
+  printf '%s %s\n' "$(date +%s)" "$line" >> "$r.stdin"
+  case $line in go\ *)
+    dd bs=1 count="${line##* }" >/dev/null 2>&1
+    v=exit=0; [ -f "$d/$host.verdict" ] && v=$(cat "$d/$host.verdict") && rm "$d/$host.verdict"
+    [ -f "$d/$host.hold" ] && sleep "$(cat "$d/$host.hold")"
+    printf '\n%s end\n' "$m"; printf '\n%s %s\n' "$m" "$v" >&2;;
+  esac
+done
 echo eof >> "$r.stdin"
 "#;
 /// The repository: one empty commit.
@@ -101,6 +116,18 @@ impl Home {
     /// in `-- CMD` run CMD instead of `true`, and an option in FLAGS overrides the same one here,
     /// as the last given wins. Every run of the home ends its command when one is dropped.
     pub fn wait_in(&self, dir: &Path, label: &str, flags: &[&str]) -> Run {
+        let args = ["run", "--restart=yes", "--mem", "999999G", "--label", label];
+        let true_ = if flags.contains(&"--") {
+            &[][..]
+        } else {
+            &["--", "true"]
+        };
+        self.spawn_in(dir, &[&args[..], flags, true_].concat())
+    }
+
+    /// `coreslot ARGS` in `dir`, as [`Home::wait_in`] starts a run; its stdout is read with
+    /// [`stdout`].
+    pub fn spawn_in(&self, dir: &Path, args: &[&str]) -> Run {
         static RUNS: AtomicU32 = AtomicU32::new(0);
         let n = RUNS.fetch_add(1, Ordering::Relaxed);
         let err = self.s.0.join(format!("stderr-{n}"));
@@ -110,12 +137,8 @@ impl Home {
         let paths = std::iter::once(self.shim.clone()).chain(std::env::split_paths(&path));
         cmd.env("PATH", std::env::join_paths(paths).unwrap());
         cmd.envs(self.env.iter().copied());
-        let args = ["run", "--restart=yes", "--mem", "999999G", "--label", label];
-        cmd.args(args).args(flags).current_dir(dir);
-        if !flags.contains(&"--") {
-            cmd.args(["--", "true"]);
-        }
-        cmd.stdin(Stdio::null()).stdout(Stdio::null());
+        cmd.args(args).current_dir(dir).stdin(Stdio::null());
+        cmd.stdout(File::create(self.s.0.join(format!("stdout-{n}"))).unwrap());
         cmd.stderr(File::create(&err).unwrap());
         Run {
             child: RefCell::new(cmd.spawn().unwrap()),
@@ -142,7 +165,7 @@ impl Home {
         names.filter(|n| n.ends_with(".argv") && of(n)).count()
     }
 
-    /// The record `what` (`env`, `argv`, `pid`, `req` or `stdin`) of `host`'s session `n`,
+    /// The record `what` (`env`, `argv`, `pid`, `req`, `said` or `stdin`) of `host`'s session `n`,
     /// counted from 0; empty while there is none.
     pub fn record(&self, host: &str, n: usize, what: &str) -> String {
         std::fs::read_to_string(self.shim.join(format!("{host}.{n}.{what}"))).unwrap_or_default()
@@ -153,6 +176,19 @@ impl Home {
     pub fn first(&self, host: &str, what: &str) -> String {
         until(what, || !self.record(host, 0, what).is_empty());
         self.record(host, 0, what)
+    }
+
+    /// How many `go` lines the sessions of every host have received.
+    pub fn gos(&self) -> usize {
+        let records = std::fs::read_dir(&self.shim).unwrap().flatten();
+        let stdin = records.filter(|e| e.file_name().to_string_lossy().ends_with(".stdin"));
+        let text = stdin.map(|e| std::fs::read_to_string(e.path()).unwrap_or_default());
+        text.map(|t| {
+            t.lines()
+                .filter(|l| l.split(' ').nth(1) == Some("go"))
+                .count()
+        })
+        .sum()
     }
 
     /// The tickets in the queue.
@@ -171,6 +207,18 @@ impl Home {
         let modified = ticket.unwrap().metadata().unwrap().modified().unwrap();
         modified.elapsed().unwrap_or_default()
     }
+}
+
+/// What `run` has printed on its stdout.
+pub fn stdout(run: &Run) -> String {
+    let name = run
+        .err
+        .file_name()
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .replace("stderr", "stdout");
+    std::fs::read_to_string(run.err.with_file_name(name)).unwrap_or_default()
 }
 
 /// How many waiting lines `run` has printed.

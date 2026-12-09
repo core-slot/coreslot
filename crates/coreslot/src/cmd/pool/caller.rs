@@ -4,6 +4,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
+use std::fs::File;
 use std::io::{self, ErrorKind, PipeReader, PipeWriter, Read, Write};
 use std::os::fd::AsFd;
 use std::time::{Duration, Instant};
@@ -16,15 +17,15 @@ use coreslot_core::spec::{PoolName, Untrusted, WallNs};
 use coreslot_core::wire::escape::escape_human;
 use coreslot_core::wire::names::TicketName;
 use coreslot_sys::event::EventLoop;
-use coreslot_sys::spawn::{Child, Group, Search, SpawnSpec, set_nonblocking};
+use coreslot_sys::spawn::{Child, Exit, Group, Search, SpawnSpec, set_nonblocking};
+use serde_json::json;
 
 use super::corner::class;
 use super::send::{prepare_key, repo_id};
-use super::wire::{MarkReader, OfferRequest, POOL, PeerEvent, nonce};
+use super::wire::{MarkReader, OfferRequest, POOL, PeerEvent, nonce, valid_commit};
 use crate::cli::{RunOpts, Where as Place};
 use crate::cmd::run::request::{Asked, container_program};
 use crate::cmd::run::wait::{Around, Taken};
-use crate::exit::ExitStatus;
 use crate::support::RealClock;
 
 /// Offers open only while the run is this far up its home's queue.
@@ -32,7 +33,7 @@ pub const OFFER_DEPTH: u32 = 8;
 /// A peer that has not answered the offer by then is killed and backed off from.
 pub const OFFER_DEADLINE: Duration = Duration::from_secs(15);
 /// The lease beat, an empty line, once the request is out.
-const BEAT_EVERY: Duration = Duration::from_secs(5);
+pub(super) const BEAT_EVERY: Duration = Duration::from_secs(5);
 /// A failed peer is skipped this long by the run, doubled after each further failure.
 const BACKOFF: Duration = Duration::from_secs(60);
 const BACKOFF_MAX: Duration = Duration::from_secs(600);
@@ -138,20 +139,6 @@ pub fn predict<'s>(w_here: Option<Duration>, peers: &'s [(String, Option<u64>)])
     }
 }
 
-/// How a run sent to a peer ended there.
-pub enum Sent {
-    #[allow(dead_code)] // Nothing is written to the peer yet, so nothing ends there.
-    Exit(ExitStatus),
-    /// Lost before the command started there: back in the queue at its first arrival.
-    Requeue,
-}
-
-/// Stands in for writing the run to the peer that took it: the session closes, and the run comes
-/// back.
-pub fn go_placeholder(_taken: Taken) -> Sent {
-    Sent::Requeue
-}
-
 /// What a run's offers keep when its pool is rebuilt after a requeue.
 #[derive(Default)]
 pub struct Kept {
@@ -164,15 +151,30 @@ pub struct Kept {
     end: Option<Instant>,
 }
 
+impl Kept {
+    /// Skips the host `name` for 60 s, doubled after each further failure up to 10 min.
+    pub fn back_off(&mut self, name: &str, now: Instant) {
+        let next = self.backoff.get(name).map_or(BACKOFF, |b| b.1);
+        let skip = (now + next, (next * 2).min(BACKOFF_MAX));
+        self.backoff.insert(name.to_owned(), skip);
+    }
+
+    /// Forgets the commit staged on the host `name`, which did not take the run: its later
+    /// offers name what it has, and it is not staged again.
+    pub fn unstage(&mut self, name: &str) {
+        self.staged.insert(name.to_owned(), None);
+    }
+}
+
 /// One offer session to a peer, from its waiting line to the end of the run's wait.
-#[allow(dead_code)] // `go` reads what the peer said.
 pub struct Session {
-    pub host: String,
-    child: Child,
-    stdin: Option<PipeWriter>,
+    pub(super) child: Child,
+    pub(super) stdin: Option<PipeWriter>,
     out_buf: Vec<u8>,
-    stdout: Option<PipeReader>,
-    stderr: Option<PipeReader>,
+    pub(super) stdout: Option<PipeReader>,
+    pub(super) stderr: Option<PipeReader>,
+    /// The request's, which marks what the peer says.
+    pub(super) nonce: String,
     out: MarkReader,
     opened: Instant,
     /// Once the request is out, when the next beat is due.
@@ -180,6 +182,8 @@ pub struct Session {
     answered: bool,
     pub bases: Vec<String>,
     pub prepared: bool,
+    /// The proxy waits there: it said `queued`, with `exp_s`.
+    queued: bool,
     pub exp_s: Option<u64>,
     pub ready: Option<PeerEvent>,
 }
@@ -221,7 +225,7 @@ impl Session {
                 } => {
                     (self.answered, self.bases, self.prepared) = (true, bases, prepared);
                 }
-                PeerEvent::Queued { exp_s } => self.exp_s = exp_s,
+                PeerEvent::Queued { exp_s } => (self.exp_s, self.queued) = (exp_s, true),
                 ready @ PeerEvent::Ready { .. } => self.ready = Some(ready),
                 PeerEvent::Withdrawn { why } => return Turn::Declined(format!("withdrawn: {why}")),
             }
@@ -249,7 +253,7 @@ impl Session {
 
 /// Reads `stream` until a read would wait, handing each chunk to `each`: true once it has ended,
 /// when it is closed.
-fn drain(stream: &mut Option<PipeReader>, mut each: impl FnMut(&[u8])) -> bool {
+pub(super) fn drain(stream: &mut Option<PipeReader>, mut each: impl FnMut(&[u8])) -> bool {
     let mut buf = [0u8; 16 << 10];
     while let Some(reader) = stream.as_mut() {
         match reader.read(&mut buf) {
@@ -290,6 +294,10 @@ pub struct Pool<'a> {
     /// Sessions opened since the loop last registered them.
     fresh: Vec<String>,
     kept: &'a mut Kept,
+    /// Each running stage child: its host, and its stdout, where it names the commit it shipped.
+    staging: Vec<(String, Child, PipeReader)>,
+    /// Stage children started since the loop last watched them.
+    fresh_stages: Vec<i32>,
     first_arrival: Option<WallNs>,
     /// The run's expected wait here, from its last step.
     w_here: Option<Duration>,
@@ -371,6 +379,8 @@ impl<'a> Pool<'a> {
             sessions: BTreeMap::new(),
             fresh: Vec::new(),
             kept,
+            staging: Vec::new(),
+            fresh_stages: Vec::new(),
             first_arrival: None,
             w_here: None,
             d_here: Some(asked.request.typical_s).filter(|&s| s > 0),
@@ -386,7 +396,7 @@ impl<'a> Pool<'a> {
             if self.sessions.contains_key(&name) || declined || backed_off {
                 continue;
             }
-            match self.open(&name, host.as_str(), now) {
+            match self.open(host.as_str(), now) {
                 Ok(s) => {
                     self.sessions.insert(name.clone(), s);
                     self.fresh.push(name);
@@ -397,13 +407,13 @@ impl<'a> Pool<'a> {
     }
 
     /// Starts ssh to `host` with the request queued, its age counted from the first arrival.
-    fn open(&self, name: &str, host: &str, now: Instant) -> io::Result<Session> {
+    fn open(&self, host: &str, now: Instant) -> io::Result<Session> {
         let (program, args, env) = ssh_command(host, &self.env);
         let ((in_r, in_w), (out_r, out_w), (err_r, err_w)) =
             (io::pipe()?, io::pipe()?, io::pipe()?);
         // One thread serves every session between the wait's steps: no session may block it.
         for end in [in_w.as_fd(), out_r.as_fd(), err_r.as_fd()] {
-            set_nonblocking(end)?;
+            set_nonblocking(end, true)?;
         }
         let child = Child::spawn(&SpawnSpec {
             program: &program,
@@ -415,34 +425,40 @@ impl<'a> Pool<'a> {
             search: Search::NoRelativeEntries,
         });
         let child = child.map_err(|_| io::Error::from(ErrorKind::NotFound))?;
-        let wall = RealClock.now().wall.0;
-        let age = wall.saturating_sub(self.first_arrival.map_or(wall, |a| a.0));
-        let request = OfferRequest {
-            nonce: nonce(),
-            age_ms: u64::try_from(age / 1_000_000).unwrap_or(0),
-            timeout_s: self
-                .end
-                .map(|end| end.saturating_duration_since(now).as_secs().max(1)),
-            ..self.offer.clone()
-        };
+        let request = self.request(now);
         let mut out_buf = serde_json::to_vec(&request).map_err(io::Error::other)?;
         out_buf.push(b'\n');
         Ok(Session {
-            host: name.to_owned(),
             child,
             stdin: Some(in_w),
             out_buf,
             stdout: Some(out_r),
             stderr: Some(err_r),
             out: MarkReader::new(&request.nonce),
+            nonce: request.nonce,
             opened: now,
             next_beat: None,
             answered: false,
             bases: Vec::new(),
             prepared: false,
+            queued: false,
             exp_s: None,
             ready: None,
         })
+    }
+
+    /// The request with a new nonce, its age counted from the first arrival and the time left.
+    fn request(&self, now: Instant) -> OfferRequest {
+        let wall = RealClock.now().wall.0;
+        let age = wall.saturating_sub(self.first_arrival.map_or(wall, |a| a.0));
+        OfferRequest {
+            nonce: nonce(),
+            age_ms: u64::try_from(age / 1_000_000).unwrap_or(0),
+            timeout_s: self
+                .end
+                .map(|end| end.saturating_duration_since(now).as_secs().max(1)),
+            ..self.offer.clone()
+        }
     }
 
     /// Each session's turn: one that failed is closed and backed off from; one declined is closed
@@ -469,17 +485,14 @@ impl<'a> Pool<'a> {
     }
 
     fn back_off(&mut self, name: &str, now: Instant) {
-        let next = self.kept.backoff.get(name).map_or(BACKOFF, |b| b.1);
-        let skip = (now + next, (next * 2).min(BACKOFF_MAX));
-        self.kept.backoff.insert(name.to_owned(), skip);
+        self.kept.back_off(name, now);
     }
 
-    /// The predicted taker when it is a peer this run has not staged and whose offer did not say
-    /// `prepared`: once per peer per run.
-    #[allow(dead_code)] // The stage child is not started yet.
+    /// The predicted taker among the peers where the run waits, when it is one this run has not
+    /// staged and whose offer did not say `prepared`: once per peer per run.
     pub fn stage_due(&mut self) -> Option<&str> {
-        let answered = self.sessions.iter().filter(|(_, s)| s.answered);
-        let peers: Vec<_> = answered.map(|(n, s)| (n.clone(), s.exp_s)).collect();
+        let waiting = self.sessions.iter().filter(|(_, s)| s.queued);
+        let peers: Vec<_> = waiting.map(|(n, s)| (n.clone(), s.exp_s)).collect();
         let Taker::Peer(host) = predict(self.w_here, &peers) else {
             return None;
         };
@@ -494,6 +507,59 @@ impl<'a> Pool<'a> {
     /// The commit the stage shipped to `host`, once its child ended with 0.
     pub fn staged_ok(&self, host: &str) -> Option<String> {
         self.kept.staged.get(host).cloned().flatten()
+    }
+
+    /// Starts `coreslot pool-stage` for the peer `name` in the run's directory: on its stdin the
+    /// line `{host, request, bases}`, on its stdout the commit it shipped; its stderr goes nowhere,
+    /// since `go` names the files a snapshot leaves here. A line longer than a pipe holds is cut,
+    /// and that stage fails.
+    fn stage(&mut self, name: &str, now: Instant) -> io::Result<()> {
+        let host = self.hosts.iter().find(|(n, _)| n.as_str() == name);
+        let host = host.ok_or(ErrorKind::NotFound)?.1.as_str();
+        let bases = self
+            .sessions
+            .get(name)
+            .map(|s| s.bases.clone())
+            .unwrap_or_default();
+        let line = json!({"host": host, "request": self.request(now), "bases": bases});
+        let mut line = serde_json::to_vec(&line)?;
+        line.push(b'\n');
+        let ((in_r, in_w), (out_r, out_w)) = (io::pipe()?, io::pipe()?);
+        set_nonblocking(in_w.as_fd(), true)?;
+        set_nonblocking(out_r.as_fd(), true)?;
+        let _ = (&in_w).write_all(&line);
+        let (null, exe) = (File::create("/dev/null")?, std::env::current_exe()?);
+        let child = Child::spawn(&SpawnSpec {
+            program: exe.as_os_str(),
+            args: &["pool-stage".into()],
+            env: &self.env,
+            pass: &[(0, in_r.as_fd()), (1, out_w.as_fd()), (2, null.as_fd())],
+            group: Group::Own,
+            close_others: true,
+            search: Search::NoRelativeEntries,
+        });
+        let child = child.map_err(|_| io::Error::from(ErrorKind::NotFound))?;
+        self.fresh_stages.push(child.pid());
+        self.staging.push((name.to_owned(), child, out_r));
+        Ok(())
+    }
+
+    /// Records the commit of each stage child that ended with 0; one that failed adds nothing.
+    fn reap_stages(&mut self) {
+        let staged = &mut self.kept.staged;
+        self.staging.retain_mut(|(name, child, out)| {
+            let done = child.try_reap();
+            if let Ok(Some((Exit::Code(0), _))) = done {
+                let mut commit = [0u8; 65];
+                let n = out.read(&mut commit).unwrap_or(0);
+                let commit = String::from_utf8_lossy(&commit[..n]);
+                let commit = commit.trim_end();
+                if valid_commit(commit) {
+                    staged.insert(name.clone(), Some(commit.to_owned()));
+                }
+            }
+            matches!(done, Ok(None))
+        });
     }
 }
 
@@ -511,10 +577,16 @@ impl Around for Pool<'_> {
         self.serve(Instant::now());
     }
 
+    /// After a step that left the run waiting, a stage child that ended is recorded, and the
+    /// predicted peer is staged when it is due.
     fn stepped(&mut self, w: Option<&Waiting>) {
         self.inner.stepped(w);
         if let Some(w) = w {
             self.w_here = w.expected;
+            self.reap_stages();
+            if let Some(name) = self.stage_due().map(str::to_owned) {
+                let _ = self.stage(&name, Instant::now());
+            }
         }
     }
 
@@ -564,6 +636,10 @@ impl Around for Pool<'_> {
 
     fn register(&mut self, events: &mut EventLoop) {
         self.inner.register(events);
+        for pid in self.fresh_stages.drain(..) {
+            // Its end wakes the wait, which records it.
+            let _ = events.watch_child(pid);
+        }
         for name in self.fresh.drain(..) {
             let Some(s) = self.sessions.get(&name) else {
                 continue;

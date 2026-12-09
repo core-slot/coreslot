@@ -17,8 +17,6 @@ pub enum ExitStatus {
     DoctorProblem,
     NotExecutable,
     NotFound,
-    // No run is sent to another machine yet.
-    #[allow(dead_code)]
     Unavailable,
     Child(i32),
     ChildSignal(i32),
@@ -91,6 +89,17 @@ impl Io {
                 Err(ExitStatus::Internal)
             }
         }
+    }
+
+    /// Writes `bytes` as they are on stderr when `err`, else on stdout, then flushes.
+    pub fn raw(&mut self, err: bool, bytes: &[u8]) -> std::io::Result<()> {
+        let w = if err {
+            &mut self.stderr
+        } else {
+            &mut self.stdout
+        };
+        w.write_all(bytes)?;
+        w.flush()
     }
 
     /// Sends what `err` prints to `w`, and returns where it went until now.

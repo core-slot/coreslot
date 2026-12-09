@@ -24,7 +24,8 @@ use super::tick::Shared;
 use super::wait::{self, Around, Waited, after};
 use super::{Await, or_dash};
 use crate::cli::{OnTimeout, RunOpts};
-use crate::cmd::pool::caller::{self, Kept, Pool, Sent};
+use crate::cmd::pool::caller::{Kept, Pool};
+use crate::cmd::pool::send::{self, Sent};
 use crate::exit::{ExitStatus, Io};
 use crate::support::{self, RealClock, command_text};
 
@@ -84,10 +85,18 @@ pub fn queued(
             let Waited::Sent(taken) = waited else {
                 break waited;
             };
-            let first = taken.first_arrival;
-            match caller::go_placeholder(*taken) {
+            let (first, host) = (taken.first_arrival, taken.host.clone());
+            rec.wait_end(Event::Sent, Fields::default().with("host", &host));
+            let corner = engine.paths().state_dir.join("pool");
+            match send::go(*taken, &corner, &mut launch.events, io) {
                 Sent::Exit(status) => return status,
-                Sent::Requeue => req.arrival = Some(first),
+                Sent::Requeue { back_off } => {
+                    kept.unstage(&host);
+                    if back_off {
+                        kept.back_off(&host, std::time::Instant::now());
+                    }
+                    req.arrival = Some(first);
+                }
             }
         };
         let grant = match waited {
