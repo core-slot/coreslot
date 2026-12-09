@@ -451,6 +451,9 @@ mod tests {
     /// A socket is readable after its peer writes and after it closes; a pipe whose writer closes
     /// with nothing written is readable, then reads 0. Mutation: take an end-of-file event for
     /// nothing (macOS) or map only EPOLLIN to it (Linux), and the end-of-file waits time out.
+    /// The pipe gets a loop of its own: while a test in another thread forks, the child holds a
+    /// copy of the closed socket until it execs, and epoll keeps reporting that socket's end of
+    /// file to the loop that watched it.
     #[test]
     fn a_watched_descriptor_is_readable_on_data_and_on_end_of_file() {
         let mut events = EventLoop::new(&[]).unwrap();
@@ -463,6 +466,7 @@ mod tests {
         assert!(matches!(next(&mut events), Some(Event::Readable(7))));
         assert_eq!(ours.read(&mut [0; 8]).unwrap(), 0);
         drop(ours);
+        let mut events = EventLoop::new(&[]).unwrap();
         let (mut reader, writer) = std::io::pipe().unwrap();
         events.watch_read(reader.as_fd(), 9).unwrap();
         drop(writer);
