@@ -41,6 +41,9 @@ const SECRETS: [&str; 7] = [
 const STALE: Duration = Duration::from_secs(3600);
 /// Whether this run has named the files its snapshots leave here.
 static LEFT_SAID: AtomicBool = AtomicBool::new(false);
+/// A pack over this many bytes is named in the `sent to` line, since untracked files travel unless
+/// ignored: this repository packs to about 8 MB, with its build directory unignored to 124 MB.
+const BIG_PACK: u64 = 50_000_000;
 /// The snapshot's identity and date: one tree on one `HEAD` is one commit.
 const IDENTITY: [(&str, &str); 6] = [
     ("GIT_AUTHOR_NAME", "coreslot"),
@@ -347,7 +350,7 @@ pub fn go(mut t: Taken, label: &Label, corner: &Path, events: &mut EventLoop, io
             since_ns: now,
         },
     );
-    let _ = io.err(&format!("coreslot: sent to {host} (waited {waited} here)"));
+    let _ = io.err(&sent_line(host, &waited, n));
     let lost = |io: &mut Io, why: String| {
         let _ = io.err(&format!("coreslot: {why}"));
         Sent::Exit(ExitStatus::Unavailable)
@@ -560,4 +563,35 @@ fn run_git(
     all.extend(env.iter().map(|(n, v)| (n.into(), v.into())));
     let left = end.saturating_duration_since(Instant::now());
     capture(OsStr::new("git"), &argv, &all, input, output, left, GIT_MAX)
+}
+
+/// The line that says the run left, with its pack's size when that is over `BIG_PACK`.
+fn sent_line(host: &str, waited: &str, n: u64) -> String {
+    let big = if n > BIG_PACK {
+        format!(
+            "; {} MB sent: untracked files travel unless ignored",
+            n / 1_000_000
+        )
+    } else {
+        String::new()
+    };
+    format!("coreslot: sent to {host} (waited {waited} here{big})")
+}
+
+#[cfg(test)]
+mod tests {
+    /// A pack over 50 MB is named, one at 50 MB is not. Mutation: never name it.
+    #[test]
+    fn a_big_pack_is_named() {
+        let line = |n| super::sent_line("alpha", "2m00s", n);
+        assert_eq!(
+            line(50_000_000),
+            "coreslot: sent to alpha (waited 2m00s here)"
+        );
+        assert_eq!(
+            line(124_000_000),
+            "coreslot: sent to alpha (waited 2m00s here; 124 MB sent: untracked files travel \
+             unless ignored)"
+        );
+    }
 }
