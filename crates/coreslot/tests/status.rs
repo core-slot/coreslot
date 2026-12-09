@@ -82,11 +82,10 @@ reconciled_ns int  config_error string  config_warnings array  degraded object|n
 degraded.reason string  degraded.first_ns int  degraded.count int  degraded.malformed bool
 section object  section.holder object|null  section.holder.pid int
 section.holder.held_for_s number  mem object|null  mem.reserved_mib int  mem.free_mib int
-mem.machine_mib int  mem.reserve_mib int  mem.headroom_mib int  mem.room_mib int  watch object
+mem.machine_mib int  mem.reserve_mib int  mem.reserve_pct int  mem.headroom_mib int
+mem.room_mib int  mem.outside_mib int  mem.outside_pct int  watch object
 watch.level string  watch.protecting bool  watch.reason string  watch.next_victim string
 watch.learning int  watch.mode string  watch.mode_source string  watch.mode_until_ns int
-settings object|null  settings.level string  settings.level_source string  settings.share_mib int
-settings.reserve_extra_mib int  settings.reserve_source string
 holds array  holds[] object  holds[].name string  holds[].id string  holds[].label string
 holds[].pid int  holds[].start_ns int  holds[].held_for_s number  holds[].arrival_ns int
 holds[].need_mib int  holds[].asked_mib int  holds[].trimmed bool  holds[].target_mib int
@@ -300,7 +299,7 @@ fn a_state_error_exits_3() {
     let s = Scratch::new("errors");
     drop(ok(Store::open(&s.state())));
     let write = |name: &str, body: &str| std::fs::write(s.state().join(name), body).unwrap();
-    write("config.toml", "[memory]\nreserve = \"lots\"\n");
+    write("config.toml", "[watch]\nmode = \"lots\"\n");
     let (code, out, _) = status(&s.state(), &[], Stdio::piped());
     let mem =
         "\nmem: not known, the configuration cannot be read (runs fail open until it is fixed)\n";
@@ -365,8 +364,32 @@ fn an_unreadable_entry_is_the_systems_error() {
     }
 }
 
+/// With a live hold, `mem` carries the reserve as set and what everything outside coreslot uses:
+/// the machine less the headroom and the holds' footprints. Mutation: leave the footprints out of
+/// `outside`, and `outside_mib` is off by the first hold's 1.5 GiB.
+#[test]
+fn status_json_reserve_and_outside() {
+    let s = Scratch::new("outside");
+    let st = ok(Store::open(&s.state()));
+    let sec = st.enter(Duration::from_secs(5)).ok().unwrap();
+    ok(sec.update_settings(|x| x.reserve_pct = 25));
+    drop(sec);
+    let headroom = [("CORESLOT_TESTHOOK_HEADROOM_MIB", Path::new("1024"))];
+    let json = || run(&s.state(), &["--json"], &headroom, Stdio::piped());
+    let doc: Value = serde_json::from_str(&busy(&s.state(), json).1).unwrap();
+    let n = |k: &str| doc["mem"][k].as_u64().unwrap();
+    let total = n("machine_mib");
+    let outside = total.saturating_sub(n("headroom_mib") + 1536);
+    let got = ["reserve_pct", "reserve_mib", "outside_mib", "outside_pct"].map(n);
+    assert_eq!(
+        got,
+        [25, total / 4, outside, outside * 100 / total],
+        "{doc}"
+    );
+}
+
 /// Where nothing has run, status says so and creates nothing; its document still carries the
-/// budget, empty, and its text no memory line, as at the default level with no extra. A closed
+/// budget, empty, and its text no memory line, as at a reserve of 0. A closed
 /// stdout ends it quietly. Mutations: leave the budget out where nothing has run, and the
 /// document's `mem` is null; print the memory line always, and the text has one.
 #[test]

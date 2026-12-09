@@ -84,7 +84,7 @@ One line per machine sample, written by whichever run takes the sample.
 | `live_holds` | every live hold, running or not; `jobs` lists only those that ticked recently |
 | `headroom_mib` | the headroom admission read |
 | `headroom_ok` | whether `headroom_mib` is a reading; when false, its 0 is not one |
-| `reserve_mib` | what admission kept free: the 1 GiB margin, the level's share and the extra |
+| `reserve_mib` | what admission kept free: the reserve percent of the machine's memory |
 | `jobs` | the running, freshly ticked holds: `hold`, `label`, `arrival_ns`, `need_mib`, `footprint_mib`, the time deltas `d_user_ns`, `d_sys_ns`, `d_page_wait_ns`, `share` (null when the job reported no time), `normal_share`, `learned`, `victim`, `cpu_ns`, `typical_cpu_s`, `typical_s`, `stall_ewma`. A job's `need_mib` is what its hold reserves at the sample, which moves during the hold's life while its run follows what it uses or once a `coreslot trim` lowered it ([`trim`](#trim)) |
 | `stop` | present on the sample that wrote a stop round: the holds it lists |
 | `wired`, `compressor`, `internal`, `free`, `speculative`, `purgeable`, `external` | macOS, MiB, from their own read, a moment after the paging counters: wired, compressor-held, anonymous and file-backed pages, and free ones as the host reports them, speculative pages included. Absent when the read failed |
@@ -134,7 +134,7 @@ Written once the ticket is published; an enqueue that fails writes nothing.
 | `version` | coreslot's version |
 | `mem_mib` | the machine's memory |
 | `mode` | the watchdog's mode on this machine, `enforce` or `observe`: `[watch] mode`, or the override `coreslot watch` sets; absent when the configuration cannot be read |
-| `reserve_mib` | what admission keeps free: the 1 GiB margin, the level's share and the extra; absent likewise |
+| `reserve_mib` | what admission keeps free: the reserve percent of the machine's memory; absent likewise |
 | `nested_miss` | why an inherited `CORESLOT_HOLD` did not count: `malformed`, `not_ancestor`, `dead`, `unresolved`; absent without one |
 | `watch_config` | the watchdog's thresholds and waits, which are fixed ([`PROTOCOL.md` section 22](../PROTOCOL.md#22-timing-constants)): `yellow_points`, `red_points`, `red_samples`, `gate_pages_s`, `floor_mib`, `calm_s`, `post_kill_s`, `spacing_s`; absent likewise |
 

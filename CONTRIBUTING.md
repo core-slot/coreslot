@@ -83,7 +83,8 @@ changed; every other event runs all of them.
 
 - **Test hooks.** Pause points for deterministic traces, a clock offset, machine readings and the
   other substitutes of `crates/coreslot-core/src/hooks.rs` compile only with the `testhooks`
-  feature, read `CORESLOT_TESTHOOK_*` variables, and are inert without it. A release build never
+  feature, read `CORESLOT_TESTHOOK_*` variables and `[memory] reserve` (a size kept free in place of
+  the percent) from the configuration, and are inert without it. A release build never
   enables it, and CI fails when a release binary contains the string `CORESLOT_TESTHOOK`: a hook
   must not be reachable from an environment a repository or an agent supplies.
 - **Conformance.** [`conformance/`](conformance) drives real processes through the queue traces,

@@ -94,7 +94,8 @@ pub enum Decision {
 ///   as time watched, as the reference client counts it;
 /// - step 1c: a quiet hold holds every request back;
 /// - steps 2 to 4: with a hold live and the headroom known, a request over the room waits; a
-///   container request's room leaves the holds out;
+///   container request's room leaves the holds out; with none, a headroom known and below the
+///   reserve holds the idle start back (step 7);
 /// - step 5, unless a container request with a hold live: the re-election, from the front of the
 ///   queue, to the first ticket ahead that is neither dead nor STALLED, one never observed
 ///   counting as live; the waiter waits behind it unless it may pass it (section 10.3);
@@ -189,15 +190,19 @@ fn elect(
     head
 }
 
-/// Steps 1c to 4 of an attempt, which read neither the tickets nor the watch state: why a quiet
-/// hold, or with a hold live a room known and too short, holds `req` back.
+/// Steps 1c to 4 and step 7's wait of an attempt, which read neither the tickets nor the watch
+/// state: why a quiet hold, a room known and too short with a hold live, or with none a known
+/// headroom below the reserve, holds `req` back.
 pub fn held_back(snap: &Snapshot, req: &Request) -> Option<WaitReason> {
     let mem = snap.mem.as_ref();
     let room = mem.and_then(|m| if req.real_memory { m.real_room } else { m.room });
     if snap.holds.iter().any(|v| v.quiet) {
         return Some(WaitReason::Quiet);
     }
-    let short = room.is_some_and(|room| !snap.live.is_empty() && over(req.need.0, room));
+    let short = match snap.live.is_empty() {
+        true => mem.and_then(|m| m.real_room).is_some_and(|r| r < 0),
+        false => room.is_some_and(|room| over(req.need.0, room)),
+    };
     short.then_some(WaitReason::RoomShort)
 }
 

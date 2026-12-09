@@ -7,13 +7,10 @@ use std::time::Duration;
 use coreslot_core::config::{self, Mode, Paths};
 use coreslot_core::engine::decide::Clock;
 use coreslot_core::engine::report::{
-    HoldView, MemView, SectionInfo, SettingsView, Snapshot, TicketView, WatchView, format_pair,
-    format_size,
+    HoldView, SectionInfo, Snapshot, TicketView, WatchView, format_pair, format_size, mem_view,
 };
-use coreslot_core::engine::reserve::room;
 use coreslot_core::memsample::Sampler;
 use coreslot_core::spec::{FORMAT, HoldName, Mib, Untrusted, WallNs};
-use coreslot_core::state::room_of;
 use coreslot_core::store::Ignored;
 use coreslot_core::store::degraded::DegradedRecord;
 use coreslot_core::store::format::FormatState;
@@ -29,8 +26,8 @@ use crate::cmd::stats::utc;
 use crate::cmd::status_docker::{DockerView, docker_text, docker_view};
 use crate::exit::{ExitStatus, Io};
 use crate::support::{
-    RealClock, hold_need_text, ignored_text, memory_source, mode_name, mode_text, open_engine,
-    quiet_labels, section_holder_text, waiting_tickets,
+    RealClock, hold_need_text, ignored_text, mode_name, mode_text, open_engine, quiet_labels,
+    section_holder_text, waiting_tickets,
 };
 use crate::text::{duration_text, label_text, plural};
 
@@ -106,18 +103,7 @@ pub(crate) fn unread(paths: &Paths, now: Clock) -> Snapshot {
         _ => None,
     };
     let machine = machine.and_then(Result::ok);
-    let mem = cfg.as_ref().ok().zip(machine).map(|(c, m)| {
-        let kept = c.kept(m.total);
-        MemView {
-            reserved: Mib(0),
-            reserve: kept,
-            total: m.total,
-            headroom: m.headroom,
-            room: m.headroom.map(|hr| room(hr, kept, &[], now.wall, m.total)),
-            real_room: m.headroom.map(|hr| room_of(hr, kept, std::iter::empty())),
-            settings: SettingsView::of(c, m.total),
-        }
-    });
+    let mem = (cfg.as_ref().ok().zip(machine)).map(|(c, m)| mem_view(c, &m, &[], now.wall));
     let watch = WatchView {
         level: Level::default(),
         excess: 0.0,
@@ -201,16 +187,9 @@ fn text(v: &View) -> String {
             )
         }
     });
-    let set = s.mem.as_ref().map(|m| m.settings);
-    if let Some(v) = set.filter(|v| v.level != config::Level::Max || v.extra.0 != 0) {
-        out.push(format!(
-            "memory: {} ({}): {} + {} + {} margin kept free",
-            v.level.name(),
-            memory_source(&v),
-            format_size(v.share),
-            format_size(v.extra),
-            format_size(config::file::MARGIN)
-        ));
+    if let Some(m) = s.mem.as_ref().filter(|m| m.reserve_pct > 0) {
+        let (pct, kept) = (m.reserve_pct, format_size(m.reserve));
+        out.push(format!("memory: reserve {pct} % ({kept}) kept free"));
     }
     out.push(watch_line(&s.watch, s.holds.is_empty()));
     out.extend(learning_line(s.watch.learning));
@@ -423,7 +402,6 @@ struct Doc<'a> {
     section: SectionDoc,
     mem: Option<MemDoc>,
     watch: WatchDoc,
-    settings: Option<SettingsDoc>,
     holds: Vec<HoldDoc>,
     tickets: Vec<TicketDoc>,
     cancel_requests: Vec<String>,
@@ -459,17 +437,11 @@ struct MemDoc {
     free_mib: i64,
     machine_mib: u64,
     reserve_mib: u64,
+    reserve_pct: u8,
     headroom_mib: u64,
     room_mib: i64,
-}
-
-#[derive(Serialize)]
-struct SettingsDoc {
-    level: &'static str,
-    level_source: &'static str,
-    share_mib: u64,
-    reserve_extra_mib: u64,
-    reserve_source: &'static str,
+    outside_mib: u64,
+    outside_pct: u64,
 }
 
 #[derive(Serialize)]
@@ -620,8 +592,11 @@ fn document(v: &View) -> Doc<'_> {
             free_mib: room.max(0),
             machine_mib: m.total.0,
             reserve_mib: m.reserve.0,
+            reserve_pct: m.reserve_pct,
             headroom_mib: headroom.0,
             room_mib: room,
+            outside_mib: m.outside.map_or(0, |o| o.0),
+            outside_pct: m.outside_pct().unwrap_or(0),
         })
     });
     let w = &s.watch;
@@ -637,14 +612,6 @@ fn document(v: &View) -> Doc<'_> {
         mode_source: w.configured.map_or("config", |_| "override"),
         mode_until_ns: 0,
     };
-    let source = |by_hand| if by_hand { "override" } else { "config" };
-    let settings = s.mem.as_ref().map(|m| SettingsDoc {
-        level: m.settings.level.name(),
-        level_source: source(m.settings.level_by_hand),
-        share_mib: m.settings.share.0,
-        reserve_extra_mib: m.settings.extra.0,
-        reserve_source: source(m.settings.reserve_by_hand),
-    });
     let i = &s.ignored;
     Doc {
         schema: SCHEMA,
@@ -660,7 +627,6 @@ fn document(v: &View) -> Doc<'_> {
         section: SectionDoc { holder },
         mem,
         watch,
-        settings,
         holds: s.holds.iter().map(|h| hold_doc(h, now)).collect(),
         tickets: s.tickets.iter().map(|t| ticket_doc(t, now)).collect(),
         cancel_requests: s.cancel_requests.iter().map(|id| id.format()).collect(),

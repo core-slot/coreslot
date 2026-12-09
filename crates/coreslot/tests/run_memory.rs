@@ -1,7 +1,7 @@
 //! `coreslot memory` through the built binary on a temporary state directory, with the headroom
-//! fixed by its hook: a level or an extra set while a run waits reaches that run at its next
-//! attempt, an extra above the machine leaves only the idle rule, and the setting is printed with
-//! where it comes from, with no state directory too. Every command ends by itself within 30 s.
+//! fixed by its hook: a reserve set while a run waits reaches that run at its next attempt, a
+//! value that is no whole percent is a usage error, and the reserve is printed with no state
+//! directory too. Every command ends by itself within 30 s.
 #![cfg(feature = "testhooks")]
 
 #[path = "support/run.rs"]
@@ -14,9 +14,9 @@ use std::time::{Duration, Instant};
 
 use support::{Run, Scratch, until};
 
-/// What each run needs, and a headroom that holds the margin, both runs and 256 MiB more.
+/// What each run needs, and a headroom that holds both runs and 256 MiB more.
 const NEED: &str = "512M";
-const HEADROOM: &str = "2304";
+const HEADROOM: &str = "1280";
 /// A command that touches `$0.started` and waits for the file `$0`, at most 30 s.
 const WAIT: &str = "touch \"$0.started\"; i=0; while [ ! -e \"$0\" ] && [ $i -lt 300 ]; do \
                     sleep 0.1; i=$((i+1)); done";
@@ -94,70 +94,44 @@ impl Scratch {
     }
 }
 
-/// Light keeps a quarter of the machine free, so B waits beside A; back at max, B's next attempt
-/// admits it. Mutation: read the level from `config.toml` alone, and B starts at once under light.
+/// 25 % keeps a quarter of the machine free, so B waits beside A, which runs on; back at 0 %,
+/// B's next attempt admits it. Mutation: the verb skips the write, and B starts at once.
 #[test]
-fn memory_light_then_max_admits() {
-    Scratch::new("light").waits_then_starts(&["light"], &["max"]);
+fn memory_percent_then_zero_admits() {
+    Scratch::new("percent").waits_then_starts(&["25%"], &["0%"]);
 }
 
-/// An extra of B's need keeps B waiting beside A, and `memory config` lets it start.
+/// What is no whole percent from 0 to 100 written with `%` is a usage error that writes nothing.
 #[test]
-fn memory_reserve_sets_extra() {
-    let s = Scratch::new("extra");
-    s.waits_then_starts(&["--reserve", NEED], &["config"]);
-    assert!(!s.state().join("settings").exists());
-    s.memory(&["--reserve", "4G"]);
-    let settings = std::fs::read_to_string(s.state().join("settings")).unwrap();
-    assert!(settings.contains(r#""reserve_mib":4096"#), "{settings}");
+fn memory_values() {
+    let s = Scratch::new("values");
+    for arg in ["101%", "20", "max", "config", "-1%", "+5%", "--reserve=4G"] {
+        let (code, out, err) = s.coreslot(&["memory", arg]);
+        assert_eq!((code, out.as_str()), (64, ""), "{arg}: {err}");
+        assert!(!s.state().exists(), "{arg}");
+    }
 }
 
-/// An extra above anything a machine has leaves no room: B waits while A runs and starts by the
-/// idle rule once A ends, and `status` prints the setting.
-#[test]
-fn reserve_above_machine_waits_idle_starts() {
-    let s = Scratch::new("above");
-    let a = s.job("A");
-    until("A's command", || s.started("A"));
-    s.memory(&["--reserve", "999999G"]);
-    let b = s.job("B");
-    until("B's ticket", || s.waiting());
-    std::thread::sleep(Duration::from_secs(1));
-    assert!(!s.started("B"), "{}", b.stderr());
-    assert_eq!(a.finish(), 0);
-    until("B's command", || s.started("B"));
-    let (code, out, _) = s.coreslot(&["status"]);
-    let line = "\nmemory: max (set by hand): 0 MiB + 999999 GiB + 1 GiB margin kept free\n";
-    assert_eq!(code, 0, "{out}");
-    assert!(out.contains(line), "{out}");
-    assert_eq!(b.finish(), 0);
-}
-
-/// `coreslot memory` alone prints the setting in force and where it comes from.
-#[test]
-fn memory_print_says_the_source() {
-    let s = Scratch::new("print");
-    s.memory(&["medium"]);
-    let (code, out, _) = s.coreslot(&["memory"]);
-    assert_eq!(code, 0);
-    let head = "coreslot: memory medium (set by hand): keeps 10 % of ";
-    assert!(
-        out.starts_with(head) && out.contains("and the 1 GiB margin"),
-        "{out}"
-    );
-}
-
-/// With no state directory, `coreslot memory` prints the configuration's setting and creates
-/// nothing; a setting form creates the directory, as a run does, and writes the level.
+/// With no state directory, `coreslot memory` prints the reserve and what everything outside
+/// coreslot uses, and creates nothing; a setting creates the directory, as a run does, and writes
+/// the percent, which the print then shows.
 #[test]
 fn memory_print_needs_no_state_dir() {
     let s = Scratch::new("fresh");
     let (code, out, err) = s.coreslot(&["memory"]);
-    let head = "coreslot: memory max (from the configuration): keeps 0 % of ";
+    let (head, outside) = (
+        "coreslot: memory reserve 0 % of ",
+        " (0 MiB) kept free; everything outside coreslot uses ",
+    );
     assert_eq!((code, err.as_str()), (0, ""), "{out}");
-    assert!(out.starts_with(head), "{out}");
+    assert!(out.starts_with(head) && out.contains(outside), "{out}");
     assert!(!s.state().exists());
-    s.memory(&["light"]);
+    s.memory(&["20%"]);
     let settings = std::fs::read_to_string(s.state().join("settings")).unwrap();
-    assert!(settings.contains(r#""level":"light""#), "{settings}");
+    assert!(settings.contains(r#""reserve_pct":20"#), "{settings}");
+    let (_, out, _) = s.coreslot(&["memory"]);
+    assert!(
+        out.starts_with("coreslot: memory reserve 20 % of "),
+        "{out}"
+    );
 }

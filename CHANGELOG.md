@@ -8,6 +8,23 @@ current and the CLI surface.
 
 ## Unreleased
 
+One reserve percent. By default coreslot may use all of the machine's memory, since measurements run on the
+default and a reserve would only lower them; `coreslot memory <N>%` keeps a share free for your own work.
+
+### Changed
+
+- `coreslot memory <N>%` sets the share of this machine's memory admission keeps free, 0 % to 100 %, default 0;
+  `coreslot memory` prints it and what everything outside coreslot uses. `status --json` carries
+  `mem.reserve_pct`, `mem.outside_mib` and `mem.outside_pct`.
+- With no coreslot job running, the head now waits until the reserve is free instead of starting at once.
+- The watchdog's shortage reads a fixed stop floor of 1 GiB of headroom, never the reserve.
+
+### Removed
+
+- The memory levels, the extra reserve, the 1 GiB admission margin, `coreslot memory config` and `--reserve`, and
+  the `settings` object of `status --json`. `[memory]` in `config.toml` is no longer read, and a level or reserve
+  set with 0.16 reads as a reserve of 0.
+
 ## v0.16.1 (2026-12-09)
 
 ### Fixed

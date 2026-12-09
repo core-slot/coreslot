@@ -88,7 +88,8 @@ impl Run {
 fn past_over(err: &str) -> &str {
     let (over, rest) = err.split_once('\n').unwrap();
     let starts = "coreslot: needs 999999 GiB, more than the ";
-    let ends = " the machine has above its reserve; starts only when no other coreslot job runs";
+    let ends = " the machine has above its reserve; starts only when no other coreslot job runs \
+                and the reserve is free";
     assert!(over.starts_with(starts) && over.ends_with(ends), "{err}");
     rest
 }

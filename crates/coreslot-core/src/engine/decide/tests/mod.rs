@@ -11,7 +11,7 @@ mod start;
 
 use super::*;
 use crate::config::Mode;
-use crate::engine::report::{MemView, SectionInfo, SettingsView, WatchView, hold_view};
+use crate::engine::report::{MemView, SectionInfo, WatchView, hold_view};
 use crate::engine::reserve::room;
 use crate::engine::reserve::tests::TOTAL;
 use crate::spec::{Label, Mib, Pid};
@@ -75,11 +75,12 @@ pub(crate) fn snap(
     let mem = MemView {
         reserved: Mib(0),
         reserve: RESERVE,
+        reserve_pct: 0,
         total: TOTAL,
         headroom,
         room: headroom.map(|hr| room(hr, RESERVE, &live, NOW, TOTAL)),
         real_room: headroom.map(|hr| room_of(hr, RESERVE, std::iter::empty())),
-        settings: SettingsView::of(&crate::config::Config::default(), TOTAL),
+        outside: None,
     };
     Snapshot {
         format: FormatState::Ours,
