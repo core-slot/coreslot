@@ -678,6 +678,16 @@ fn kill_group_ends_a_group_whose_leader_has_exited() {
     assert!(!kill_group(pgid, libc::SIGKILL).unwrap());
 }
 
+/// The caller's own group is refused, and nothing is sent to it. Mutation: drop the refusal, and
+/// SIGCONT, which stops nothing, reaches the group: true.
+#[test]
+fn kill_group_refuses_the_callers_group() {
+    // SAFETY: getpgrp takes nothing and cannot fail.
+    let own = unsafe { libc::getpgrp() };
+    let err = kill_group(own, libc::SIGCONT).unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+}
+
 /// A child spawned in a session of its own leads it, and its group. Mutation: start it as
 /// `Group::Own`, and its session is the caller's.
 #[test]
