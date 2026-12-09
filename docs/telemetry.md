@@ -46,8 +46,8 @@ The boot clocks compare only within one boot.
 ## What a reader may conclude
 
 - A budgeted line in the run log with no `enqueue` was not recorded.
-- An `enqueue` with no terminal line (`ended`, `refused`, `cancelled`, `interrupted`, `not_started`
-  or `timeout` without a run after it) was killed or lost.
+- An `enqueue` with no terminal line (`ended`, `refused`, `cancelled`, `interrupted`, `not_started`,
+  `sent` or `timeout` without a run after it) was killed or lost.
 - `lost` is carried by the next line of the same process, and dies with it.
 - A run reads FORMAT before each line and writes nothing more once it has found one it cannot read,
   or after a failed release, and a fail-open run with no published hold writes nothing.
@@ -182,6 +182,7 @@ fails writes none of them.
 | `cancelled` | | `coreslot cancel` ended the wait |
 | `refused` | `reason`, `no_wait` or `strict` | `--no-wait` was not admitted at once, or `--strict` met a state error; not written when FORMAT is what could not be read |
 | `timeout` | `on_timeout`, as on `enqueue` | `--timeout` ran out; a restart's wait never runs outside the budget, whatever this says |
+| `sent` | `host`, the machine's name in `[pool.hosts]` | another machine of the pool took the run ([`PROTOCOL.md` section 25](../PROTOCOL.md#25-the-pool)); the command runs there, and this machine writes no `ended` for it. When that machine does not take it after all, the run waits here again from a new `enqueue` of the same attempt |
 
 ### `ended`
 
