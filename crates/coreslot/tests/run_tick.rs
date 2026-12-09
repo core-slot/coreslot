@@ -1,9 +1,10 @@
 //! A run's tick and watchdog through the built binary on a temporary state directory, with the
 //! machine readings stepped through the readings hook: a floor round stops the newest victim and
-//! nothing else, observe mode and a do-not-stop mark stop nothing, a failed listing is written as
-//! the holder writes it, a panic in the sample leaves the command its status, a learned run
-//! follows its use and a kept run says so. Every command ends by itself within 30 s, every run is
-//! killed when its test lets go of it, and the tests signal only the runs they started.
+//! nothing else, and spares no running hold for an oldest run that is starved, observe mode and a
+//! do-not-stop mark stop nothing, a failed listing is written as the holder writes it, a panic in
+//! the sample leaves the command its status, a learned run follows its use and a kept run says so.
+//! Every command ends by itself within 30 s, every run is killed when its test lets go of it, and
+//! the tests signal only the runs they started.
 #![cfg(feature = "testhooks")]
 
 #[path = "support/run.rs"]
@@ -142,6 +143,49 @@ fn a_floor_round_stops_the_newest_victim() {
         err.contains("was stopped for memory (swap room under the floor, at "),
         "{err}"
     );
+}
+
+/// A, the oldest, is held at the start of its own tick until its sample is over 6 s old, so it is
+/// live but no running hold, while B, a victim, ticks on: the first floor round lists B, then
+/// every run ends. Mutation: take the oldest from the running holds again, and the round spares B,
+/// the oldest running hold, and lists nothing.
+#[test]
+fn a_floor_round_spares_no_running_hold_for_a_starved_oldest() {
+    const POINT: &str = "tick.before-write";
+    let s = Scratch::new("starved");
+    s.readings(CALM);
+    let pause = [("CORESLOT_TESTHOOK_PAUSE", POINT)];
+    let a = s.start("A", &["--restart=no"], WAIT, &pause);
+    let pid = a.child.borrow().id();
+    let point = |end: &str| s.0.join(format!("hooks/{pid}.{POINT}.{end}"));
+    let held = || point("reached").exists() && !point("go").exists();
+    until("A's first tick", held);
+    std::fs::write(point("go"), "").unwrap();
+    let a_hold = s.ticked("A");
+    until("A held at its second tick", held);
+    let b = s.start("B", &["--restart=yes", "--no-wait"], WAIT, &[]);
+    let b_hold = s.ticked("B");
+    until("A live and not running", || {
+        let w = s.store().read_watch();
+        w.live.contains(&a_hold) && !w.holds.iter().any(|h| h.name == a_hold)
+    });
+    s.readings(FLOOR);
+    let mut stop = Vec::new();
+    until("a round", || {
+        let d = s.store().read_watch().detector;
+        stop = d.stop;
+        d.last_round_ns.is_some()
+    });
+    assert_eq!(stop, [b_hold.format().unwrap()], "{}", b.stderr());
+    assert_eq!(b.exited(BOUND), Some(75), "{}", b.stderr());
+    std::fs::write(&a.release, "").unwrap();
+    until("A's end", || {
+        if held() {
+            std::fs::write(point("go"), "").unwrap();
+        }
+        a.exited(Duration::ZERO).is_some()
+    });
+    assert_eq!(a.exited(Duration::ZERO), Some(0), "{}", a.stderr());
 }
 
 /// The rows that stop nothing: `--restart=no` and a do-not-stop mark, which the round does not

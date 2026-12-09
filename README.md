@@ -410,8 +410,9 @@ memory work, beyond what that label normally spends, while the kernel is paging:
 
 A stopped command is killed with `SIGKILL` and queued again at its first arrival, so it keeps its
 place; after the third stop it gives up and prints `coreslot: gave up after 3 memory stops`. Never
-stopped: the oldest running command, a `--restart=no` run, a label with `no_restart = true`, a run
-marked `no-stop`, container work, and anything coreslot did not start. A process that left the
+stopped: the oldest command still running unless an older one is starved, which is spared instead
+(a run outside the budget never counts as the oldest), a `--restart=no` run, a label with
+`no_restart = true`, a run marked `no-stop`, container work, and anything coreslot did not start. A process that left the
 command's process group (`setsid`, a build daemon) survives a stop. A command is judged only after
 a run of its label has completed and measured its normal; until then only the floor can stop it.
 `[watch] mode = "observe"` does everything but the kill. The thresholds are fixed

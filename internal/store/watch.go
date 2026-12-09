@@ -75,7 +75,7 @@ func (sec *Section) Tick(now int64, read func() (watch.Sample, error), c watch.C
 		if ok, why := roundOver(d, cur, c); !ok {
 			note.noRound = why
 		} else {
-			round, d.Kept = watch.StopList(cur.Jobs, lvl == watch.Floor, cur.ShortMiB, d.Kept, cur.Host.WallNS)
+			round, d.Kept = watch.StopList(cur.Jobs, cur.Oldest, lvl == watch.Floor, cur.ShortMiB, d.Kept, cur.Host.WallNS)
 			d.Stop, d.LastRoundNS, d.Observed, d.RoundFloor = round, cur.Host.WallNS, c.Observe, lvl == watch.Floor
 			note.started = true
 			if len(round) == 0 {
