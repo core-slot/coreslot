@@ -122,6 +122,7 @@ pub(crate) mod tests {
             trimmed: false,
             target: None,
             forced: false,
+            pool_from: None,
         };
         f(&mut b);
         LiveHold {

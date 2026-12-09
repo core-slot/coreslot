@@ -14,7 +14,7 @@ use crate::config::Paths;
 use crate::errors::{Op, StateError};
 use crate::hooks;
 use crate::memsample;
-use crate::spec::Mib;
+use crate::spec::{Mib, PoolName};
 
 /// What the watchdog defends: a stop round frees what the headroom lacks of it. Not calibrated: a
 /// round value, and not the reserve, so a reserve of 0 never stops the rounds.
@@ -232,6 +232,56 @@ fn parse(data: &[u8]) -> Result<Config, String> {
     let enabled = telemetry.and_then(|t| t.get("enabled"));
     c.telemetry = enabled.and_then(toml::Value::as_bool).unwrap_or(false);
     Ok(c)
+}
+
+/// `[pool]`: this machine's name in the pool and the hosts a run may be offered to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Pool {
+    pub name: PoolName,
+    /// Each host's name and what ssh is given, in name order: a tie between hosts goes by name.
+    pub hosts: Vec<(PoolName, PoolName)>,
+}
+
+/// What a name or a host in `[pool]` must be.
+const POOL_NAME: &str = "want a-z, 0-9, '.' and '-', starting with a letter or digit, at most 63";
+
+/// `[pool]` of the configuration, read leniently and only by a run that may be offered: `None`
+/// without one, else the pool or why it is invalid, which that run says once before it stays
+/// here. It is never a state error, so that a typo cannot make every run fail.
+pub fn pool(paths: &Paths) -> Result<Option<Pool>, String> {
+    let data = if paths.config_in_state_dir() {
+        read_entry(&paths.state_dir, &paths.config_file).map_err(|e| e.text())?
+    } else {
+        read_followed(&paths.config_file)?
+    };
+    let Some(data) = data else { return Ok(None) };
+    let text = std::str::from_utf8(&data).map_err(|_| "not UTF-8 text".to_owned())?;
+    let raw: toml::Table = text.parse().map_err(|e: toml::de::Error| e.to_string())?;
+    let Some(pool) = table(&raw, "pool")? else {
+        return Ok(None);
+    };
+    let name = match pool.get("name") {
+        Some(v) => v.as_str().and_then(PoolName::new),
+        None => coreslot_sys::host::hostname().and_then(|h| default_name(&h)),
+    };
+    let name = name.ok_or_else(|| format!("name: {POOL_NAME}"))?;
+    let hosts = match pool.get("hosts") {
+        None => Vec::new(),
+        Some(toml::Value::Table(t)) => t.iter().collect(),
+        Some(_) => return Err("[pool.hosts] is not a table".into()),
+    };
+    let host = |(k, v): (&String, &toml::Value)| {
+        let pair = PoolName::new(k).zip(v.as_str().and_then(PoolName::new));
+        pair.ok_or_else(|| format!("host {k:?} = {v}: {POOL_NAME}"))
+    };
+    let mut hosts = hosts.into_iter().map(host).collect::<Result<Vec<_>, _>>()?;
+    hosts.sort_by(|a, b| a.0.as_str().cmp(b.0.as_str()));
+    Ok(Some(Pool { name, hosts }))
+}
+
+/// The host name up to its first dot, made a pool name; `None` when nothing is left.
+fn default_name(host: &str) -> Option<PoolName> {
+    PoolName::lossy(host.split('.').next().unwrap_or_default(), 63)
 }
 
 /// The table `name` of `raw`, which must be a table when present.
@@ -510,6 +560,55 @@ mod tests {
                 ..Config::default()
             };
             assert_eq!(c.kept(total), Mib(want), "{pct} %");
+        }
+    }
+
+    /// `[pool]` reads leniently: nothing without it; its name and its hosts in name order; a
+    /// table that is none, a host that is no name and a bad name each an error string, while the
+    /// configuration still reads. Mutation: skipping the hosts' value check reddens `alpha = 1`.
+    #[test]
+    fn pool_config_is_lenient() {
+        let read_pool = |body: &str| pool(&at(&write_config(body.as_bytes()).1, false));
+        assert_eq!(read_pool(""), Ok(None));
+        assert_eq!(read_pool("[memory]\nlevel = \"max\"\n"), Ok(None));
+        let body = "[pool]\nname = \"examplemac\"\n[pool.hosts]\nbeta = \"beta.local\"\nalpha = \"alpha\"\n";
+        let got = read_pool(body).unwrap().unwrap();
+        let hosts: Vec<_> = got
+            .hosts
+            .iter()
+            .map(|(n, h)| (n.as_str(), h.as_str()))
+            .collect();
+        assert_eq!(got.name.as_str(), "examplemac");
+        assert_eq!(hosts, [("alpha", "alpha"), ("beta", "beta.local")]);
+        for body in [
+            "pool = 1",
+            "[pool]\nhosts = 1",
+            "[pool]\nname = \"examplemac\"\n[pool.hosts]\nalpha = 1",
+            "[pool]\nname = \"Example Mac\"",
+            "[pool]\nname = \"examplemac\"\n[pool.hosts]\n\"-x\" = \"alpha\"",
+            "[pool]\nname = \"examplemac\"\n[pool.hosts]\nalpha = \"-oProxyCommand=x\"",
+        ] {
+            assert!(read_pool(body).is_err(), "{body}");
+            assert!(load(body).is_ok(), "{body}");
+        }
+    }
+
+    /// The default name is the host name up to its first dot, lower-case, every other character
+    /// `-`, leading `-` dropped, at most 63 bytes; none when nothing is left. Mutation: keeping
+    /// the domain reddens the first row.
+    #[test]
+    fn the_default_name_is_the_short_host_name() {
+        let long = "a".repeat(70);
+        let rows = [
+            ("Example_Mac.local", Some("example-mac")),
+            ("examplemac", Some("examplemac")),
+            (long.as_str(), Some(&long[..63])),
+            ("-lead.local", Some("lead")),
+            ("-.local", None),
+        ];
+        for (host, want) in rows {
+            let got = default_name(host);
+            assert_eq!(got.as_ref().map(PoolName::as_str), want, "{host}");
         }
     }
 

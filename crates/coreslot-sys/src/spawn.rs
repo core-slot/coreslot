@@ -4,14 +4,18 @@
 
 use std::collections::HashSet;
 use std::ffi::{CString, OsStr, OsString, c_char};
-use std::io::{self, Read};
-use std::os::fd::{AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
+use std::fs::File;
+use std::io::{self, PipeReader, Read};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::ptr;
 use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
 
+use rustix::event::{PollFd, PollFlags};
+use rustix::io::Errno;
 use rustix::process::{Pid, Signal};
 
 /// The process group a child starts in.
@@ -21,6 +25,9 @@ pub enum Group {
     Own,
     /// The caller's group.
     Callers,
+    /// A session of its own, which it leads, and so a group of its own outside the caller's
+    /// terminal session.
+    Session,
 }
 
 /// How a program named without a slash is found; a name with a slash is used as given.
@@ -87,18 +94,24 @@ pub fn shield_inherited_hold() -> Option<OwnedFd> {
     if std::env::var_os("CORESLOT_HOLD").is_none_or(|v| v.is_empty()) {
         return None;
     }
+    take_inherited(HOLD_FD)
+}
+
+/// Makes the inherited descriptor `fd` close-on-exec and returns it; none when it is not open or
+/// already close-on-exec, which was not inherited and is not taken.
+pub fn take_inherited(fd: RawFd) -> Option<OwnedFd> {
     // SAFETY: F_GETFD on a plain number only reads its flags, or fails when it is not open.
-    let flags = unsafe { libc::fcntl(HOLD_FD, libc::F_GETFD) };
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
     if flags < 0 || flags & libc::FD_CLOEXEC != 0 {
         return None;
     }
     // SAFETY: F_SETFD sets the flags of the open descriptor read above.
-    if unsafe { libc::fcntl(HOLD_FD, libc::F_SETFD, flags | libc::FD_CLOEXEC) } < 0 {
+    if unsafe { libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC) } < 0 {
         return None;
     }
-    // SAFETY: 3 is open and was not close-on-exec, so it came through exec and nothing in this
+    // SAFETY: `fd` is open and was not close-on-exec, so it came through exec and nothing in this
     // process owns it.
-    Some(unsafe { OwnedFd::from_raw_fd(HOLD_FD) })
+    Some(unsafe { OwnedFd::from_raw_fd(fd) })
 }
 
 /// Whether standard input is a terminal whose foreground group is this process's group: the
@@ -190,7 +203,7 @@ struct Plan<'a> {
     report: RawFd,
     /// The highest descriptor to close from 3, with `close_others`.
     sweep_to: Option<RawFd>,
-    own_group: bool,
+    group: Group,
     sigpipe: libc::sigaction,
     mask: &'a libc::sigset_t,
 }
@@ -242,7 +255,7 @@ impl Child {
             moves: &moves,
             report: report.as_raw_fd(),
             sweep_to: spec.close_others.then(highest_open_fd),
-            own_group: spec.group == Group::Own,
+            group: spec.group,
             sigpipe,
             mask: inherited.mask.as_raw(),
         };
@@ -276,7 +289,7 @@ impl Child {
         }
         Ok(Child {
             pid,
-            own_group: spec.group == Group::Own,
+            own_group: spec.group != Group::Callers,
             #[cfg(target_os = "linux")]
             pidfd: rustix::process::pidfd_open(pid, rustix::process::PidfdFlags::empty()).ok(),
             reap: Mutex::new(Reap::Running),
@@ -358,6 +371,177 @@ impl Child {
     }
 }
 
+/// Sends `sig` to the process group `pgid`, which may outlive its leader: false when no process
+/// is left in it. A number below 2 is refused, since 0 and 1 would signal far more than a group,
+/// and so is the caller's own group, which a wrong number read back would end with the caller.
+pub fn kill_group(pgid: i32, sig: i32) -> io::Result<bool> {
+    let sig = Signal::from_named_raw(sig).ok_or(io::ErrorKind::InvalidInput)?;
+    let own = rustix::process::getpgrp().as_raw_nonzero().get();
+    let pgid = (pgid >= 2 && pgid != own)
+        .then(|| Pid::from_raw(pgid))
+        .flatten();
+    match rustix::process::kill_process_group(pgid.ok_or(io::ErrorKind::InvalidInput)?, sig) {
+        Err(Errno::SRCH) => Ok(false),
+        sent => Ok(sent.map(|()| true)?),
+    }
+}
+
+/// Makes a read or write of `fd` return at once instead of waiting, or, not `on`, wait again.
+pub fn set_nonblocking(fd: BorrowedFd<'_>, on: bool) -> io::Result<()> {
+    Ok(rustix::io::ioctl_fionbio(fd, on)?)
+}
+
+/// What a captured program reads.
+pub enum Input<'a> {
+    Null,
+    Bytes(&'a [u8]),
+    Fd(BorrowedFd<'a>),
+}
+
+/// Where a captured program's stdout goes.
+pub enum Output<'a> {
+    Captured,
+    Fd(BorrowedFd<'a>),
+}
+
+/// A captured program's end; `stdout` is empty for `Output::Fd`.
+pub struct Captured {
+    pub exit: Exit,
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+}
+
+/// How often the exit of a program that has closed its output is looked for.
+const REAP_POLL: Duration = Duration::from_millis(2);
+
+/// Runs `program` to its end in the working directory, in a group of its own, with only 0 to 2
+/// open and found under `Search::NoRelativeEntries`. Its stderr keeps its first `cap` bytes, the
+/// rest read and dropped; a captured stdout past `cap` (`FileTooLarge`) or the deadline
+/// (`TimedOut`) kills the program's group.
+pub fn capture(
+    program: &OsStr,
+    args: &[OsString],
+    env: &[(OsString, OsString)],
+    input: Input<'_>,
+    output: Output<'_>,
+    deadline: Duration,
+    cap: usize,
+) -> io::Result<Captured> {
+    let end = Instant::now().checked_add(deadline);
+    let null = File::options().read(true).write(true).open("/dev/null")?;
+    let ((in_r, in_w), (out_r, out_w), (err_r, err_w)) = (io::pipe()?, io::pipe()?, io::pipe()?);
+    let (stdin, mut pending) = match input {
+        Input::Null => (null.as_fd(), &[][..]),
+        Input::Bytes(bytes) => (in_r.as_fd(), bytes),
+        Input::Fd(fd) => (fd, &[][..]),
+    };
+    let stdout = match output {
+        Output::Captured => out_w.as_fd(),
+        Output::Fd(fd) => fd,
+    };
+    let child = Child::spawn(&SpawnSpec {
+        program,
+        args,
+        env,
+        pass: &[(0, stdin), (1, stdout), (2, err_w.as_fd())],
+        group: Group::Own,
+        close_others: true,
+        search: Search::NoRelativeEntries,
+    });
+    drop((in_r, out_w, err_w, null));
+    let child = child.map_err(|e| match e {
+        SpawnError::Other(e) => e,
+        SpawnError::NotExecutable => io::ErrorKind::PermissionDenied.into(),
+        SpawnError::NotFound | SpawnError::RelativePathEntry => io::ErrorKind::NotFound.into(),
+    })?;
+    // Not blocking, so that a program that stops reading cannot stop this loop.
+    for end in [in_w.as_fd(), out_r.as_fd(), err_r.as_fd()] {
+        rustix::io::ioctl_fionbio(end, true)?;
+    }
+    let mut writer = (!pending.is_empty()).then_some(in_w);
+    let (mut out, mut err) = (Some(out_r), Some(err_r));
+    let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
+    let failed = loop {
+        let left = end.map(|end| end.saturating_duration_since(Instant::now()));
+        if stdout.len() > cap {
+            break Some(io::ErrorKind::FileTooLarge);
+        }
+        if left.is_some_and(|left| left.is_zero()) {
+            break Some(io::ErrorKind::TimedOut);
+        }
+        let ends = [
+            (writer.as_ref().map(AsFd::as_fd), PollFlags::OUT),
+            (out.as_ref().map(AsFd::as_fd), PollFlags::IN),
+            (err.as_ref().map(AsFd::as_fd), PollFlags::IN),
+        ];
+        let ends = ends
+            .into_iter()
+            .filter_map(|(fd, on)| Some(PollFd::from_borrowed_fd(fd?, on)));
+        let mut polled: Vec<PollFd<'_>> = ends.collect();
+        if polled.is_empty() {
+            if child.try_reap()?.is_some() {
+                break None;
+            }
+            std::thread::sleep(left.map_or(REAP_POLL, |left| left.min(REAP_POLL)));
+            continue;
+        }
+        let timeout = left.map(rustix::time::Timespec::try_from).transpose();
+        let timeout = timeout.map_err(|_| io::ErrorKind::InvalidInput)?;
+        match rustix::event::poll(&mut polled, timeout.as_ref()) {
+            Err(Errno::INTR) => continue,
+            polled => polled?,
+        };
+        if let Some(fd) = &writer {
+            match rustix::io::write(fd, pending) {
+                Ok(n) => pending = pending.get(n..).unwrap_or_default(),
+                Err(Errno::AGAIN | Errno::INTR) => {}
+                // The program stopped reading: what it did not read is its own business.
+                Err(_) => pending = &[],
+            }
+            if pending.is_empty() {
+                writer = None;
+            }
+        }
+        read_some(&mut out, &mut stdout, cap.saturating_add(1));
+        read_some(&mut err, &mut stderr, cap);
+    };
+    if let Some(kind) = failed {
+        let _ = child.signal_group(libc::SIGKILL);
+        while child.try_reap()?.is_none() {
+            std::thread::sleep(REAP_POLL);
+        }
+        return Err(kind.into());
+    }
+    let exit = child.try_reap()?.ok_or(io::ErrorKind::Other)?.0;
+    Ok(Captured {
+        exit,
+        stdout,
+        stderr,
+    })
+}
+
+/// One read of a stream that does not block, kept up to `keep` bytes in all; end of file or a
+/// failure closes it.
+fn read_some(stream: &mut Option<PipeReader>, into: &mut Vec<u8>, keep: usize) {
+    let mut buf = [0u8; 16 << 10];
+    let Some(reader) = stream.as_mut() else {
+        return;
+    };
+    match reader.read(&mut buf) {
+        Ok(0) => *stream = None,
+        Ok(n) => {
+            let room = keep.saturating_sub(into.len());
+            into.extend(buf.get(..n).unwrap_or_default().iter().take(room));
+        }
+        Err(e)
+            if matches!(
+                e.kind(),
+                io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock
+            ) => {}
+        Err(_) => *stream = None,
+    }
+}
+
 /// The child's side of `spawn`, from the fork to `execve`: async-signal-safe calls only.
 fn in_child(plan: &Plan<'_>) -> ! {
     for &(copy, target) in plan.moves {
@@ -376,8 +560,14 @@ fn in_child(plan: &Plan<'_>) -> ! {
             }
         }
     }
-    // SAFETY: setpgid on the calling process, with plain numbers.
-    if plan.own_group && unsafe { libc::setpgid(0, 0) } != 0 {
+    let grouped = match plan.group {
+        // SAFETY: setpgid on the calling process, with plain numbers.
+        Group::Own => unsafe { libc::setpgid(0, 0) },
+        // SAFETY: setsid on the calling process, which leads no group after the fork.
+        Group::Session => unsafe { libc::setsid() },
+        Group::Callers => 0,
+    };
+    if grouped < 0 {
         fail(plan.report, SETUP);
     }
     // SAFETY: a valid action built before the fork; a null old action is allowed.
@@ -439,7 +629,9 @@ fn last_of_each(env: &[(OsString, OsString)]) -> Vec<(&OsStr, &OsStr)> {
     out
 }
 
-fn resolve(program: &OsStr, search: Search) -> Result<PathBuf, SpawnError> {
+/// The program a spawn of `program` would run, found as `search` says; a name with a slash is
+/// returned as given, unchecked.
+pub fn resolve(program: &OsStr, search: Search) -> Result<PathBuf, SpawnError> {
     if program.as_bytes().contains(&b'/') {
         return Ok(PathBuf::from(program));
     }
@@ -473,7 +665,7 @@ fn resolve(program: &OsStr, search: Search) -> Result<PathBuf, SpawnError> {
 }
 
 /// Whether `path` is a file, not a directory, with an execute bit set, as Go's `os/exec` checks.
-fn is_executable(path: &Path) -> bool {
+pub fn is_executable(path: &Path) -> bool {
     std::fs::metadata(path).is_ok_and(|m| !m.is_dir() && m.permissions().mode() & 0o111 != 0)
 }
 

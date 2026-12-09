@@ -25,8 +25,8 @@ failed with it, all Vue runs, against 45 without it ([Measured](#measured)).
 
 The optional macOS menu bar app, [coreslot-menubar](https://github.com/core-slot/coreslot-menubar),
 shows what runs, what waits and why; coreslot itself is the command line below.
-On several machines each runs its own coreslot; send a command to one over `ssh`, and the app
-shows each of them ([Several machines](#several-machines)).
+On several machines each runs its own coreslot, and a pool lets a waiting run go to whichever
+starts it first; the app shows each of them ([Several machines](#several-machines)).
 
 ```sh
 brew install core-slot/tap/coreslot
@@ -317,7 +317,8 @@ repositories with the same directory name share their automatic labels too.
 ### Exit status
 
 A run exits with its command's own status. Otherwise 75 means refused (`--no-wait`, a timeout,
-cancellation, `--strict`, giving up after 3 stops), 64 a usage error, 130 `Ctrl-C` while waiting,
+cancellation, `--strict`, giving up after 3 stops), 69 a run lost with the machine it was sent to
+([Several machines](#several-machines)), 64 a usage error, 130 `Ctrl-C` while waiting,
 126 / 127 a command that is not executable / not found, and 70 an internal error. `status` exits 3
 while runs fail open, and `doctor` 1 when it finds a problem
 ([`PROTOCOL.md` section 19](PROTOCOL.md#19-exit-status)).
@@ -328,43 +329,72 @@ exports `CORESLOT_UNBUDGETED`. `--strict` refuses instead. `coreslot doctor` nam
 
 ## Several machines
 
-coreslot has no network code: each machine runs its own coreslot, with its own queue and budget.
-To send a heavy command to another machine, run it there over `ssh`, with `coreslot run` in front
-of it on the far side:
+Each machine runs its own coreslot, with its own queue and budget. A **pool** joins their queues
+without a server: a run that waits on one machine also waits in the queue of each other machine it
+may go to, at the place its own arrival gives it, and the first machine that admits it runs it
+when that beats waiting here. coreslot runs `ssh` for this; nothing listens on a port.
+
+**Opt in** on the machine that starts the runs: name the others in `config.toml` and let a label go
+in `needs.toml`. `coreslot run --where auto` lets one run go without an entry, and `--where local`
+keeps one here.
+
+```toml
+# config.toml
+[pool]
+name = "examplemac"            # this machine; default its short host name
+[pool.hosts]
+alpha = "alpha"                # a name, and what ssh is given: a lower-case host or Host alias
+beta = "beta.local"
+
+# needs.toml
+[needs."npm test@proj"]
+where = "anywhere"             # or ["alpha"]; "local", the default, never sends
+needs = ["node"]               # programs the other machine must have
+prepare = "npm ci"             # run there first when prepare_key's files change
+prepare_key = ["package-lock.json"]
+```
+
+Each other machine needs coreslot, `git` and key login without a prompt. `needs` are looked up on
+its **login** `PATH` (`$SHELL -l`), so a `node` that nvm sets up in `~/.zshrc` must be set up in
+`~/.zprofile` (or `~/.profile`) there. A run is offered only from the first 8 places of its queue,
+from a git work tree with a commit (not shallow, no submodules or LFS), and never with `--no-wait`,
+after a memory stop, or for a command named `docker`, `docker-compose` or `podman`.
+
+**What travels:** the repository's objects, the whole history at its first send and only what
+changed after; the working tree as it is, committed or not, as a commit on `HEAD`; the command
+line, its label, `--mem`, what is left of `--timeout`, `needs` and `prepare`. **What does not:**
+ignored files, untracked secret-looking files (`.env*`, `.npmrc`, `.netrc`, `*.pem`, `*.key`,
+`id_*`, `*.p12`), which it names (`coreslot: left on this machine: .env.local`), and the
+environment: the command runs with the other machine's login environment, in a workspace of its own
+there. Ignored files the command makes there, a `node_modules`, stay in that workspace for the next
+run. A secret once committed travels with the history.
+
+A sent run says `coreslot: sent to alpha (waited 2m00s here)`, then passes on the command's output
+and exit status. A pack over 50 MB adds its size to that line, since an unignored build directory
+travels too. `status` lists it here as `sent: npm test@proj to alpha (12s)`, and there as a job
+`from examplemac`. If the other machine cannot take it, or the send fails before its last byte, the
+run goes back into this queue at its place. After that, a lost machine or session, a crash of
+coreslot there, or a failed `prepare` ends it with **69** and a line that says which; it is never
+run twice. A `coreslot run` here that is stopped, asleep, or blocked for 30 s because its caller
+stopped reading its output loses its command there the same way. Each machine keeps the
+repositories sent to it and their workspaces under `pool/` in its state directory, and removes a
+workspace unused for 7 days and a repository unused for 30.
+
+**By hand.** A label not opted in can run on another host over `ssh`, with `coreslot run` in front
+of it there. A non-interactive `ssh` shell has only the system directories on its `PATH`, so add
+the places [Install](#install) uses, or call coreslot by its full path:
 
 ```sh
 ssh build-host 'export PATH="$PATH:/opt/homebrew/bin:/usr/local/bin:$HOME/.cargo/bin"
   cd ~/src/myproj && coreslot run --restart=yes --strict -- make test'
 ```
 
-The command runs in the host's checkout, so it finds its files and its label is `make test@myproj`.
-It waits in `build-host`'s queue until that machine has the memory for it, and runs under its
-watchdog. Its need is learned from earlier runs of its label on that host, or given with `--mem`.
-A tool that syncs your checkout to a host over `ssh` and runs a command there works the
-same way: put `coreslot run` in the command it runs on the host.
-
-On the host:
-
-- **coreslot installed** ([Install](#install)); `coreslot doctor`, run over `ssh` with the same
-  `PATH` export, checks it.
-- **Key login without a prompt.**
-- **`PATH`.** A non-interactive `ssh` shell gets only the system directories (on macOS
-  `/usr/bin:/bin:/usr/sbin:/sbin`), none of the places [Install](#install) puts coreslot:
-  `/opt/homebrew/bin` (Homebrew), `/usr/local/bin` (the archive), `~/.cargo/bin` (`cargo install`).
-  Export them in the command, as above, or call coreslot by its full path; otherwise the shell
-  exits 127.
-- **One budget per user.** Everything that logs in as one user shares the host's budget, local
-  sessions included, because the state directory comes from the password database
-  ([`PROTOCOL.md` section 4.1](PROTOCOL.md#41-location)). Another user there has a budget of its
-  own.
-
-From afar, `--strict` refuses (75) instead of running unbudgeted when the host's state directory or
-configuration cannot be used; `--timeout D` bounds the wait and `--no-wait` refuses at once when
-the request does not fit, or fits but would pass tickets already waiting, both with 75, so a caller
-can try another host. The command's own exit status passes through, so a 75 or 127 can also be the
-command's. `coreslot status --json` over `ssh` shows a host's memory, running commands and queue
-([`docs/status-json.md`](docs/status-json.md)); with tickets waiting, free memory does not make a
-new request next, and `status` exits 3 while that host's runs fail open.
+It waits in that host's queue and learns its need there. `--strict` refuses (75) instead of running
+unbudgeted when the host's state cannot be used, and `--timeout D` or `--no-wait` let a caller try
+another host; the command's own status passes through, so a 75 or 127 can also be the command's.
+`coreslot status --json` over `ssh` shows a host's memory, jobs and queue
+([`docs/status-json.md`](docs/status-json.md)). Everything that logs in as one user shares that
+host's budget ([`PROTOCOL.md` section 4.1](PROTOCOL.md#41-location)).
 
 **In the menu bar app.** [coreslot-menubar](https://github.com/core-slot/coreslot-menubar) 0.2.0
 and later lists `ssh` hosts in Settings, Machines. While the popover is open it reads each at most
@@ -372,12 +402,9 @@ every 30 s with `coreslot status --json` over `ssh`, and a click shows that mach
 jobs, queue and watchdog, with the same actions on its jobs: withdraw, reorder, start now, mark
 quiet or no-stop, set a running job's reserve, stop. Since 0.2.1 it also reads what is outside
 coreslot there with `ps`. Each host needs key login and coreslot 0.14 or later, on the
-non-interactive `PATH` or in `/opt/homebrew/bin` or `~/.local/bin`.
-
-**What it is not.** coreslot does not pick a machine for you, and no queue is shared across
-machines: each host decides only for itself. The app never starts a new command on another
-machine; its "start now" starts one already waiting in that host's queue. Nothing about several
-machines was measured.
+non-interactive `PATH` or in `/opt/homebrew/bin` or `~/.local/bin`. The app never starts a new
+command on another machine; its "start now" starts one already waiting in that host's queue.
+Nothing about several machines was measured.
 
 ## How it decides
 
@@ -479,8 +506,9 @@ uses a state directory of another format.
   of the same user can corrupt the state ([SECURITY.md](SECURITY.md)).
 - **Not a daemon, not multi-user.** Nothing runs between commands; one budget per user and host.
   A `coreslot run` inside a container sees the container's own budget.
-- **Nothing leaves the machine.** coreslot sends nothing anywhere and opens no network connection
-  itself; `status --docker` reads the local Docker socket when asked.
+- **Nothing leaves the machine** unless you opt in to a pool, which runs `ssh` to the machines you
+  name ([Several machines](#several-machines)). coreslot opens no network connection itself;
+  `status --docker` reads the local Docker socket when asked.
 
 ## Contributing
 

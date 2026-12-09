@@ -123,6 +123,7 @@ fn ticket(store: &Store, l: &str) -> (String, TicketLock) {
         need: Mib(128),
         created_ns: WallNs(host::wall_ns()),
         restart: false,
+        pool_from: None,
     };
     let (name, lock) = store.publish_ticket(&body, 1).ok().unwrap();
     (name.id.format(), lock)

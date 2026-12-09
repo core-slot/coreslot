@@ -7,10 +7,11 @@ use std::time::Duration;
 use coreslot_core::config::{self, Mode, Paths};
 use coreslot_core::engine::decide::Clock;
 use coreslot_core::engine::report::{
-    HoldView, SectionInfo, Snapshot, TicketView, WatchView, format_pair, format_size, mem_view,
+    HoldView, SectionInfo, SentRun, Snapshot, TicketView, WatchView, format_pair, format_size,
+    mem_view,
 };
 use coreslot_core::memsample::Sampler;
-use coreslot_core::spec::{FORMAT, HoldName, Mib, Untrusted, WallNs};
+use coreslot_core::spec::{FORMAT, HoldName, Mib, PoolName, Untrusted, WallNs};
 use coreslot_core::store::Ignored;
 use coreslot_core::store::degraded::DegradedRecord;
 use coreslot_core::store::format::FormatState;
@@ -128,6 +129,7 @@ pub(crate) fn unread(paths: &Paths, now: Clock) -> Snapshot {
         holds: Vec::new(),
         live: Vec::new(),
         tickets: Vec::new(),
+        sent: Vec::new(),
         cancel_requests: Vec::new(),
         start_requests: Vec::new(),
         degraded: None,
@@ -202,6 +204,11 @@ fn text(v: &View) -> String {
     }
     out.push(heading("queue", "empty", s.tickets.is_empty()));
     out.extend(s.tickets.iter().map(|t| ticket_line(t, now)));
+    out.extend(s.sent.iter().map(|r| {
+        let label = label_text(&Untrusted::new(r.label.as_bytes().to_vec()));
+        let since = duration_text(age(now, WallNs(r.since_ns)));
+        format!("sent: {label} to {} ({since})", escaped(&r.host))
+    }));
     match &v.docker {
         Some(d) => out.push(docker_text(d).trim_end_matches('\n').to_owned()),
         None if cfg!(target_os = "macos") => out.push(
@@ -323,6 +330,11 @@ fn marks_text(quiet: bool, no_stop: bool) -> String {
     quiet.to_owned() + if no_stop { "  do not stop" } else { "" }
 }
 
+/// The home machine of a run offered here, after its label: its grammar leaves nothing to escape.
+fn from_text(from: Option<&PoolName>) -> String {
+    from.map_or_else(String::new, |p| format!("  from {}", p.as_str()))
+}
+
 /// A live hold at `now`, while `next` is the next stop round's first victim.
 fn hold_line(h: &HoldView, next: Option<&HoldName>, now: WallNs) -> String {
     let (reserved, asked) = format_pair(h.reserved, h.asked);
@@ -338,8 +350,9 @@ fn hold_line(h: &HoldView, next: Option<&HoldName>, now: WallNs) -> String {
     }
     let (label, pid, held) = (label_text(&h.label), h.pid.get(), age(now, h.start_ns));
     let footprint = format_size(h.footprint.unwrap_or(Mib(0)));
+    let from = from_text(h.pool_from.as_ref());
     let mut line = format!(
-        "  {label}  pid {pid}  {need}  held {}  footprint {footprint}",
+        "  {label}{from}  pid {pid}  {need}  held {}  footprint {footprint}",
         duration_text(held)
     );
     if let Some(a) = h.arrival_ns {
@@ -374,7 +387,8 @@ fn ticket_line(t: &TicketView, now: WallNs) -> String {
     };
     let (label, pid) = (label_text(&t.label), t.name.id.pid.get());
     let (need, waited) = (format_size(t.need), duration_text(age(now, t.created_ns)));
-    let mut line = format!("  {pos}. {label}  pid {pid}  need mem {need}  waiting {waited}");
+    let from = from_text(t.pool_from.as_ref());
+    let mut line = format!("  {pos}. {label}{from}  pid {pid}  need mem {need}  waiting {waited}");
     if t.position == 0 {
         line += "  dead (withdrawn, or its owner exited)";
     }
@@ -396,7 +410,7 @@ struct Doc<'a> {
     generation: u64,
     reconciled_ns: i64,
     config_error: String,
-    /// No key of the configuration is lenient any more, so there is never a warning.
+    /// Always empty: the one lenient key, `[pool]`, is named by the run that reads it.
     config_warnings: [&'a str; 0],
     degraded: Option<DegradedDoc>,
     section: SectionDoc,
@@ -404,6 +418,7 @@ struct Doc<'a> {
     watch: WatchDoc,
     holds: Vec<HoldDoc>,
     tickets: Vec<TicketDoc>,
+    sent: &'a [SentRun],
     cancel_requests: Vec<String>,
     start_requests: Vec<StartDoc>,
     head: Option<String>,
@@ -462,6 +477,8 @@ struct HoldDoc {
     name: String,
     id: String,
     label: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pool_from: Option<String>,
     pid: i32,
     start_ns: i64,
     held_for_s: f64,
@@ -491,6 +508,8 @@ struct TicketDoc {
     name: String,
     id: String,
     label: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pool_from: Option<String>,
     pid: i32,
     need_mib: u64,
     created_ns: i64,
@@ -629,6 +648,7 @@ fn document(v: &View) -> Doc<'_> {
         watch,
         holds: s.holds.iter().map(|h| hold_doc(h, now)).collect(),
         tickets: s.tickets.iter().map(|t| ticket_doc(t, now)).collect(),
+        sent: &s.sent,
         cancel_requests: s.cancel_requests.iter().map(|id| id.format()).collect(),
         start_requests: starts(s),
         head: waiting_tickets(s).first().map(|id| id.format()),
@@ -648,6 +668,7 @@ fn hold_doc(h: &HoldView, now: WallNs) -> HoldDoc {
         name: h.name.format().unwrap_or_default(),
         id: hold_id(&h.name).map(|id| id.format()).unwrap_or_default(),
         label: lossy(h.label.as_bytes()),
+        pool_from: h.pool_from.as_ref().map(|p| p.as_str().into()),
         pid: h.pid.get(),
         start_ns: h.start_ns.0,
         held_for_s: age(now, h.start_ns).as_secs_f64(),
@@ -675,6 +696,7 @@ fn ticket_doc(t: &TicketView, now: WallNs) -> TicketDoc {
         name: lossy(t.name.format().as_bytes()),
         id: t.name.id.format(),
         label: lossy(t.label.as_bytes()),
+        pool_from: t.pool_from.as_ref().map(|p| p.as_str().into()),
         pid: t.name.id.pid.get(),
         need_mib: t.need.0,
         created_ns: t.created_ns.0,
@@ -733,6 +755,7 @@ mod tests {
             follows: false,
             trimmed: false,
             forced: false,
+            pool_from: None,
             stoppable: false,
             container: false,
             quiet: false,
@@ -825,6 +848,7 @@ DEGRADED: the budget broke\\nbadly (2 fail-open runs since 2001-09-09T01:46:40Z)
             refreshed_ns: 0,
             position: 0,
             restart: false,
+            pool_from: None,
             quiet: false,
             no_stop: false,
             expected_wait: None,

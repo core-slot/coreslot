@@ -19,6 +19,17 @@ use coreslot_sys::spawn::{Child, Exit};
 pub const BIN: &str = env!("CARGO_BIN_EXE_coreslot");
 /// How long a test waits for anything before it fails.
 pub const BOUND: Duration = Duration::from_secs(25);
+/// A restart that needs no calm, and stop rounds with no pause between them.
+const NO_PAUSE: &str = "CalmS 0\nPostKillS 0\nDecomp 0\nSwapIns 0\nHasPSI 0\n";
+
+/// A calm machine with `used` MiB of swap in use, and one with no swap room left whose swap use
+/// grew to `used`.
+pub fn calm(used: u64) -> String {
+    format!("{NO_PAUSE}SwapUsedMiB {used}\nSwapFreeMiB 1048576\nVMVolumeFreeMiB 1048576\n")
+}
+pub fn floor(used: u64) -> String {
+    format!("{NO_PAUSE}SwapUsedMiB {used}\nSwapFreeMiB 0\nVMVolumeFreeMiB 0\nMemAvailableMiB 0\n")
+}
 
 /// A directory of its own for one test, removed when it ends: the state directory is `state`,
 /// the test-hook files are in `hooks`.
@@ -192,10 +203,15 @@ impl Drop for Killed {
 }
 
 /// Polls `cond` every 20 ms until it holds; the test fails after the bound.
-pub fn until(what: &str, mut cond: impl FnMut() -> bool) {
-    let deadline = Instant::now() + BOUND;
+pub fn until(what: &str, cond: impl FnMut() -> bool) {
+    within(BOUND, what, cond);
+}
+
+/// Polls `cond` every 20 ms until it holds; the test fails after `bound`.
+pub fn within(bound: Duration, what: &str, mut cond: impl FnMut() -> bool) {
+    let deadline = Instant::now() + bound;
     while !cond() {
-        assert!(Instant::now() < deadline, "no {what} after {BOUND:?}");
+        assert!(Instant::now() < deadline, "no {what} after {bound:?}");
         std::thread::sleep(Duration::from_millis(20));
     }
 }

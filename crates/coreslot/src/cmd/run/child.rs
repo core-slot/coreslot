@@ -4,6 +4,7 @@
 use std::ffi::{OsStr, OsString};
 use std::io;
 use std::os::fd::BorrowedFd;
+use std::path::Path;
 use std::time::Duration;
 
 use coreslot_core::spec::Untrusted;
@@ -32,6 +33,12 @@ pub struct Launch<'a> {
     pub same_group: bool,
     /// The loop the run waits in, for its grant and then for its command.
     pub events: EventLoop,
+    /// `--run-dir`: where each start writes `pgid`, and the run its `verdict`.
+    pub run_dir: Option<&'a Path>,
+    /// The command started at least once.
+    pub started: bool,
+    /// The name of the refusal that ended the run, for its verdict.
+    pub why: Option<&'static str>,
 }
 
 /// A command that did not start: the run's status, and the notice that says why.
@@ -130,7 +137,8 @@ pub fn supervise(
             Ok(Some(Event::Timer)) => tick(child),
             // The exit is reported once; a reap that does not find it yet looks again.
             Ok(Some(Event::ChildExited)) => watched = false,
-            Ok(None) => {}
+            // A run watches no descriptor.
+            Ok(None | Some(Event::Readable(_))) => {}
             Err(_) => std::thread::sleep(POLL),
         }
     }

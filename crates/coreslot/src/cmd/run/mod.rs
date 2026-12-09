@@ -16,24 +16,31 @@ pub mod wait;
 pub mod watchdog;
 
 use std::ffi::OsString;
+use std::fs::File;
+use std::io::{Read, Write};
 use std::os::fd::{AsFd, BorrowedFd};
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use coreslot_core::config;
 use coreslot_core::engine::Engine;
+use coreslot_core::engine::decide::How;
 use coreslot_core::engine::env::child_env;
 use coreslot_core::engine::errors::{Open, Refusal};
 use coreslot_core::engine::grant::Grant;
-use coreslot_core::engine::nested::{Nested, decide_nested};
+use coreslot_core::engine::nested::{Nested, NestedMiss, decide_nested};
 use coreslot_core::errors::StateError;
 use coreslot_core::hooks;
 use coreslot_core::memsample::{Reading, Sampler};
 use coreslot_core::spec::{Pid, ProcRoot, Request, WallNs};
 use coreslot_core::store::Store;
 use coreslot_core::telemetry::{Event, Fields};
-use coreslot_sys::event::EventLoop;
-use coreslot_sys::spawn::{Child, shield_inherited_hold, stdin_is_foreground_terminal};
+use coreslot_sys::event::{Event as Woke, EventLoop};
+use coreslot_sys::spawn::{
+    Child, shield_inherited_hold, stdin_is_foreground_terminal, take_inherited,
+};
+use serde::Deserialize;
 
 use crate::cli::RunOpts;
 use crate::exit::{ExitStatus, Io};
@@ -58,6 +65,7 @@ const LIVE_EVERY: Duration = Duration::from_secs(30);
 /// outside the budget.
 pub fn run(opts: &RunOpts, io: &mut Io) -> ExitStatus {
     let mut at3 = shield_inherited_hold();
+    let awaiting = opts.awaits.then(|| Await::take(io));
     let env: Vec<(OsString, OsString)> = std::env::vars_os().collect();
     let paths = config::paths().ok();
     let seen = paths.as_ref().map(|p| Store::open_read_only(&p.state_dir));
@@ -77,23 +85,173 @@ pub fn run(opts: &RunOpts, io: &mut Io) -> ExitStatus {
         kept: at3.as_ref().map(AsFd::as_fd),
         same_group: matches!(nested, Nested::PassThrough { .. }),
         events,
+        run_dir: opts.run_dir.as_deref(),
+        started: false,
+        why: None,
     };
     let req = &asked.request;
     let Nested::Own { miss } = nested else {
         return nested::pass_through(io, &mut launch, &nested, (seen.as_ref(), req), &env);
     };
     drop(seen);
+    let status = own(io, &mut launch, opts, (&asked, miss, awaiting), &env);
+    // A refusal of a command that never started, for the `pool-serve` that started this run.
+    let refused = launch.why.filter(|_| !launch.started);
+    if let (Some(why), Some(dir)) = (refused, launch.run_dir)
+        && !matches!(status, ExitStatus::ChildSignal(_))
+    {
+        let _ = std::fs::write(
+            dir.join("verdict"),
+            format!("refused {} {why}\n", status.code()),
+        );
+    }
+    status
+}
+
+/// The run of `asked` with its own ticket, on the state directory it opens.
+fn own(
+    io: &mut Io,
+    launch: &mut Launch<'_>,
+    opts: &RunOpts,
+    (asked, miss, awaiting): (&Asked, Option<NestedMiss>, Option<Await>),
+    env: &[(OsString, OsString)],
+) -> ExitStatus {
+    let req = &asked.request;
     let engine = match Engine::open() {
         Ok(engine) => engine,
-        Err(e) => return failed(io, &mut launch, opts, e, (None, None), req, &env),
+        Err(e) => return failed(io, launch, opts, e, (None, None), req, env),
     };
-    if let Some(e) = request::restart_missing(opts, &asked) {
+    if let Some(e) = request::restart_missing(opts, asked) {
         return io.err(&e.text()).map_or_else(|s| s, |()| ExitStatus::Usage);
     }
     if let Some(Err(s)) = request::over(req, &engine).map(|l| io.err(&l)) {
         return s;
     }
-    restart::queued(io, &mut launch, &engine, (&asked, miss), opts, &env)
+    restart::queued(io, launch, &engine, (asked, miss, awaiting), opts, env)
+}
+
+/// A run under `--await` until its first start: what it reports on descriptor 3 (`wait` and
+/// `admitted`), the start line it reads on 4, and its stderr, silenced until then.
+pub struct Await {
+    to: Option<File>,
+    from: Option<File>,
+    stderr: Box<dyn Write>,
+}
+
+/// The start line: the directory the command runs in, its `TMPDIR`, and its `--timeout` anew.
+#[derive(Deserialize)]
+pub struct StartLine {
+    dir: PathBuf,
+    pub tmpdir: PathBuf,
+    pub timeout_s: Option<u64>,
+}
+
+impl Await {
+    /// Takes descriptors 3 and 4 close-on-exec, and drops what `io` says on stderr: no one
+    /// reads a run's notices before its start.
+    fn take(io: &mut Io) -> Await {
+        let (to, from) = (
+            take_inherited(3).map(File::from),
+            take_inherited(4).map(File::from),
+        );
+        let stderr = io.swap_err(Box::new(std::io::sink()));
+        Await { to, from, stderr }
+    }
+
+    /// Reports `line`; a `pool-serve` gone ends this run soon by its signal.
+    pub fn say(&mut self, line: &str) {
+        if let Some(f) = &mut self.to {
+            let _ = f.write_all(format!("{line}\n").as_bytes());
+        }
+    }
+
+    /// The start line read from 4, `None` at its end of file or for a line that does not parse;
+    /// `Err` with a signal that ends the wait for it.
+    fn start(&mut self, events: &mut EventLoop) -> Result<Option<StartLine>, i32> {
+        let Some(from) = &mut self.from else {
+            return Ok(None);
+        };
+        if events.watch_read(from.as_fd(), 4).is_err() {
+            return Ok(None);
+        }
+        let (mut line, mut chunk) = (Vec::new(), [0; 4096]);
+        while !line.contains(&b'\n') {
+            match events.wait(None) {
+                Ok(Some(Woke::Signal(sig))) if signals::between_steps(sig) => return Err(sig),
+                Ok(Some(Woke::Readable(_))) => match from.read(&mut chunk) {
+                    Ok(0) | Err(_) => return Ok(None),
+                    Ok(n) => line.extend_from_slice(chunk.get(..n).unwrap_or_default()),
+                },
+                _ => {}
+            }
+        }
+        Ok(serde_json::from_slice(&line).ok())
+    }
+
+    /// The first start: `io`'s stderr back, 3 and 4 closed.
+    fn end(self, io: &mut Io) {
+        let _ = io.swap_err(self.stderr);
+    }
+}
+
+/// What a run does at its first admission, with `grant` for `req`, before its command starts:
+/// takes `--lock` without waiting, then under `--await` reports `admitted` and waits for the start
+/// line, and enters its directory. The lock is the run's until it exits. `Err` ends the run, its
+/// hold to be released: 0 quietly for a busy lock or no start line, a signal, or 70, said.
+pub(super) fn ready(
+    io: &mut Io,
+    launch: &mut Launch<'_>,
+    (opts, req, grant): (&RunOpts, &Request, &Grant<'_>),
+    awaiting: Option<Await>,
+) -> Result<(Option<File>, Option<StartLine>), ExitStatus> {
+    let lock = match opts.lock.as_deref().map(lock) {
+        Some(Ok(Some(f))) => Some(f),
+        Some(Ok(None)) => return Err(ExitStatus::Ok),
+        Some(Err(e)) => return Err(internal(io, launch, &format!("cannot take --lock: {e}"))),
+        None => None,
+    };
+    let Some(mut a) = awaiting else {
+        return Ok((lock, None));
+    };
+    let typical = Some(req.typical_s).filter(|&s| s > 0);
+    let forced = u8::from(grant.how == How::Forced);
+    a.say(&format!("admitted {} {forced}", or_dash(typical)));
+    let line = match a.start(&mut launch.events) {
+        Ok(Some(line)) => line,
+        Ok(None) => return Err(ExitStatus::Ok),
+        Err(sig) => return Err(ExitStatus::ChildSignal(sig)),
+    };
+    a.end(io);
+    if let Err(e) = std::env::set_current_dir(&line.dir) {
+        return Err(internal(
+            io,
+            launch,
+            &format!("cannot enter the start line's dir: {e}"),
+        ));
+    }
+    Ok((lock, Some(line)))
+}
+
+/// Opens `path` and takes its lock without waiting: `None` when another holds it. Requirement:
+/// nothing the command starts holds the lock, so std's close-on-exec open is the one used.
+fn lock(path: &Path) -> std::io::Result<Option<File>> {
+    let f = File::options().create(true).append(true).open(path)?;
+    match f.try_lock() {
+        Ok(()) => Ok(Some(f)),
+        Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+        Err(std::fs::TryLockError::Error(e)) => Err(e),
+    }
+}
+
+/// A number, or `-` for none.
+pub fn or_dash(n: Option<u64>) -> String {
+    n.map_or_else(|| "-".to_owned(), |n| n.to_string())
+}
+
+/// Says `coreslot: run: <what>`, an internal error before the command's start.
+fn internal(io: &mut Io, launch: &mut Launch<'_>, what: &str) -> ExitStatus {
+    launch.why = Some("internal");
+    said(io, &format!("coreslot: run: {what}"))
 }
 
 /// A state error or another format `e` of the run of `req`: under `--strict` a refusal,
@@ -115,7 +273,20 @@ pub(super) fn failed(
         Open::State(e) => Refusal::Strict(e),
         Open::OtherFormat(n) => Refusal::OtherFormat(n),
     };
+    launch.why = Some(refusal_name(&r));
     support::refusal(io, "run", &r, engine)
+}
+
+/// The name a refusal gives in a run's verdict.
+pub(super) fn refusal_name(r: &Refusal) -> &'static str {
+    match r {
+        Refusal::Cancelled => "cancelled",
+        Refusal::Timeout(..) => "timeout",
+        Refusal::Strict(_) => "strict",
+        Refusal::OtherFormat(_) => "format",
+        Refusal::NotAdmittedAtOnce { .. } => "no-wait",
+        _ => "refused",
+    }
 }
 
 /// Runs the command inside the grant of `engine`, its hold at 3, with the tick of the run
@@ -208,8 +379,15 @@ pub(super) fn start_ticking(
     let (started, at) = (WallNs(coreslot_sys::host::wall_ns()), RealClock.now().mono);
     let child = match child::start(launch, env, hold.or(launch.kept), terminal) {
         Ok(child) => child,
-        Err(e) => return ended(io.err(&e.notice).map_or_else(|s| s, |()| e.status)),
+        Err(e) => {
+            launch.why = Some("exec");
+            return ended(io.err(&e.notice).map_or_else(|s| s, |()| e.status));
+        }
     };
+    launch.started = true;
+    if let Some(dir) = launch.run_dir {
+        let _ = std::fs::write(dir.join("pgid"), format!("{}\n", child.pid()));
+    }
     let mut tick = attempt.and_then(|a| Tick::start(a, &child, started, terminal));
     let mut live = live.map(|emit| (emit, Sampler::new()));
     let every = if live.is_some() {

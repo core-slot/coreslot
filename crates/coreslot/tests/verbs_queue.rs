@@ -98,6 +98,7 @@ fn ticket(store: &Store, l: &str, key: u64) -> (TicketId, TicketLock) {
         need: Mib(128),
         created_ns: WallNs(host::wall_ns()),
         restart: false,
+        pool_from: None,
     };
     let (name, lock) = store.publish_ticket(&body, key).ok().unwrap();
     (name.id, lock)
@@ -390,6 +391,7 @@ fn helper() {
         real_memory: false,
         typical_s: 0,
         arrival: None,
+        pool_from: None,
     };
     let mut t = e.enqueue(&req, &mut clock, SECOND).ok().unwrap();
     let mut sampler = Sampler::new();

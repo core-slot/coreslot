@@ -65,6 +65,7 @@ Every shared file, field, environment variable and transition of format 8, and w
 | `degraded` | file | [7.9](#79-degraded), [14](#14-errors-fail-open-and-degraded-mode) |
 | `log/` | directory of the run log | [7.10](#710-log-run-log), [20](#20-run-log) |
 | `telemetry/` (optional, not part of the format) | directory of the local record | [4.4](#44-layout), [23.6](#236-observe-mode-and-the-sample-log) |
+| `pool/` (optional, outside the format) | directory of the pool's corner | [4.4](#44-layout), [25.8](#258-the-corner) |
 | `config.toml` (under the override only) | file | [5.3](#53-configuration-file) |
 | `needs.toml` (under the override only) | file | [5.4](#54-needs-file) |
 | ticket body | body | [7.3](#73-ticket) |
@@ -75,6 +76,7 @@ Every shared file, field, environment variable and transition of format 8, and w
 | run-log memory keys | field | [20](#20-run-log) |
 | `typical_s` | field of the hold body | [7.4](#74-hold), [10.3](#103-waiting-and-election) |
 | `forced` | field of the hold body | [7.4](#74-hold), [13.4](#134-start-now) |
+| `pool_from` | field of the ticket and hold bodies | [7.3](#73-ticket), [7.4](#74-hold), [25.4](#254-the-proxy) |
 | `CORESLOT_HOLD` | environment | [17](#17-descriptor-and-environment-contract), [18](#18-nested-runs-pass-through) |
 | `CORESLOT_UNBUDGETED` | environment | [14](#14-errors-fail-open-and-degraded-mode), [18](#18-nested-runs-pass-through) |
 | `CORESLOT_TELEMETRY` | environment | [17](#17-descriptor-and-environment-contract), [18](#18-nested-runs-pass-through) |
@@ -240,6 +242,7 @@ nostop/          marks: no stop round lists the job (section 7.18)
 degraded         degraded-mode record (section 7.9)
 log/runs.jsonl   run log (section 7.10)
 telemetry/       the optional local record; absent is normal (below)
+pool/            the pool's corner (section 25.8); optional, outside the format
 config.toml      configuration (section 5.3); optional, present only under the override
 needs.toml       needs file (section 5.4); optional, present only under the override; never checked
 ```
@@ -258,6 +261,10 @@ client creates it as it does `log/`. No admission reads it, it is not part of `F
 that does not record does not create it and checks it only in `doctor --reset`, which handles it as
 it does `log/` whatever the switch says. A reader of the format needs nothing in it.
 [`docs/telemetry.md`](docs/telemetry.md) lists its files and their keys.
+
+`pool/` is outside the format: only the pool (section 25) reads or writes it, a client that takes
+no part in the pool never creates it, and `doctor --reset` leaves it, as it leaves every name it
+does not know. Its entries are not checked as in section 4.2.
 
 Directory listings are bounded: a directory holds at most 65 536 entries. A reader MUST NOT read
 more than 65 537 entries of one directory, and a directory with more than 65 536 is a state error.
@@ -337,6 +344,11 @@ mode = "enforce"      # or "observe": everything but the stop (section 23.6)
 
 [telemetry]
 enabled = false       # true: record the wait of every run and a sample of the machine
+
+[pool]
+name = "examplemac"   # this machine's name in its pool
+[pool.hosts]
+alpha = "alpha"       # a peer's name, and the destination ssh is given for it
 ```
 
 - `[watch]`: `mode`, `"enforce"` or `"observe"`; this machine's settings may replace it (section
@@ -347,6 +359,12 @@ enabled = false       # true: record the wait of every run and a sample of the m
 - `[telemetry]`: `enabled`, a boolean, default `false`. With `true` the machine samples are
   recorded too (section 23.6). A `telemetry` that is not a table, or an `enabled` that is not a
   boolean, reads as disabled and is not an error.
+- `[pool]` (section 25): `name`, a pool name (`[a-z0-9][a-z0-9.-]{0,62}`), default the host name
+  up to its first dot, lower-cased, every other character `-`, leading `-` dropped;
+  `[pool.hosts]`, each key a peer's pool name and its value the `ssh` destination, in the same
+  grammar. No admission reads it: only a run that may be offered to a peer does, and one that is
+  invalid is a line from that run, which then stays on its machine, never an invalid
+  configuration.
 - `watch`, when present, MUST be a table; any other value of it is invalid. Other tables and
   keys, `[memory]` included, are ignored.
 
@@ -369,10 +387,19 @@ mem = "3G"          # a size (section 5.2); the need, which learning never repla
 
 [needs."gate:docker"]
 no_restart = true   # a stop round never lists this label's runs (section 23.5)
+
+[needs."npm test@proj"]
+where = "anywhere"           # the pool's peers this label's runs may be offered to (section 25)
+needs = ["node"]             # programs a peer must have
+prepare = "npm ci"           # run in a peer's workspace when the files of prepare_key change
+prepare_key = ["package-lock.json"]
 ```
 
 Each key of `[needs]` is a label, matched exactly. An entry's `mem` is a size above
-0, and `no_restart` a boolean; a known key with another value makes the entry
+0, and `no_restart` a boolean. `where` is `"anywhere"` (every host of `[pool.hosts]`), `"local"`
+(the default) or a list of those hosts' names, empty meaning `"local"`; `needs` a list of program
+names without `/`; `prepare` a command line that is not empty; `prepare_key` a list of paths inside
+the repository, relative to its top, with no `..`. A known key with another value makes the entry
 unreadable. A key the reader does not know is ignored. `mem` is the need of the command's own process tree on the
 host, a container command's included, which it makes an ordinary request (section 12.1); the memory
 its containers take inside Docker's VM is not counted.
@@ -482,8 +509,9 @@ Body:
 |---|---|---|
 | `label` | string | at most 128 bytes in UTF-8; may be empty |
 | `need_mib` | integer | `1..1073741824` (1 PiB); the memory the run needs, in MiB |
-| `created_ns` | integer | `≥ 0`; the run's arrival: the wall clock when the ticket was published, a restarted run's first arrival (section 24) |
+| `created_ns` | integer | `≥ 0`; the run's arrival: the wall clock when the ticket was published, a restarted run's first arrival (section 24), a proxy's its home's (section 9) |
 | `restart` | boolean | optional; `true` for a stopped run coming back (section 24), which waits under the restart conditions of section 12.4 |
+| `pool_from` | string | optional; a pool name (section 5.3): the machine whose run this proxy is (section 25.4); absent for any other run, and a writer omits it then. No admission reads it |
 
 ### 7.4 Hold
 
@@ -515,6 +543,7 @@ its reservation, and passes that descriptor to its command as fd 3 (section 17).
 | `trimmed` | boolean | optional; `true` once the holder acted on a request to trim its hold (section 12.5): `need_mib` then follows its footprint; absent means `false`, and a writer omits it then. No admission reads it |
 | `target_mib` | integer | optional; `1..1073741824` when present; the target its holder applies (section 12.5), written with `need_mib`, `asked_mib` and `trimmed` while the request the holder acts on carries one; absent otherwise, and a writer omits it then. It informs `status` and the waiting client; no admission reads it |
 | `forced` | boolean | optional; `true` when a forced start published the hold, whatever the room (section 13.4); absent means `false`, and a writer omits it then. No admission reads it |
+| `pool_from` | string | optional; as in the ticket |
 
 A body whose `pid` or `start_ns` differs from its name's is malformed. Comparing them needs the
 name, so it is done by the reader of `holds/`, not by a body decoder. A start-ns in a name may be
@@ -813,8 +842,9 @@ the head's order key", `status`, and the position a waiting client prints. A cli
 with `queue/` whenever it lists the queue for one of them.
 
 `arrival_ns` is the wall clock read inside the enqueue section, except for a run that comes back
-after a stop: its `arrival_ns` is its first arrival, and so it keeps its place (section 24). A
-ticket is **ahead** of another when its (effective order-key, pid, seq) is smaller. A run that comes
+after a stop: its `arrival_ns` is its first arrival, and so it keeps its place (section 24). So
+does a run back in its queue after a peer did not take it, and a proxy's is its home's first
+arrival, as its `--age` gives it (section 25.4). A ticket is **ahead** of another when its (effective order-key, pid, seq) is smaller. A run that comes
 back after a stop is a new ticket, so an override of its earlier ticket does not follow it. A wall-clock step
 misorders the tickets enqueued across it by at most the size of the step and affects nothing else.
 
@@ -1447,6 +1477,7 @@ itself.
 | 75 | refusal (section 14), including giving up after 3 stops (section 24); `cancel`: the request was not published (no such waiting ticket, an ambiguous label, a state error, a format it does not implement, or the admission section held for longer than its bound); `start`: the request was not published, for the same reasons, while a run that does not answer within the wait is exit 0; `move`: nothing was moved, for the same reasons or because the ticket it is placed by is not waiting; `trim`: no request was written (no such live hold, a hold whose command has exited, no state directory yet, a state error, a format it does not implement, or the admission section held for longer than its bound), while a hold that reserves nothing, which has nothing to lower, and a run that does not answer within the wait are exit 0; `stop`: nothing was sent (no such live hold, a hold that is not `victim` or whose command has exited, a `pid` not known to be its run's process or a process table that cannot be read, a signal that fails because the process exited meanwhile or is not the user's, no state directory yet, a state error, or a format it does not implement); `watch`: the mode was not changed (no state directory yet, a state error, a format it does not implement, or the admission section held for longer than its bound); `memory`: the setting was not changed (a state error, a format it does not implement, or the admission section held for longer than its bound), while a configuration that is invalid after the change is exit 75 too, with the setting kept; `quiet` and `no-stop`: nothing was marked (no live ticket or hold with that id, a state error, a format it does not implement, or the admission section held for longer than its bound), and with `--off` no such mark was found on the id or on a live hold of its ticket's run; `doctor --clear`: the record is kept because `FORMAT` is malformed or names a format it does not implement; `doctor --reset`: nothing is removed because something is live (a hold, a ticket, a client inside the admission section) |
 | 64 | usage error, including `trim --to` with a SIZE above the need the hold asked (no request is written) and `memory` with anything but one whole percent from `0%` to `100%` |
 | 126 / 127 | the command is not executable / not found |
+| 69 | `run`: a run sent to a peer of its pool and lost after its pack's last byte: the session or the peer lost, its lease ended there, coreslot there died, or `prepare` failed there (section 25.5); it is never run again |
 | 70 | internal error: something other than a state error, a refusal or a usage error stopped the command from running |
 | 3 | `status`: runs fail open, because degraded mode is recorded or a state error (an unusable directory, a malformed `FORMAT` or one naming a format this client does not implement, an invalid configuration) stands; `doctor`: degraded mode is recorded and nothing else is wrong |
 | 0 | `doctor --reset`: the reset went ahead, whatever the report after it finds |
@@ -2239,3 +2270,221 @@ A command that ends by `SIGKILL` which the run did not send, the kernel's out-of
 another user's kill, is not restarted (a command that exits with status 137 itself was not killed
 and is not reported): the run reports that the command was ended by SIGKILL from
 outside coreslot and not restarted, and exits with the command's status.
+
+## 25. The pool
+
+A run that waits on its machine, its **home**, may also wait on the other machines of its pool,
+its **peers**, and run on the first that admits it. Both ends are the `coreslot` CLI over `ssh`;
+nothing listens on a port and no absolute time crosses machines. The pool is not part of the
+format: a client that takes no part in it needs nothing of this section, keeps `pool_from` as an
+optional key (sections 7.3 and 7.4) and leaves `pool/` alone (section 4.4). The pool's own number
+is 2.
+
+### 25.1 Offers
+
+A run is offered when `[pool]` (section 5.3) names hosts that its label's `where` (section 5.4) or
+`--where auto` lets it go to. It is never offered with `--where local`, `--no-wait` or `--from`, for
+a container command (section 5.4), with less than 1 s of `--timeout`, after a memory stop (section
+24), when its label or argv is not UTF-8, or outside a git work tree another machine can rebuild:
+one with a commit at `HEAD`, not shallow, without `.gitmodules` or an LFS filter in `.gitattributes`
+at its top. Such a run waits as any other.
+
+At each waiting line (section 22) where its position is at most 8, the run opens one **session** to
+each such peer that has none, has not declined the run and is not backed off. A session that
+cannot start, ends, or has not answered within 15 s is closed, and the peer is skipped for 60 s,
+doubled at each further failure up to 10 min; an answered offer clears that. A peer that
+declines (section 25.3) is not offered the run again, and the run says so once:
+`coreslot: waiting here; alpha: missing node`.
+
+### 25.2 The session
+
+The home runs `ssh -T` with `BatchMode=yes`, `ConnectTimeout=3`, `ServerAliveInterval=10`,
+`ServerAliveCountMax=3`, `ForwardAgent=no`, `ClearAllForwardings=yes`, `ControlMaster=no` and
+`ControlPath=none`, the host's destination from `[pool.hosts]`, and this remote command:
+
+```
+exec $SHELL -lc 'PATH="$PATH:/opt/homebrew/bin:/usr/local/bin:$HOME/.cargo/bin:$HOME/.local/bin" exec coreslot pool-serve'
+```
+
+`ssh` gets exactly `HOME`, `USER`, `PATH` and `SSH_AUTH_SOCK` of the home's environment. The peer's
+`pool-serve`, and everything it starts, has the peer's login environment.
+
+On the session's stdin the home writes the request, one JSON line of at most 1 MiB, then an empty
+line every 5 s, the **beat**. Before `go` the peer answers in **marked** lines: the byte `0x1E`,
+`coreslot-pool `, the request's `nonce`, a space, one JSON object, a newline. The home drops every
+other line (a login shell's output), a marked line of another nonce, and a line longer than 1 MiB.
+
+| Key | Type | Rule |
+|---|---|---|
+| `pool` | integer | 2 |
+| `nonce` | string | 32 lowercase hex from 16 random bytes, new for each session |
+| `caller` | string | the home's pool name (section 5.3) |
+| `repo` | string | the repository's id, a pool name: its directory name as the automatic label takes it, lower-cased, every character outside `[a-z0-9.-]` replaced by `-`, leading `.` and `-` dropped, at most 50 characters, then `-` and the first 12 hex of the oldest root commit of `HEAD`; the 12 hex alone when no name is left |
+| `label` | string | the run's label |
+| `argv` | array of strings | the command |
+| `subdir` | string | the run's directory relative to the work tree's top; empty at the top |
+| `restart` | string | `yes` or `no` |
+| `mem_mib` | integer or null | `--mem` |
+| `timeout_s` | integer or null | what is left of the run's `--timeout`, at least 1 |
+| `age_ms` | integer | since the run's first arrival, on the home's wall clock |
+| `needs`, `prepare` | array of strings, string or null | the label's (section 5.4) |
+| `key` | string or null | the `prepare` key (section 25.7), an object id: 40 or 64 lowercase hex |
+| `stage` | boolean | a stage session (section 25.7) |
+
+### 25.3 What a peer says
+
+`pool-serve` reads the request, each read bounded by 30 s, evicts (section 25.8), and answers
+`{"ev": ...}` in one marked line; a request without a `nonce` gets a line on stderr and exit 64.
+
+| `ev` | Keys | Meaning |
+|---|---|---|
+| `offer` | `missing`, `bases`, `prepared` | `missing` names each of `needs`, and the program of a command without `/`, that `PATH` does not find; the peer can take the run when it is empty. `bases` are the commits the peer's store of `repo` names in `refs/coreslot/last/*`, `prepared` that a free workspace is stamped with `key` |
+| `queued` | `exp_s` | the proxy waits; its expected wait in seconds, null when unknown; at each of its waiting lines |
+| `ready` | `d_s`, `prepared`, `forced` | the proxy is admitted and holds its reservation; `d_s` the label's typical run time there, `forced` for a `coreslot start` there |
+| `withdrawn` | `why` | `protocol` (another `pool`), `invalid` (a request outside section 25.2's rules, an empty `argv`, or a `label` `coreslot run` would refuse), `state`, or the name of the proxy's refusal (section 25.4) |
+
+An `offer` with a `missing` name and a `withdrawn` decline the run: the session ends.
+
+### 25.4 The proxy
+
+For an offer with nothing `missing` `pool-serve` makes a run directory, `pool/run/<id>/`, and starts the
+**proxy**, in a process group of its own, with stdin `/dev/null` and the session's stdout and
+stderr:
+
+```
+coreslot run --from=<caller> --age=<age_ms> --await --strict --restart=<restart> --run-dir <dir>
+  [--mem=<mem_mib>M] [--timeout=<timeout_s>s] --label <label> -- [/bin/sh -c <wrapper> sh] <argv>
+```
+
+Its hold and run-log line are the peer's. Its hidden options:
+
+- `--from NAME`: a pool name; its tickets and holds carry `pool_from`, which `status` shows as
+  `from NAME`. It is never offered.
+- `--age MS`: 1 to 9 digits; its arrival is the wall clock less `MS` (section 9).
+- `--await` (needs `--from`): descriptors 3 and 4, below.
+- `--run-dir DIR` (needs `--from`, absolute): each start writes `DIR/pgid`, its command's process
+  group. A refusal before the command ever started writes `DIR/verdict`, `refused <status> <name>`,
+  unless a signal ended the run; `<name>` is `cancelled`, `timeout`, `strict`, `format`,
+  `no-wait`, `exec` (the command could not start), `internal` or `refused`.
+- `--lock FILE` (absolute): taken without waiting at the first admission, close-on-exec, until the
+  run exits. When it is busy the run releases its hold and exits 0, its command not run.
+
+Under `--await`, until its first start, the run writes to descriptor 3 `wait <exp_s|->` at each
+waiting line and `admitted <typical_s|-> <0|1>` at its first admission (1 for a forced start),
+and prints nothing on stderr. It then reads one JSON line on descriptor 4,
+`{"dir", "tmpdir", "timeout_s"}`: it enters `dir`, gives its command `TMPDIR=tmpdir`, and its
+`--timeout` ends `timeout_s` from then, none when null. When 4 ends first, it releases its hold
+quietly: no run-log line, exit 0. After its first start it is an ordinary run.
+
+`pool-serve` relays `wait` as `queued` and `admitted` as `ready`. A proxy that
+exits before `go` is `withdrawn` by its verdict's `<name>`, `state` without one.
+
+### 25.5 The grant
+
+The home handles a `ready` between two steps of its wait, one at a time. With `W` the run's
+expected wait here at its last step, `waited` the time since its first arrival, `d` the label's
+`d_s` there less its typical run time here (0 when either is unknown), and `ship` 1 s when `ready`
+says `prepared` or the label has no `prepare`, else 120 s, it takes the run when `W` is known and
+`W > d + ship + 60 s`, or `W` is unknown, `waited ≥ 60 s` and `waited > d + ship + 60 s`; a forced
+`ready` always takes it. Otherwise that session closes, and a later line offers the run again.
+Taken, the run's ticket is withdrawn (section 13.2) and every other session closed.
+
+While a thread beats, the home makes a **snapshot** of the working tree: a copy of its index in
+`pool/out/`, `git add -A` into it of everything but the names `.env*`, `.npmrc`, `.netrc`, `*.pem`,
+`*.key`, `id_*` and `*.p12` at any depth, `write-tree`, and `commit-tree --no-gpg-sign -p HEAD`
+by `coreslot <coreslot@localhost>` dated `2000-01-01T00:00:00Z`, so that one tree on one `HEAD` is
+one commit. The user's index, stash and `HEAD` are untouched; the objects go into the repository.
+Ignored files stay here, and of those names only what the index has travels; the untracked ones
+are said once: `coreslot: left on this machine: .env.local`. The **pack** is
+`git pack-objects --revs --thin` of the snapshot less the bases this repository has: the whole
+history at a repository's first send, 0 bytes when the snapshot is a base. The home writes
+`go <commit> <n>` and the pack's `n` bytes.
+
+`pool-serve` reads exactly `n` bytes, indexes them (`index-pack --fix-thin`, none for 0), points
+`refs/coreslot/last/<caller>` at the commit, which refuses one the store lacks, checks a workspace
+out at it (section 25.8) and writes the start line on the proxy's 4: `dir` the workspace's tree and
+`subdir`, `tmpdir` beside it, `timeout_s` the request's less the whole seconds since the offer was
+answered, at least 1. From then on stdout carries the command's output and stderr its errors and the
+proxy's notices, byte for byte, and no marked line until the end: a newline and the marked `end`
+on stdout, a newline and the marked **trailer** on stderr, each in one write. The home passes each
+stream on up to its mark.
+
+| Trailer | What happened there | The home |
+|---|---|---|
+| `exit=<n>` | the proxy exited `n` | exits `n` |
+| `refused` | the pack, the checkout or the start line failed, or the proxy refused | back in its queue |
+| `lost=lease` | the lease ended (section 25.6) | 69 |
+| `lost=worker` | the proxy died by a signal; its command's group was ended | 69 |
+| `lost=prepare exit=<n>` | `prepare` failed (section 25.7) | 69 |
+| none, or no `end` | the session or the peer was lost | 69 |
+
+The home says `coreslot: sent to alpha (waited 2m00s here)` after the pack's last byte, with
+`; <n> MB sent: untracked files travel unless ignored` before the parenthesis closes when the pack
+is over 50,000,000 bytes, and a line for each 69. A failure before that byte, its snapshot or pack failing here included, and `refused`
+put the run back in its queue at its first arrival, in the same attempt and under the same
+`--timeout` end, with the peer backed off as in section 25.1. After that byte a run is never run
+again. A signal that ends a wait ends a sent run with 128 + its number, and closes the session.
+Until the run returns, `status` lists it as `sent` ([`docs/status-json.md`](docs/status-json.md)).
+
+### 25.6 The lease
+
+`pool-serve` ends the **lease** at the end of its stdin or after 30 s of wall clock, which goes on
+while the machine sleeps, without a byte. It then sends SIGTERM to the proxy and to the process
+group in `pgid`, and SIGKILL to both 5 s later, the group whether or not its leader is gone. Before
+`go` it says nothing more; after it the trailer is `lost=lease`. A proxy that dies by a signal
+after `go` has its group ended the same way. After `go`, a home that is stopped, asleep or blocked
+for 30 s on output its caller does not read loses its run so.
+
+### 25.7 Staging and `prepare`
+
+The likely taker is the peer whose proxy waits with the smallest `exp_s` (unknown last, ties by
+name), unless the home's own expected wait is known and that peer's is unknown or longer. While
+the run waits, the home **stages** it there, once per peer and run, unless that peer's offer said
+`prepared`: a hidden `coreslot pool-stage` child sends a session of its own, the request with
+`stage` true, the line `pack <commit> <n>` and the thin pack of a snapshot. The peer answers
+nothing marked: it checks a workspace out at the commit and lets it go, and exits 0, or 70 with a
+line on stderr. Before it exits, when the label has `prepare` and a key the workspace's stamp
+lacks, it starts in a session of its own, which outlives the session and the home:
+
+```
+coreslot run --age=<age_ms> --restart=yes --timeout=30m --label <label>:prepare
+  --lock <workspace>.lock -- /bin/sh -c <stage wrapper> sh <key> <stamp> <prepare>
+```
+
+Its `--lock` makes it skip when a `go` holds the workspace. The stage wrapper exits 0 when the
+workspace's tree has moved or its stamp has the key; otherwise it removes the stamp, runs `prepare`
+with `"${SHELL:-/bin/sh}" -c` and writes the key into the stamp after exit 0. The staged commit is
+a base at `go`; a run back in its queue forgets it.
+
+A label with `prepare` runs its command through the go wrapper: unless the stamp has the key, it
+removes the stamp and runs `prepare` inside the reservation, writes a failure's status into the run
+directory's `prepare-failed` and exits with it (`lost=prepare`), and stamps after exit 0; then it
+`exec`s the command. `prepare` is never skipped over a half-made workspace, and `go` never waits
+for a lock. The key is the `git hash-object --stdin` id, in the home's repository, of `<class>\n`
+and the `git hash-object` ids of the `prepare_key` files, so that
+without `prepare_key` a workspace runs `prepare` once; with a file missing there is no key, and
+`prepare` runs at every `go`. The class is `plain` without `prepare`,
+else 16 hex of the 64-bit FNV-1a of `prepare`.
+
+### 25.8 The corner
+
+```
+pool/repos/<repo>.git         a bare store, gc.auto 0; refs/coreslot/last/<caller> name its bases
+pool/repos/<repo>.lock        held shared while a session uses the store; its mtime, the last use
+pool/ws/<repo>/<class>-<n>    a workspace: a work tree on the store's objects
+pool/ws/<repo>/<class>-<n>.lock, .tmp/, .stamp
+                              held while a run or stage uses it; the command's TMPDIR; the key
+pool/run/<id>/                a session's: .lock, held while it lives; pgid, verdict, prepare,
+                              key, stamp, prepare-failed
+pool/out/                     the home's index copies and unlinked packs
+pool/away/<pid>-<seq>         the home's runs sent and not back, each locked while it lives
+```
+
+A session takes, of the class's free workspaces, the lowest-numbered of the first kind there is:
+stamped with the key at the snapshot's tree, stamped with the key, any; else a new one. It empties
+`.tmp/`, checks out with `-f --detach` and cleans without `-x`, so ignored files, a `node_modules`,
+stay for the next run. A store above 50 packs is repacked with `repack -a -d -k` by a session that
+gets its lock alone. At each session start `pool-serve` evicts, each lock taken without waiting and
+a locked entry kept: a workspace unused for 7 days, a repository, store and workspaces, unused for
+30, and every run directory whose lock is free. A session that opens a store removes its temporary
+packs older than 1 hour, and the home a file of `out/` older than 1 hour when it next uses `out/`.

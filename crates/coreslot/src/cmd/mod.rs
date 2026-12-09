@@ -2,6 +2,7 @@ pub mod cancel;
 pub mod doctor;
 pub mod memory;
 pub mod move_;
+pub mod pool;
 pub mod quiet;
 pub mod report;
 pub mod run;

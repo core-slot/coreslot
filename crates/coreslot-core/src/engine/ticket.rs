@@ -97,6 +97,7 @@ impl Listed {
             refreshed_ns: 0,
             position: 1,
             restart: b.restart,
+            pool_from: b.pool_from.clone(),
             quiet: false,
             no_stop: false,
             expected_wait: None,
@@ -139,6 +140,7 @@ impl Engine {
             need: req.need,
             created_ns: arrival,
             restart: req.restart,
+            pool_from: req.pool_from.clone(),
         };
         let published = self.store().publish_ticket(&body, order_key(arrival));
         let (name, lock) = published.map_err(Refusal::Strict)?;
@@ -496,6 +498,7 @@ impl<'e> Ticket<'e> {
             trimmed: false,
             target: None,
             forced: how == How::Forced,
+            pool_from: req.pool_from.clone(),
         };
         let (name, hold) = sec.publish_hold(&body).map_err(Refusal::Strict)?;
         // A mark lost to a state error fails open, and what stays of the ticket is dead.
@@ -764,6 +767,7 @@ pub(crate) mod tests {
             real_memory: false,
             typical_s: 0,
             arrival: None,
+            pool_from: None,
         }
     }
 
@@ -1127,6 +1131,7 @@ pub(crate) mod tests {
                 need,
                 created_ns,
                 restart,
+                pool_from: None,
             };
             let _b = ok(e.store().publish_ticket(&b, order_key(b.created_ns)));
             drop(sec);

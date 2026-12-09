@@ -105,6 +105,37 @@ impl Label {
     }
 }
 
+/// The name of a machine of the pool, as `--from` gives it and a ticket or a hold carries it:
+/// `[a-z0-9][a-z0-9.-]{0,62}`, so it is never an option, a path or a hidden file.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PoolName(String);
+
+impl PoolName {
+    pub fn new(s: &str) -> Option<PoolName> {
+        let ok = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit();
+        let first = s.bytes().next().is_some_and(ok);
+        (first && s.len() <= 63 && s.bytes().all(|b| ok(b) || b == b'.' || b == b'-'))
+            .then(|| PoolName(s.into()))
+    }
+
+    /// `s` made a pool name: lower-cased, every character outside `[a-z0-9.-]` replaced by `-`,
+    /// leading `.` and `-` dropped, at most `max` characters; `None` when nothing is left.
+    pub fn lossy(s: &str, max: usize) -> Option<PoolName> {
+        let keep = |c: char| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '.' || c == '-';
+        let s = s.to_ascii_lowercase().replace(|c| !keep(c), "-");
+        PoolName::new(
+            &s.trim_start_matches(['.', '-'])
+                .chars()
+                .take(max)
+                .collect::<String>(),
+        )
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
 /// A ticket's identity: the first three fields of its name (PROTOCOL.md section 7.1).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TicketId {
@@ -167,6 +198,8 @@ pub struct Request {
     pub typical_s: u64,
     /// A stopped command's first arrival, which keeps its place; `None` arrives at its enqueue.
     pub arrival: Option<WallNs>,
+    /// The home machine of a run offered here, which its ticket and its holds carry.
+    pub pool_from: Option<PoolName>,
 }
 
 impl Request {
@@ -339,6 +372,7 @@ mod tests {
             real_memory: false,
             typical_s: 0,
             arrival: None,
+            pool_from: None,
         };
         assert_eq!(base().validate(), Ok(()));
         for (need, valid) in [

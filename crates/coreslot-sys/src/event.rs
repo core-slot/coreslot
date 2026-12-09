@@ -1,8 +1,9 @@
-//! One thread's event loop: a periodic timer, the signals coreslot relays and the exit of its
-//! command. kqueue on macOS; epoll with a signalfd, a timerfd and a pidfd on Linux. The loop
-//! starts no thread.
+//! One thread's event loop: a periodic timer, the signals coreslot relays, the exit of its
+//! command and descriptors to read. kqueue on macOS; epoll with a signalfd, a timerfd and a pidfd
+//! on Linux. The loop starts no thread.
 
 use std::io;
+use std::os::fd::BorrowedFd;
 use std::time::{Duration, Instant};
 
 use crate::signal::SigSet;
@@ -11,6 +12,8 @@ pub enum Event {
     Timer,
     Signal(i32),
     ChildExited,
+    /// A watched descriptor has data, end of file or a hang-up: a read returns without waiting.
+    Readable(u32),
 }
 
 pub struct EventLoop(imp::Loop);
@@ -54,6 +57,13 @@ impl EventLoop {
         self.0.watch_child(pid)
     }
 
+    /// Reports `fd` as `Readable(token)` while a read would not wait, end of file included.
+    /// Closing the descriptor ends the watch; an event for a token no longer watched is the
+    /// caller's to ignore.
+    pub fn watch_read(&mut self, fd: BorrowedFd<'_>, token: u32) -> io::Result<()> {
+        self.0.watch_read(fd, token)
+    }
+
     /// The next event, or `None` once `deadline`, measured from now, has passed; without a
     /// deadline it waits for as long as it takes. An interrupted wait resumes for the time left.
     pub fn wait(&mut self, deadline: Option<Duration>) -> io::Result<Option<Event>> {
@@ -71,7 +81,7 @@ impl EventLoop {
 #[cfg(target_os = "macos")]
 mod imp {
     use std::io;
-    use std::os::fd::{AsRawFd, OwnedFd};
+    use std::os::fd::{AsRawFd, BorrowedFd, OwnedFd};
     use std::ptr;
     use std::time::Duration;
 
@@ -163,6 +173,14 @@ mod imp {
             }
         }
 
+        /// The token rides in `udata`; end of file comes as `EV_EOF` on the same filter.
+        pub fn watch_read(&mut self, fd: BorrowedFd<'_>, token: u32) -> io::Result<()> {
+            let ident = usize::try_from(fd.as_raw_fd()).map_err(out_of_range)?;
+            let mut change = kevent(ident, libc::EVFILT_READ, libc::EV_ADD, 0, 0);
+            change.udata = ptr::without_provenance_mut(token as usize);
+            self.change(change)
+        }
+
         pub fn wait_once(&mut self, left: Option<Duration>) -> io::Result<Option<Event>> {
             if std::mem::take(&mut self.child_gone) {
                 return Ok(Some(Event::ChildExited));
@@ -182,6 +200,10 @@ mod imp {
             match got.filter {
                 libc::EVFILT_TIMER => Ok(Some(Event::Timer)),
                 libc::EVFILT_PROC => Ok(Some(Event::ChildExited)),
+                libc::EVFILT_READ => {
+                    let token = u32::try_from(got.udata.addr()).map_err(out_of_range)?;
+                    Ok(Some(Event::Readable(token)))
+                }
                 libc::EVFILT_SIGNAL => {
                     let sig = i32::try_from(got.ident).map_err(out_of_range)?;
                     Ok(Some(Event::Signal(sig)))
@@ -195,7 +217,7 @@ mod imp {
 #[cfg(target_os = "linux")]
 mod imp {
     use std::io;
-    use std::os::fd::{FromRawFd, OwnedFd};
+    use std::os::fd::{BorrowedFd, FromRawFd, OwnedFd};
     use std::time::Duration;
 
     use rustix::event::epoll;
@@ -208,6 +230,8 @@ mod imp {
     const SIGNALS: u64 = 1;
     const TIMER: u64 = 2;
     const CHILD: u64 = 3;
+    /// A watched descriptor's data is this bit and its token, apart from the numbers above.
+    const READ: u64 = 1 << 32;
 
     const _: () = assert!(size_of::<libc::signalfd_siginfo>() == 128);
 
@@ -290,6 +314,14 @@ mod imp {
             Ok(())
         }
 
+        /// A writer's close comes as `EPOLLHUP` without `EPOLLIN`, so any event of the descriptor
+        /// is reported as readable, which the token alone decides.
+        pub fn watch_read(&mut self, fd: BorrowedFd<'_>, token: u32) -> io::Result<()> {
+            let data = epoll::EventData::new_u64(READ | u64::from(token));
+            let flags = epoll::EventFlags::IN | epoll::EventFlags::HUP | epoll::EventFlags::ERR;
+            Ok(epoll::add(&self.ep, fd, data, flags)?)
+        }
+
         pub fn wait_once(&mut self, left: Option<Duration>) -> io::Result<Option<Event>> {
             let timeout = left.map(Timespec::try_from).transpose();
             let timeout = timeout.map_err(|_| io::ErrorKind::InvalidInput)?;
@@ -319,6 +351,11 @@ mod imp {
                     self.child = None;
                     Ok(Some(Event::ChildExited))
                 }
+                read if read & READ != 0 => {
+                    let token =
+                        u32::try_from(read & !READ).map_err(|_| io::ErrorKind::Interrupted)?;
+                    Ok(Some(Event::Readable(token)))
+                }
                 _ => Err(io::ErrorKind::Interrupted.into()),
             }
         }
@@ -328,8 +365,15 @@ mod imp {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::{Read, Write};
+    use std::os::fd::AsFd;
+    use std::os::unix::net::UnixStream;
     use std::process::Command;
     use std::time::Instant;
+
+    fn next(events: &mut EventLoop) -> Option<Event> {
+        events.wait(Some(Duration::from_secs(5))).unwrap()
+    }
 
     /// The k-th event comes no earlier than k periods after arming, and events keep coming for
     /// the whole second. A wake late by more than a period folds the expirations it missed into
@@ -402,6 +446,75 @@ mod tests {
             );
             assert!(child.wait().unwrap().success());
         }
+    }
+
+    /// A socket is readable after its peer writes and after it closes; a pipe whose writer closes
+    /// with nothing written is readable, then reads 0. Mutation: take an end-of-file event for
+    /// nothing (macOS) or map only EPOLLIN to it (Linux), and the end-of-file waits time out.
+    /// The pipe gets a loop of its own: while a test in another thread forks, the child holds a
+    /// copy of the closed socket until it execs, and epoll keeps reporting that socket's end of
+    /// file to the loop that watched it.
+    #[test]
+    fn a_watched_descriptor_is_readable_on_data_and_on_end_of_file() {
+        let mut events = EventLoop::new(&[]).unwrap();
+        let (mut ours, mut theirs) = UnixStream::pair().unwrap();
+        events.watch_read(ours.as_fd(), 7).unwrap();
+        theirs.write_all(b"x").unwrap();
+        assert!(matches!(next(&mut events), Some(Event::Readable(7))));
+        assert_eq!(ours.read(&mut [0; 8]).unwrap(), 1);
+        drop(theirs);
+        assert!(matches!(next(&mut events), Some(Event::Readable(7))));
+        assert_eq!(ours.read(&mut [0; 8]).unwrap(), 0);
+        drop(ours);
+        let mut events = EventLoop::new(&[]).unwrap();
+        let (mut reader, writer) = std::io::pipe().unwrap();
+        events.watch_read(reader.as_fd(), 9).unwrap();
+        drop(writer);
+        assert!(matches!(next(&mut events), Some(Event::Readable(9))));
+        assert_eq!(reader.read(&mut [0; 8]).unwrap(), 0);
+    }
+
+    /// Each descriptor's event carries its own token, also one equal to the loop's own numbers.
+    /// Mutation: report every read with one token.
+    #[test]
+    fn two_watched_descriptors_are_told_apart() {
+        let mut events = EventLoop::new(&[]).unwrap();
+        let (mut a, mut a_peer) = UnixStream::pair().unwrap();
+        let (b, mut b_peer) = UnixStream::pair().unwrap();
+        events.watch_read(a.as_fd(), 1).unwrap();
+        events.watch_read(b.as_fd(), 2).unwrap();
+        b_peer.write_all(b"x").unwrap();
+        assert!(matches!(next(&mut events), Some(Event::Readable(2))));
+        drop(b);
+        a_peer.write_all(b"x").unwrap();
+        assert!(matches!(next(&mut events), Some(Event::Readable(1))));
+        assert_eq!(a.read(&mut [0; 8]).unwrap(), 1);
+    }
+
+    /// The timer and a watched signal still arrive while a descriptor is watched. Mutation: report
+    /// a timer event as readable. SIGWINCH is ignored where it is not blocked: kqueue records it
+    /// sent to the process, a signalfd only when it is pending on the thread that blocks it.
+    #[test]
+    fn the_timer_and_signals_arrive_beside_a_watched_descriptor() {
+        std::thread::spawn(|| {
+            let mut events = EventLoop::new(&[libc::SIGWINCH]).unwrap();
+            let (ours, _theirs) = UnixStream::pair().unwrap();
+            events.watch_read(ours.as_fd(), 4).unwrap();
+            events.arm_timer(Duration::from_millis(20)).unwrap();
+            assert!(matches!(next(&mut events), Some(Event::Timer)));
+            events.disarm_timer().unwrap();
+            #[cfg(target_os = "macos")]
+            // SAFETY: kill with this process's pid and a signal whose default is to ignore it.
+            let sent = unsafe { libc::kill(libc::getpid(), libc::SIGWINCH) };
+            #[cfg(target_os = "linux")]
+            // SAFETY: raise sends the signal to this thread, which blocks it.
+            let sent = unsafe { libc::raise(libc::SIGWINCH) };
+            assert_eq!(sent, 0);
+            let got = next(&mut events);
+            assert!(matches!(got, Some(Event::Signal(libc::SIGWINCH))));
+        })
+        .join()
+        .unwrap();
     }
 
     #[test]
