@@ -616,7 +616,13 @@ fn staged_workspace_reused_at_go() {
         .flatten()
         .map(|e| e.file_name());
     let class = names.filter_map(|n| Some(n.to_str()?.strip_suffix("-1.lock")?.to_owned()));
-    File::create(ws.join(format!("{}-0.lock", class.last().unwrap()))).unwrap();
+    let class = class.last().unwrap();
+    // The stage's run keeps the staged workspace's lock until it returns, after its hold is gone:
+    // a `go` before that takes the free workspace and prepares there again.
+    let staged = File::open(ws.join(format!("{class}-1.lock"))).unwrap();
+    until("the stage's lock", || staged.try_lock().is_ok());
+    drop(staged);
+    File::create(ws.join(format!("{class}-0.lock"))).unwrap();
     // The commit is a base now: `go` and a second stage send no pack, and nothing prepares again.
     let zero = format!("go {commit} 0\n");
     let s = open(&h, &offer, zero.as_bytes());
