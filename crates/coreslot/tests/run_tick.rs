@@ -1,6 +1,7 @@
 //! A run's tick and watchdog through the built binary on a temporary state directory, with the
 //! machine readings stepped through the readings hook: a floor round stops the newest victim and
-//! nothing else, and spares no running hold for an oldest run that is starved, observe mode and a
+//! nothing else, spares no running hold for an oldest run that is starved and lists a victim that
+//! wrote its sample while another run waited to tick, observe mode and a
 //! do-not-stop mark stop nothing, a failed listing is written as the holder writes it, a panic in
 //! the sample leaves the command its status, a learned run follows its use and a kept run says so.
 //! Every command ends by itself within 30 s, every run is killed when its test lets go of it, and
@@ -182,6 +183,71 @@ fn a_floor_round_spares_no_running_hold_for_a_starved_oldest() {
     until("A's end", || {
         if held() {
             std::fs::write(point("go"), "").unwrap();
+        }
+        a.exited(Duration::ZERO).is_some()
+    });
+    assert_eq!(a.exited(Duration::ZERO), Some(0), "{}", a.stderr());
+}
+
+/// A has written its hold and is held before its part in the shared tick while B, a victim,
+/// writes a later sample, and a sample stored after A's write, and is held in turn. At the floor
+/// A's tick runs the round, which lists B, and B's command is stopped. Mutation: time the running
+/// holds at A's write, before the listing, and B's sample lies after it, so B is no running hold
+/// and the round lists nobody.
+#[test]
+fn a_victim_sampled_while_a_tick_waits_is_listed() {
+    const POINT: &str = "tick.before-shared";
+    let s = Scratch::new("later");
+    s.readings(CALM);
+    let pause = [("CORESLOT_TESTHOOK_PAUSE", POINT)];
+    let a = s.start("A", &["--restart=no"], WAIT, &pause);
+    until("A's hold, the oldest", || s.hold_of("A").is_some());
+    let b = s.start("B", &["--restart=yes", "--no-wait"], WAIT, &pause);
+    let point = |r: &Run, end: &str| {
+        let pid = r.child.borrow().id();
+        s.0.join(format!("hooks/{pid}.{POINT}.{end}"))
+    };
+    let held = |r: &Run| point(r, "reached").exists() && !point(r, "go").exists();
+    let go = |r: &Run| std::fs::write(point(r, "go"), "").unwrap();
+    let sampled = |label: &str| s.hold_of(label).map(|(_, h)| h.sampled_ns);
+    until("both live in a sample", || {
+        [&a, &b].into_iter().filter(|r| held(r)).for_each(go);
+        s.store().read_watch().live.len() == 2
+    });
+    until("A held", || held(&a));
+    let at = sampled("A");
+    until("B held, its sample and a stored one after A's", || {
+        let later = sampled("B") > at && Some(s.store().read_watch().sampled_ns) > at;
+        if held(&b) && !later {
+            go(&b);
+        }
+        held(&b) && later
+    });
+    // A tick that finds the stored sample under 1.5 s old takes none.
+    let old = s.store().read_watch().sampled_ns.0 + 1_600_000_000;
+    until("the stored sample 1.5 s old", || s.store().now_ns().0 > old);
+    s.readings(FLOOR);
+    go(&a);
+    let mut stop = Vec::new();
+    until("a round", || {
+        let d = s.store().read_watch().detector;
+        stop = d.stop;
+        d.last_round_ns.is_some()
+    });
+    let b_hold = s.hold_of("B").unwrap().0;
+    let w = s.store().read_watch();
+    assert_eq!(stop, [b_hold.format().unwrap()], "{w:?}");
+    until("B's end", || {
+        if held(&b) {
+            go(&b);
+        }
+        b.exited(Duration::ZERO).is_some()
+    });
+    assert_eq!(b.exited(Duration::ZERO), Some(75), "{}", b.stderr());
+    std::fs::write(&a.release, "").unwrap();
+    until("A's end", || {
+        if held(&a) {
+            go(&a);
         }
         a.exited(Duration::ZERO).is_some()
     });
