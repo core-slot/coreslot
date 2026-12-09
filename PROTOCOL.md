@@ -2417,8 +2417,9 @@ stream on up to its mark.
 | `lost=prepare exit=<n>` | `prepare` failed (section 25.7) | 69 |
 | none, or no `end` | the session or the peer was lost | 69 |
 
-The home says `coreslot: sent to alpha (waited 2m00s here)` after the pack's last byte, and a line
-for each 69. A failure before that byte, its snapshot or pack failing here included, and `refused`
+The home says `coreslot: sent to alpha (waited 2m00s here)` after the pack's last byte, with
+`; <n> MB sent: untracked files travel unless ignored` before the parenthesis closes when the pack
+is over 50,000,000 bytes, and a line for each 69. A failure before that byte, its snapshot or pack failing here included, and `refused`
 put the run back in its queue at its first arrival, in the same attempt and under the same
 `--timeout` end, with the peer backed off as in section 25.1. After that byte a run is never run
 again. A signal that ends a wait ends a sent run with 128 + its number, and closes the session.

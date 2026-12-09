@@ -370,7 +370,8 @@ there. Ignored files the command makes there, a `node_modules`, stay in that wor
 run. A secret once committed travels with the history.
 
 A sent run says `coreslot: sent to alpha (waited 2m00s here)`, then passes on the command's output
-and exit status. `status` lists it here as `sent: npm test@proj to alpha (12s)`, and there as a job
+and exit status. A pack over 50 MB adds its size to that line, since an unignored build directory
+travels too. `status` lists it here as `sent: npm test@proj to alpha (12s)`, and there as a job
 `from examplemac`. If the other machine cannot take it, or the send fails before its last byte, the
 run goes back into this queue at its place. After that, a lost machine or session, a crash of
 coreslot there, or a failed `prepare` ends it with **69** and a line that says which; it is never
