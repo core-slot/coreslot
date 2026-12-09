@@ -7,7 +7,9 @@ use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
 use coreslot_core::spec::Label;
-use coreslot_sys::spawn::{Exit, Input, Output, capture};
+use coreslot_sys::spawn::{Input, Output};
+
+use crate::support;
 
 /// How many words a shape has at most, the program's included.
 const SHAPE_WORDS: usize = 3;
@@ -23,8 +25,6 @@ const LAUNCHERS: [&[u8]; 7] = [
 ];
 /// The longest `git` may take: a hung one costs the run at most this.
 const GIT_DEADLINE: Duration = Duration::from_secs(2);
-/// More than any path git prints.
-const GIT_MAX: usize = 64 << 10;
 
 /// The label of a run of `argv` in the working directory: its shape, then `@` and the
 /// repository's name when there is one; empty when that is no valid label.
@@ -122,21 +122,15 @@ pub(crate) fn repo_name(dir: &Path, common: &[u8]) -> Option<Vec<u8>> {
 /// cannot be run, fails, or has not ended within `GIT_DEADLINE`, when it is killed. A `git` found
 /// through a relative or empty `PATH` entry is not run.
 fn git_common_dir() -> Option<Vec<u8>> {
-    let env: Vec<(OsString, OsString)> = std::env::vars_os().collect();
-    let args = ["rev-parse".into(), "--git-common-dir".into()];
-    let (input, output) = (Input::Null, Output::Captured);
-    let git = capture(
-        OsStr::new("git"),
+    let (at, args) = (("-C", Path::new(".")), ["rev-parse", "--git-common-dir"]);
+    support::git(
+        at,
         &args,
-        &env,
-        input,
-        output,
+        &[],
+        (Input::Null, Output::Captured),
         GIT_DEADLINE,
-        GIT_MAX,
-    );
-    git.ok()
-        .filter(|git| git.exit == Exit::Code(0))
-        .map(|git| git.stdout)
+    )
+    .ok()
 }
 
 #[cfg(test)]
