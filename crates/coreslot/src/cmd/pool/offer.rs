@@ -51,7 +51,6 @@ fn found(name: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use std::os::fd::AsFd;
     use std::path::Path;
 
     use super::super::corner::fixture::{Scratch, until};
@@ -125,7 +124,7 @@ mod tests {
         let snap = repo.snapshot(&[("a", "1")]);
         let store = corner.store(REPO).unwrap();
         let (pack, n) = repo.pack(&snap, &[]);
-        store.add_pack(pack.as_fd(), n, "alpha", &snap).unwrap();
+        store.add_pack(&pack, n, "alpha", &snap).unwrap();
         let ws = corner.take(REPO, &class(Some("make deps")), Want::default());
         let ws = ws.unwrap();
         std::fs::write(&ws.stamp, format!("{} 3\n", "ab".repeat(32))).unwrap();
