@@ -24,7 +24,7 @@ use super::tick::Shared;
 use super::wait::{self, Around, Waited, after};
 use super::{Await, or_dash};
 use crate::cli::{OnTimeout, RunOpts};
-use crate::cmd::pool::caller::Pool;
+use crate::cmd::pool::caller::{self, Kept, Pool, Sent};
 use crate::exit::{ExitStatus, Io};
 use crate::support::{self, RealClock, command_text};
 
@@ -55,26 +55,40 @@ pub fn queued(
     let (mut req, mut source) = (asked.request.clone(), source_name(asked.source));
     let (mut reasons, mut floor, mut least) = (Vec::new(), false, Mib(0));
     let cmd = command_text(&opts.argv);
+    let mut kept = Kept::default();
     loop {
         rec.attempt(u32::try_from(reasons.len()).unwrap_or(MAX_STOPS) + 1);
-        let tick = req.restart.then(|| Shared::new(engine, &req.label));
-        let mut own = Steps {
-            rec: &mut rec,
-            engine,
-            req: &req,
-            source,
-            opts,
-            tick,
-            miss,
-            awaiting: awaiting.as_mut(),
-        };
-        // The pool's sessions end with the wait, however it ends; a restart is never offered.
-        let waited = if reasons.is_empty()
-            && let Some(mut pool) = Pool::new(&mut own, opts, asked, engine.paths())
-        {
-            wait::wait(engine, (&req, end), opts, &mut launch.events, io, &mut pool)
-        } else {
-            wait::wait(engine, (&req, end), opts, &mut launch.events, io, &mut own)
+        // A run sent to a peer and lost before its command started there waits again in the
+        // same attempt, at its first arrival, under the same `--timeout` end.
+        let waited = loop {
+            let tick = req.restart.then(|| Shared::new(engine, &req.label));
+            let mut own = Steps {
+                rec: &mut rec,
+                engine,
+                req: &req,
+                source,
+                opts,
+                tick,
+                miss,
+                awaiting: awaiting.as_mut(),
+            };
+            // The pool's sessions end with the wait, however it ends; a restart is never offered.
+            let waited = if reasons.is_empty()
+                && let Some(mut pool) =
+                    Pool::new(&mut own, opts, asked, (engine.paths(), &mut kept))
+            {
+                wait::wait(engine, (&req, end), opts, &mut launch.events, io, &mut pool)
+            } else {
+                wait::wait(engine, (&req, end), opts, &mut launch.events, io, &mut own)
+            };
+            let Waited::Sent(taken) = waited else {
+                break waited;
+            };
+            let first = taken.first_arrival;
+            match caller::go_placeholder(*taken) {
+                Sent::Exit(status) => return status,
+                Sent::Requeue => req.arrival = Some(first),
+            }
         };
         let grant = match waited {
             Waited::Granted(g) => g,
@@ -175,7 +189,7 @@ fn not_granted(
     let timeout = opts.timeout.unwrap_or_default();
     let fields = Fields::default();
     let failure = match w {
-        Waited::Granted(_) => return ExitStatus::Internal,
+        Waited::Granted(_) | Waited::Sent(_) => return ExitStatus::Internal,
         Waited::Interrupted(sig) => {
             if sig == SIGINT {
                 let _ = io.err("coreslot: interrupted while waiting");

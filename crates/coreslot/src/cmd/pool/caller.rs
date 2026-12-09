@@ -1,5 +1,6 @@
 //! The waiting run's side of the pool on its home: one offer session per eligible peer, opened
-//! from the run's waiting lines, with its beats, deadline and backoff.
+//! from the run's waiting lines, with its beats, deadline and backoff; the confirm test that
+//! grants a peer's `ready`, and the prediction of the likely taker.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
@@ -21,7 +22,8 @@ use super::send::repo_id;
 use super::wire::{MarkReader, OfferRequest, POOL, PeerEvent, nonce};
 use crate::cli::{RunOpts, Where as Place};
 use crate::cmd::run::request::{Asked, container_program};
-use crate::cmd::run::wait::Around;
+use crate::cmd::run::wait::{Around, Taken};
+use crate::exit::ExitStatus;
 use crate::support::RealClock;
 
 /// Offers open only while the run is this far up its home's queue.
@@ -36,6 +38,10 @@ const BACKOFF_MAX: Duration = Duration::from_secs(600);
 const SIGKILL: i32 = 9;
 /// What a line about `[pool]` starts with.
 const IN_CONFIG: &str = "coreslot: [pool] in config.toml";
+/// With its wait here unknown, a run goes to a peer only after waiting this long.
+const FLOOR: Duration = Duration::from_secs(60);
+/// What the wait here must exceed beyond the shipping and a longer run there, in seconds.
+const MARGIN_S: i128 = 60;
 
 /// Options that keep a user's `~/.ssh/config` multiplexing and forwarding out of a session.
 const SSH_OPTIONS: [&str; 17] = [
@@ -77,8 +83,86 @@ pub fn ssh_command(
     ("ssh".into(), args, env.cloned().collect())
 }
 
+/// What the confirm test weighs for one `ready`.
+pub struct Ask {
+    /// The run's expected wait here, when known.
+    pub w_here: Option<Duration>,
+    /// Since the run's first arrival.
+    pub waited: Duration,
+    /// The label's typical run time here and on the peer, in seconds.
+    pub d_here: Option<u64>,
+    pub d_there: Option<u64>,
+    pub has_prepare: bool,
+    pub prepared: bool,
+    pub forced: bool,
+}
+
+/// Whether a peer's `ready` takes the run: it saves more than the difference of the run times,
+/// the shipping and a margin, against the known wait here or, unknown, against what the run has
+/// waited, at least 60 s. An unknown run time on either side makes the difference 0; the shipping
+/// is 1 s, or 120 s for a `prepare` the peer has not done. A forced start always takes it.
+pub fn confirm(a: &Ask) -> bool {
+    let ship = if a.prepared || !a.has_prepare { 1 } else { 120 };
+    let d = match (a.d_there, a.d_here) {
+        (Some(there), Some(here)) => i128::from(there) - i128::from(here),
+        _ => 0,
+    };
+    let bar = (d + ship + MARGIN_S) * 1_000_000_000;
+    let ns = |w: Duration| i128::try_from(w.as_nanos()).unwrap_or(i128::MAX);
+    a.forced
+        || match a.w_here {
+            Some(w) => ns(w) > bar,
+            None => a.waited >= FLOOR && ns(a.waited) > bar,
+        }
+}
+
+/// Where the run is likely to start.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Taker<'s> {
+    Home,
+    Peer(&'s str),
+}
+
+/// The peer with the smallest expected wait (unknown ones last, ties by name), or the home when
+/// its own wait is known and smaller, or when there is no peer.
+pub fn predict<'s>(w_here: Option<Duration>, peers: &'s [(String, Option<u64>)]) -> Taker<'s> {
+    let best = peers.iter().min_by_key(|(n, exp)| (exp.is_none(), *exp, n));
+    match best {
+        Some((name, exp))
+            if w_here.is_none_or(|w| exp.is_some_and(|e| w >= Duration::from_secs(e))) =>
+        {
+            Taker::Peer(name)
+        }
+        _ => Taker::Home,
+    }
+}
+
+/// How a run sent to a peer ended there.
+pub enum Sent {
+    #[allow(dead_code)] // Nothing is written to the peer yet, so nothing ends there.
+    Exit(ExitStatus),
+    /// Lost before the command started there: back in the queue at its first arrival.
+    Requeue,
+}
+
+/// Stands in for writing the run to the peer that took it: the session closes, and the run comes
+/// back.
+pub fn go_placeholder(_taken: Taken) -> Sent {
+    Sent::Requeue
+}
+
+/// What a run's offers keep when its pool is rebuilt after a requeue.
+#[derive(Default)]
+pub struct Kept {
+    /// Per host: skipped until, and the next skip.
+    backoff: BTreeMap<String, (Instant, Duration)>,
+    declined: BTreeSet<String>,
+    /// Each peer staged once by this run, with the stage's commit once its child ended with 0.
+    staged: BTreeMap<String, Option<String>>,
+}
+
 /// One offer session to a peer, from its waiting line to the end of the run's wait.
-#[allow(dead_code)] // The grant reads what the peer said.
+#[allow(dead_code)] // `go` reads what the peer said.
 pub struct Session {
     pub host: String,
     child: Child,
@@ -202,10 +286,12 @@ pub struct Pool<'a> {
     sessions: BTreeMap<String, Session>,
     /// Sessions opened since the loop last registered them.
     fresh: Vec<String>,
-    /// Per host: skipped until, and the next skip.
-    backoff: BTreeMap<String, (Instant, Duration)>,
-    declined: BTreeSet<String>,
+    kept: &'a mut Kept,
     first_arrival: Option<WallNs>,
+    /// The run's expected wait here, from its last step.
+    w_here: Option<Duration>,
+    /// The label's typical run time here.
+    d_here: Option<u64>,
 }
 
 impl<'a> Pool<'a> {
@@ -216,7 +302,7 @@ impl<'a> Pool<'a> {
         inner: &'a mut dyn Around,
         opts: &RunOpts,
         asked: &Asked,
-        paths: &Paths,
+        (paths, kept): (&Paths, &'a mut Kept),
     ) -> Option<Pool<'a>> {
         let program = opts.argv.first()?.as_encoded_bytes();
         let short = opts.timeout.is_some_and(|t| t < Duration::from_secs(1));
@@ -277,9 +363,10 @@ impl<'a> Pool<'a> {
             env: std::env::vars_os().collect(),
             sessions: BTreeMap::new(),
             fresh: Vec::new(),
-            backoff: BTreeMap::new(),
-            declined: BTreeSet::new(),
+            kept,
             first_arrival: None,
+            w_here: None,
+            d_here: Some(asked.request.typical_s).filter(|&s| s > 0),
         })
     }
 
@@ -287,8 +374,9 @@ impl<'a> Pool<'a> {
     fn offer(&mut self, now: Instant) {
         for (name, host) in self.hosts.clone() {
             let name = name.as_str().to_owned();
-            let backed_off = self.backoff.get(&name).is_some_and(|b| now < b.0);
-            if self.sessions.contains_key(&name) || self.declined.contains(&name) || backed_off {
+            let backed_off = self.kept.backoff.get(&name).is_some_and(|b| now < b.0);
+            let declined = self.kept.declined.contains(&name);
+            if self.sessions.contains_key(&name) || declined || backed_off {
                 continue;
             }
             match self.open(&name, host.as_str(), now) {
@@ -356,7 +444,7 @@ impl<'a> Pool<'a> {
         let mut done = Vec::new();
         for (name, s) in &mut self.sessions {
             match s.turn(now) {
-                Turn::Open if s.answered => _ = self.backoff.remove(name),
+                Turn::Open if s.answered => _ = self.kept.backoff.remove(name),
                 Turn::Open => {}
                 turn => done.push((name.clone(), turn)),
             }
@@ -366,7 +454,7 @@ impl<'a> Pool<'a> {
             if let Turn::Declined(why) = turn {
                 // Peer to home, a caller bug there and no adversary: its text is escaped.
                 say::<()>(&format!("coreslot: waiting here; {name}: {why}"));
-                self.declined.insert(name);
+                self.kept.declined.insert(name);
             } else {
                 self.back_off(&name, now);
             }
@@ -374,9 +462,31 @@ impl<'a> Pool<'a> {
     }
 
     fn back_off(&mut self, name: &str, now: Instant) {
-        let next = self.backoff.get(name).map_or(BACKOFF, |b| b.1);
-        self.backoff
-            .insert(name.to_owned(), (now + next, (next * 2).min(BACKOFF_MAX)));
+        let next = self.kept.backoff.get(name).map_or(BACKOFF, |b| b.1);
+        let skip = (now + next, (next * 2).min(BACKOFF_MAX));
+        self.kept.backoff.insert(name.to_owned(), skip);
+    }
+
+    /// The predicted taker when it is a peer this run has not staged and whose offer did not say
+    /// `prepared`: once per peer per run.
+    #[allow(dead_code)] // The stage child is not started yet.
+    pub fn stage_due(&mut self) -> Option<&str> {
+        let answered = self.sessions.iter().filter(|(_, s)| s.answered);
+        let peers: Vec<_> = answered.map(|(n, s)| (n.clone(), s.exp_s)).collect();
+        let Taker::Peer(host) = predict(self.w_here, &peers) else {
+            return None;
+        };
+        let (host, s) = self.sessions.get_key_value(host)?;
+        if s.prepared || self.kept.staged.contains_key(host) {
+            return None;
+        }
+        self.kept.staged.insert(host.clone(), None);
+        Some(host)
+    }
+
+    /// The commit the stage shipped to `host`, once its child ended with 0.
+    pub fn staged_ok(&self, host: &str) -> Option<String> {
+        self.kept.staged.get(host).cloned().flatten()
     }
 }
 
@@ -396,6 +506,46 @@ impl Around for Pool<'_> {
 
     fn stepped(&mut self, w: Option<&Waiting>) {
         self.inner.stepped(w);
+        if let Some(w) = w {
+            self.w_here = w.expected;
+        }
+    }
+
+    /// At most one `ready` a call: failing the confirm test, its session closes (the peer
+    /// releases) and a later line offers the run again; passing it, the session leaves the pool
+    /// with the run. Exactly one taker: adversary, races; anchor, this single-threaded wait,
+    /// which returns the one taken run, withdraws its ticket before `go` is written, and drops
+    /// every other session with the pool.
+    fn taken(&mut self) -> Option<Taken> {
+        let first_arrival = self.first_arrival?;
+        let ready = self.sessions.iter().find(|(_, s)| s.ready.is_some());
+        let host = ready?.0.clone();
+        let mut session = self.sessions.remove(&host)?;
+        let Some(PeerEvent::Ready {
+            d_s,
+            prepared,
+            forced,
+        }) = session.ready.take()
+        else {
+            return None;
+        };
+        let waited = RealClock.now().wall.0.saturating_sub(first_arrival.0);
+        let ask = Ask {
+            w_here: self.w_here,
+            waited: Duration::from_nanos(u64::try_from(waited).unwrap_or(0)),
+            d_here: self.d_here,
+            d_there: d_s,
+            has_prepare: self.offer.prepare.is_some(),
+            prepared,
+            forced,
+        };
+        let staged = self.staged_ok(&host);
+        confirm(&ask).then_some(Taken {
+            host,
+            session,
+            first_arrival,
+            staged,
+        })
     }
 
     fn line(&mut self, w: &Waiting, snap: Option<&Snapshot>) {
@@ -424,4 +574,63 @@ fn say<T>(line: &str) -> Option<T> {
     let line = escape_human(&Untrusted::new(line.as_bytes().to_vec()));
     let _ = writeln!(io::stderr(), "{line}");
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The confirm test's rows, `d` = `d_there − d_here`, unknown on either side 0: a peer ships in
+    /// 1 s when prepared or with no `prepare`, else in 120 s; with `W_here` unknown the run must
+    /// have waited 60 s; a forced start passes. Mutations: drop the 60 s floor (the 30 s row
+    /// grants); a floor of 59 s (the 59 s row grants).
+    #[test]
+    fn confirm_table() {
+        // W_here, waited, d_here, d_there, has_prepare, prepared: whether it grants.
+        let rows = [
+            ((Some(62), 0, Some(10), Some(10), true, true), true),
+            ((Some(60), 0, Some(10), Some(10), true, true), false),
+            ((Some(181), 0, None, None, true, false), true),
+            ((Some(180), 0, None, None, true, false), false),
+            ((Some(62), 0, None, None, false, false), true),
+            ((Some(62), 0, None, Some(500), false, false), true),
+            ((None, 30, Some(130), Some(10), true, true), false),
+            ((None, 60, Some(130), Some(10), true, true), true),
+            ((None, 59, Some(130), Some(10), true, true), false),
+            ((None, 62, Some(10), Some(10), true, true), true),
+            ((None, 61, Some(10), Some(10), true, true), false),
+        ];
+        for (i, ((w, waited, d_here, d_there, has_prepare, prepared), want)) in
+            rows.iter().enumerate()
+        {
+            let a = Ask {
+                w_here: w.map(Duration::from_secs),
+                waited: Duration::from_secs(*waited),
+                d_here: *d_here,
+                d_there: *d_there,
+                has_prepare: *has_prepare,
+                prepared: *prepared,
+                forced: false,
+            };
+            assert_eq!(confirm(&a), *want, "row {i}");
+            assert!(confirm(&Ask { forced: true, ..a }), "row {i} forced");
+        }
+    }
+
+    /// The likely taker: the peer with the smallest expected wait, unknown ones last, ties by
+    /// name; the home when its own wait is known and smaller.
+    #[test]
+    fn predict_table() {
+        let peers =
+            |p: &[(&str, Option<u64>)]| p.iter().map(|(n, e)| (n.to_string(), *e)).collect();
+        let three: Vec<_> = peers(&[("down", Some(40)), ("alpha", None), ("beta", Some(40))]);
+        let unknown: Vec<_> = peers(&[("beta", None), ("alpha", None)]);
+        let s = |n| Some(Duration::from_secs(n));
+        assert_eq!(predict(None, &three), Taker::Peer("beta"));
+        assert_eq!(predict(s(40), &three), Taker::Peer("beta"));
+        assert_eq!(predict(s(39), &three), Taker::Home);
+        assert_eq!(predict(None, &unknown), Taker::Peer("alpha"));
+        assert_eq!(predict(s(9999), &unknown), Taker::Home);
+        assert_eq!(predict(None, &[]), Taker::Home);
+    }
 }

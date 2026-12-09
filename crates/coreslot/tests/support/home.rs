@@ -65,7 +65,8 @@ pub struct Home {
     pub shim: PathBuf,
     /// Given to every run besides the shim's `PATH`.
     pub env: Vec<(&'static str, &'static str)>,
-    hold: Option<HoldLock>,
+    /// The hold a run of `wait` waits behind; set to `None`, the run is admitted.
+    pub hold: Option<HoldLock>,
 }
 
 impl Home {
