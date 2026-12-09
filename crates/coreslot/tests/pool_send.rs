@@ -9,7 +9,7 @@
 mod home;
 
 use std::fs::DirBuilder;
-use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+use std::os::unix::fs::DirBuilderExt;
 use std::time::Duration;
 
 use home::run::{BIN, Scratch};
@@ -53,15 +53,8 @@ fn sent(name: &str, needs: &str, peer_needs: &str) -> (Home, Scratch) {
     std::fs::write(peer.state().join("needs.toml"), peer_needs).unwrap();
     let ssh = SSH.replace("@SHIM@", h.shim.to_str().unwrap());
     let ssh = ssh.replace("@PEER@", peer.0.to_str().unwrap());
-    script(&h, "ssh", &ssh.replace("@BIN@", BIN));
+    h.script("ssh", &ssh.replace("@BIN@", BIN));
     (h, peer)
-}
-
-/// Writes the executable `name` in the shim's directory, first on the runs' `PATH`.
-fn script(h: &Home, name: &str, text: &str) {
-    std::fs::write(h.shim.join(name), text).unwrap();
-    let mode = std::fs::Permissions::from_mode(0o755);
-    std::fs::set_permissions(h.shim.join(name), mode).unwrap();
 }
 
 /// A `git` first on `PATH` that runs `then` before each `pack-objects` it passes on.
@@ -75,7 +68,7 @@ fn slow_git(h: &Home, then: &str) {
         "#!/bin/sh\ncase \" $* \" in *\" pack-objects \"*) {then};; esac\nexec '{}' \"$@\"\n",
         real.trim()
     );
-    script(h, "git", &git);
+    h.script("git", &git);
 }
 
 /// The bytes `alpha`'s session `n` read.
@@ -91,13 +84,6 @@ fn gos(h: &Home) -> usize {
         .sum()
 }
 
-/// The file `name` in the test's directory, and how many lines it has.
-fn marker(h: &Home, name: &str) -> (String, usize) {
-    let path = h.s.0.join(name);
-    let text = std::fs::read_to_string(&path).unwrap_or_default();
-    (path.to_str().unwrap().to_owned(), text.lines().count())
-}
-
 /// The id of the peer's ticket of `label`, when it has one.
 fn ticket(peer: &Scratch, label: &str) -> Option<String> {
     let out = peer.command().args(["status", "--json"]).output().unwrap();
@@ -109,7 +95,7 @@ fn ticket(peer: &Scratch, label: &str) -> Option<String> {
 
 /// A run whose command is `script`, `$0` the file `arg` of the test's directory.
 fn shell(h: &Home, script: &str, arg: &str) -> home::Run {
-    let arg = marker(h, arg).0;
+    let arg = h.marker(arg).0;
     h.wait(
         "t",
         &[&OLD[..], &["--", "/bin/sh", "-c", script, &arg]].concat(),
@@ -153,7 +139,7 @@ fn lingering_descendant() {
     let code = run.exited(Duration::from_secs(2));
     kill(
         "-KILL",
-        &std::fs::read_to_string(marker(&h, "pid").0).unwrap(),
+        &std::fs::read_to_string(h.marker("pid").0).unwrap(),
     );
     assert_eq!(code, Some(0), "{}", run.stderr());
 }
@@ -201,7 +187,7 @@ fn no_restart_flag_sends_no() {
 fn sigint_ends_remote_group() {
     let (h, _peer) = sent("send-sigint", ANYWHERE, "");
     let run = shell(&h, "sleep 60 & echo $$ $! > \"$0\"; wait", "pids");
-    let pids = || std::fs::read_to_string(marker(&h, "pids").0).unwrap_or_default();
+    let pids = || std::fs::read_to_string(h.marker("pids").0).unwrap_or_default();
     until("the command's pids", || {
         pids().split_whitespace().count() == 2
     });
@@ -333,7 +319,7 @@ fn staged_run_skips_prepare_end_to_end() {
     let needs = format!(
         "[needs.\"t\"]\nwhere = \"anywhere\"\nprepare = \"echo >> '{}'\"\n\
          prepare_key = [\"k.lock\"]\n",
-        marker(&h, "prepared").0
+        h.marker("prepared").0
     );
     std::fs::write(h.s.state().join("needs.toml"), needs).unwrap();
     std::fs::write(h.repo().join("k.lock"), "1").unwrap();
@@ -344,12 +330,12 @@ fn staged_run_skips_prepare_end_to_end() {
         if let Some(id) = ticket(&peer, "t:prepare") {
             let _ = peer.command().args(["start", &id]).output();
         }
-        marker(&h, "prepared").1 == 1 && peer.hold_of("t:prepare").is_none()
+        h.marker("prepared").1 == 1 && peer.hold_of("t:prepare").is_none()
     });
     std::thread::sleep(SETTLE);
     drop(held);
     assert_eq!(run.exited(BOUND), Some(0), "{}", run.stderr());
-    assert_eq!((marker(&h, "prepared").1, marker(&h, "ran").1), (1, 1));
+    assert_eq!((h.marker("prepared").1, h.marker("ran").1), (1, 1));
 }
 
 /// The home's `status` as text, and the `sent` of its document.

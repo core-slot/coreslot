@@ -18,6 +18,10 @@ use std::time::Duration;
 use coreslot_core::store::publish::HoldLock;
 pub use run::{BOUND, Run, Scratch, until, within};
 
+/// A peer's answers that it is eligible, and that its proxy was admitted there.
+pub const OFFER: &str =
+    r#"{"ev":"offer","eligible":true,"missing":[],"bases":[],"prepared":false}"#;
+pub const READY: &str = r#"{"ev":"ready","d_s":null,"prepared":false,"forced":false}"#;
 /// A pool of the peers `alpha` and `beta`.
 pub const POOL: &str =
     "[pool]\nname = \"examplemac\"\n[pool.hosts]\nalpha = \"alpha\"\nbeta = \"beta\"\n";
@@ -98,13 +102,37 @@ impl Home {
         assert!(st.unwrap().success(), "{GIT}");
         let shim = s.0.join("shim");
         std::fs::create_dir_all(&shim).unwrap();
-        let ssh = SSH.replace("DIR", shim.to_str().unwrap());
-        std::fs::write(shim.join("ssh"), ssh).unwrap();
-        let mode = std::fs::Permissions::from_mode(0o755);
-        std::fs::set_permissions(shim.join("ssh"), mode).unwrap();
         let hold = hold.then(|| s.publish_hold(&s.store(), b"holder").1);
-        let env = Vec::new();
-        Home { s, shim, env, hold }
+        let h = Home {
+            s,
+            shim,
+            env: Vec::new(),
+            hold,
+        };
+        h.script("ssh", &SSH.replace("DIR", h.shim.to_str().unwrap()));
+        h
+    }
+
+    /// Writes the executable `name` in the shim's directory, first on the runs' `PATH`.
+    pub fn script(&self, name: &str, text: &str) {
+        std::fs::write(self.shim.join(name), text).unwrap();
+        let mode = std::fs::Permissions::from_mode(0o755);
+        std::fs::set_permissions(self.shim.join(name), mode).unwrap();
+    }
+
+    /// The path of the file `name` in the test's directory, and how many lines it has.
+    pub fn marker(&self, name: &str) -> (String, usize) {
+        let path = self.s.0.join(name);
+        let text = std::fs::read_to_string(&path).unwrap_or_default();
+        (path.to_str().unwrap().to_owned(), text.lines().count())
+    }
+
+    /// Whether `host`'s session `n` has ended: its ssh, the shim, is gone.
+    pub fn ended(&self, host: &str, n: usize) -> bool {
+        until("the session's pid", || {
+            !self.record(host, n, "pid").is_empty()
+        });
+        !kill("-0", &self.record(host, n, "pid"))
     }
 
     pub fn repo(&self) -> PathBuf {

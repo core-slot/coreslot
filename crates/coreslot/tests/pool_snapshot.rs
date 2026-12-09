@@ -13,7 +13,7 @@ use std::path::Path;
 use std::process::Stdio;
 
 use home::{ALPHA, Home, until};
-use pool::git;
+use pool::{git, write};
 use serde_json::{Value, json};
 
 /// The stand-in `ssh`: keeps its stdin in `stdin` beside it and exits with the number in
@@ -28,14 +28,6 @@ fn home(name: &str) -> Home {
     let h = Home::new(name, "", "", false);
     std::fs::write(h.shim.join("ssh"), SSH).unwrap();
     h
-}
-
-fn write(dir: &Path, files: &[(&str, &str)]) {
-    for (name, body) in files {
-        let path = dir.join(name);
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        std::fs::write(path, body).unwrap();
-    }
 }
 
 fn commit(dir: &Path) -> String {

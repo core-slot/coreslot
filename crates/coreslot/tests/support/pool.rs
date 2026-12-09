@@ -56,17 +56,22 @@ pub fn git(dir: &Path, args: &[&str]) -> String {
     String::from_utf8(out.stdout).unwrap().trim().to_owned()
 }
 
+/// Writes `files` under `dir`, with their directories.
+pub fn write(dir: &Path, files: &[(&str, &str)]) {
+    for (name, body) in files {
+        let path = dir.join(name);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, body).unwrap();
+    }
+}
+
 pub struct Repo(pub PathBuf);
 
 impl Repo {
     /// Writes `files` and makes a snapshot of the whole tree: a commit with no parent, as a
     /// home's snapshot is, so that a later one leaves it unreachable from its ref.
     pub fn snapshot(&self, files: &[(&str, &str)]) -> String {
-        for (name, body) in files {
-            let path = self.0.join(name);
-            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-            std::fs::write(path, body).unwrap();
-        }
+        write(&self.0, files);
         git(&self.0, &["add", "-A"]);
         let tree = git(&self.0, &["write-tree"]);
         git(&self.0, &["commit-tree", &tree, "-m", "snapshot"])

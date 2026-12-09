@@ -9,20 +9,13 @@ mod home;
 
 use std::time::{Duration, Instant};
 
-use home::{ALPHA, ANYWHERE, BOUND, Home, LINE, POOL, SETTLE, kill, lines, settled, until, within};
+use home::{
+    ALPHA, ANYWHERE, BOUND, Home, LINE, OFFER, POOL, READY, SETTLE, kill, lines, settled, until,
+    within,
+};
 
-/// A peer's answer that it is eligible.
-const OFFER: &str = r#"{"ev":"offer","eligible":true,"missing":[],"bases":[],"prepared":false}"#;
-/// A peer's answer that its proxy was admitted there.
-const READY: &str = r#"{"ev":"ready","d_s":null,"prepared":false,"forced":false}"#;
 /// A run that has waited 120 s: a `ready` passes the confirm test.
 const OLD: [&str; 2] = ["--age", "120000"];
-
-/// Whether `host`'s session `n` has ended: its ssh, the shim, is gone.
-fn ended(h: &Home, host: &str, n: usize) -> bool {
-    until("the session's pid", || !h.record(host, n, "pid").is_empty());
-    !kill("-0", &h.record(host, n, "pid"))
-}
 
 /// Both peers answer `ready` in the same step: one `go` in all, and the other session ends within
 /// 1 s of it, while the granted run still waits 2 s for its end mark. Mutation: leak the other
@@ -36,7 +29,7 @@ fn one_grant_under_two_ready() {
     }
     let run = h.wait("t", &OLD);
     until("a go", || h.gos() == 1);
-    let other = || ended(&h, "alpha", 0) || ended(&h, "beta", 0);
+    let other = || h.ended("alpha", 0) || h.ended("beta", 0);
     within(Duration::from_secs(1), "the other session's end", other);
     assert_eq!(run.exited(Duration::ZERO), None, "{}", run.stderr());
     assert_eq!(run.exited(BOUND), Some(0), "{}", run.stderr());
@@ -68,7 +61,7 @@ fn local_admission_races_ready() {
     });
     assert!(kill("-CONT", &pid));
     within(Duration::from_secs(1), "the session's end", || {
-        ended(&h, "alpha", 0)
+        h.ended("alpha", 0)
     });
     assert!(start.wait().unwrap().success());
     assert_eq!(run.exited(BOUND), Some(0), "{}", run.stderr());
