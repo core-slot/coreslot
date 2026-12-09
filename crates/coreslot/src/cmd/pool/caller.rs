@@ -99,30 +99,47 @@ pub struct Ask {
     pub forced: bool,
 }
 
-/// How long the run must have waited, since its first arrival, for a peer's `ready` to take it:
-/// the `ready` must save more than the difference of the run times, the shipping and a margin,
-/// against the known wait here (nothing when it does, `None`, never, when it does not) or,
-/// unknown, against what the run has waited, at least 60 s. An unknown run time on either side
-/// makes the difference 0; the shipping is 1 s, or 120 s for a `prepare` the peer has not done.
-/// A forced start needs nothing. The confirm test, and the time an early `ready`'s peer is offered
-/// the run again.
+/// Whether a peer's `ready` takes the run: it saves more than the difference of the run times,
+/// the shipping and a margin, against the known wait here or, unknown, against what the run has
+/// waited, at least 60 s. An unknown run time on either side makes the difference 0; the shipping
+/// is 1 s, or 120 s for a `prepare` the peer has not done. A forced start always takes it.
+pub fn confirm(a: &Ask) -> bool {
+    let ship = if a.prepared || !a.has_prepare { 1 } else { 120 };
+    let d = match (a.d_there, a.d_here) {
+        (Some(there), Some(here)) => i128::from(there) - i128::from(here),
+        _ => 0,
+    };
+    let bar = (d + ship + MARGIN_S) * 1_000_000_000;
+    let ns = |w: Duration| i128::try_from(w.as_nanos()).unwrap_or(i128::MAX);
+    a.forced
+        || match a.w_here {
+            Some(w) => ns(w) > bar,
+            None => a.waited >= FLOOR && ns(a.waited) > bar,
+        }
+}
+
+/// The least the run must have waited, since its first arrival, for [`confirm`] to take a peer's
+/// `ready`: nothing when it takes it whatever the wait (forced, or a known wait here that passes),
+/// `None` when no wait does (a known wait that fails), else at least 60 s and more than the bar.
+/// The time an early `ready`'s peer is offered the run again; `due_agrees_with_confirm` holds the
+/// two to one rule.
 pub fn due(a: &Ask) -> Option<Duration> {
     let ship = if a.prepared || !a.has_prepare { 1 } else { 120 };
     let d = match (a.d_there, a.d_here) {
         (Some(there), Some(here)) => i128::from(there) - i128::from(here),
         _ => 0,
     };
-    let bar = Duration::from_secs(u64::try_from(d + ship + MARGIN_S).unwrap_or(0));
-    match a.w_here {
-        _ if a.forced => Some(Duration::ZERO),
-        Some(w) => (w > bar).then_some(Duration::ZERO),
-        None => Some((bar + Duration::from_nanos(1)).max(FLOOR)),
-    }
-}
-
-/// Whether a peer's `ready` takes the run: it has waited what [`due`] asks.
-pub fn confirm(a: &Ask) -> bool {
-    due(a).is_some_and(|due| a.waited >= due)
+    let bar = (d + ship + MARGIN_S) * 1_000_000_000;
+    let ns = |w: Duration| i128::try_from(w.as_nanos()).unwrap_or(i128::MAX);
+    let least = match a.w_here {
+        _ if a.forced => 0,
+        Some(w) if ns(w) > bar => 0,
+        Some(_) => return None,
+        None => (bar + 1).max(ns(FLOOR)),
+    };
+    let secs = u64::try_from(least / 1_000_000_000).ok()?;
+    let nanos = u32::try_from(least % 1_000_000_000).ok()?;
+    Some(Duration::new(secs, nanos))
 }
 
 /// Where the run is likely to start: the peer with the smallest expected wait (unknown ones last,
@@ -589,9 +606,9 @@ impl Around for Pool<'_> {
 
     /// At most one `ready` a call: failing the confirm test, its session closes (the peer
     /// releases) and the peer is offered the run again once the test would pass, or at a later
-    /// line; passing it, the session leaves the pool with the run. Exactly one taker: adversary, races; anchor, this single-threaded wait,
-    /// which returns the one taken run, withdraws its ticket before `go` is written, and drops
-    /// every other session with the pool.
+    /// line; passing it, the session leaves the pool with the run. Exactly one taker: adversary,
+    /// races; anchor, this single-threaded wait, which returns the one taken run, withdraws its
+    /// ticket before `go` is written, and drops every other session with the pool.
     fn taken(&mut self) -> Option<Taken> {
         let first_arrival = self.first_arrival?;
         let ready = self.sessions.iter().find(|(_, s)| s.ready.is_some());
@@ -670,10 +687,9 @@ mod tests {
 
     /// The confirm test's rows, `d` = `d_there − d_here`, unknown on either side 0: a peer ships in
     /// 1 s when prepared or with no `prepare`, else in 120 s; with `W_here` unknown the run must
-    /// have waited 60 s; a forced start passes. What the test asks is the time an early `ready` is
-    /// offered again: the bar with the wait here unknown, never when a known one fails it.
-    /// Mutations: drop the 60 s floor (the 30 s row grants); a floor of 59 s (the 59 s row
-    /// grants); a bar met, not passed (the 180 s and 61 s rows grant).
+    /// have waited 60 s; a forced start passes. Mutations: drop the 60 s floor (the 30 s row
+    /// grants); a floor of 59 s (the 59 s row grants); a bar clamped at 0 (the known wait of 0
+    /// against a peer 100 s faster declines).
     #[test]
     fn confirm_table() {
         // W_here, waited, d_here, d_there, has_prepare, prepared: whether it grants.
@@ -689,6 +705,7 @@ mod tests {
             ((None, 59, Some(130), Some(10), true, true), false),
             ((None, 62, Some(10), Some(10), true, true), true),
             ((None, 61, Some(10), Some(10), true, true), false),
+            ((Some(0), 0, Some(300), Some(200), false, false), true),
         ];
         for (i, ((w, waited, d_here, d_there, has_prepare, prepared), want)) in
             rows.iter().enumerate()
@@ -705,21 +722,64 @@ mod tests {
             assert_eq!(confirm(&a), *want, "row {i}");
             assert!(confirm(&Ask { forced: true, ..a }), "row {i} forced");
         }
-        let ask = |w_here: Option<u64>, d_here, d_there| Ask {
-            w_here: w_here.map(Duration::from_secs),
-            waited: Duration::ZERO,
-            d_here,
-            d_there,
-            has_prepare: false,
-            prepared: false,
-            forced: false,
-        };
-        let s = |n| Some(Duration::from_secs(n));
-        let past = Duration::from_secs(61) + Duration::from_nanos(1);
-        assert_eq!(due(&ask(None, None, None)), Some(past));
-        assert_eq!(due(&ask(None, Some(130), Some(10))), s(60));
-        assert_eq!(due(&ask(Some(62), None, None)), s(0));
-        assert_eq!(due(&ask(Some(61), None, None)), None);
+    }
+
+    /// `due` is the least wait `confirm` grants at, over a grid of known and unknown waits, run
+    /// times on either side (a bar below 0 included) and shipping: `confirm` grants at `due` and
+    /// not 1 ns before it, and with `due` `None` at no wait. Mutations: `due` without the 60 s
+    /// floor, or with a bar clamped at 0, or met rather than passed, each fails a row.
+    #[test]
+    fn due_agrees_with_confirm() {
+        let secs = [None, Some(0), Some(10), Some(130), Some(200), Some(300)];
+        let waits = [
+            None,
+            Some(0),
+            Some(60),
+            Some(61),
+            Some(62),
+            Some(180),
+            Some(181),
+        ];
+        let probes = [0, 1, 59, 60, 61, 62, 180, 181, 600, 1 << 20].map(Duration::from_secs);
+        for a in grid(&waits, &secs) {
+            let at = |waited| confirm(&Ask { waited, ..a });
+            let row = format!(
+                "{:?} {:?} {:?} {} {}",
+                a.w_here, a.d_here, a.d_there, a.has_prepare, a.prepared
+            );
+            match due(&a) {
+                Some(due) => {
+                    assert!(at(due), "{row}: not at {due:?}");
+                    let before = due.checked_sub(Duration::from_nanos(1));
+                    assert!(before.is_none_or(|b| !at(b)), "{row}: before {due:?}");
+                }
+                None => assert!(probes.iter().all(|&p| !at(p)), "{row}: due None"),
+            }
+        }
+    }
+
+    /// An ask, not forced and with nothing waited, for every combination of a wait here, the two
+    /// run times and the two `prepare` flags.
+    fn grid(waits: &[Option<u64>], secs: &[Option<u64>]) -> Vec<Ask> {
+        let mut asks = Vec::new();
+        for &w in waits {
+            for &d_here in secs {
+                for &d_there in secs {
+                    for (has_prepare, prepared) in [(false, false), (true, false), (true, true)] {
+                        asks.push(Ask {
+                            w_here: w.map(Duration::from_secs),
+                            waited: Duration::ZERO,
+                            d_here,
+                            d_there,
+                            has_prepare,
+                            prepared,
+                            forced: false,
+                        });
+                    }
+                }
+            }
+        }
+        asks
     }
 
     /// The likely taker: the peer with the smallest expected wait, unknown ones last, ties by
