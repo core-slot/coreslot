@@ -102,15 +102,26 @@ fn shell(h: &Home, script: &str, arg: &str) -> home::Run {
     )
 }
 
-/// The command's own statuses, 75, 69 and 255 included, are the run's here. Mutation: requeue on
-/// 75, and that run waits again.
+/// The command's own statuses, 75, 69 and 255 included, are the run's here, and the secret-looking
+/// name left here is said, an ignored one not. Mutation: requeue on 75, and that run waits again.
 #[test]
 fn exit_passes_exactly() {
     let (h, _peer) = sent("send-exits", ANYWHERE, "");
+    for (name, body) in [
+        (".gitignore", ".env.ignored\n"),
+        (".env.ignored", ""),
+        (".env", ""),
+    ] {
+        std::fs::write(h.repo().join(name), body).unwrap();
+    }
     for n in [0, 1, 75, 69, 255] {
         let run = shell(&h, &format!("exit {n}"), "x");
         assert_eq!(run.exited(BOUND), Some(n), "{}", run.stderr());
         assert!(run.stderr().contains("coreslot: sent to alpha (waited 2m"));
+        assert!(
+            run.stderr()
+                .contains("coreslot: left on this machine: .env\n")
+        );
     }
     assert_eq!(gos(&h), 5);
 }

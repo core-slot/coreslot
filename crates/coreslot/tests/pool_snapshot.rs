@@ -136,8 +136,8 @@ fn snapshot_leaves_index_and_head() {
     assert_eq!(files(&r, &s.commit), ".gitignore\na\nd/new");
 }
 
-/// Each secret-looking name, at the top and deeper, stays here and is named once; an ignored one
-/// is not named, and a name that only looks alike travels. Mutation: drop the excludes.
+/// Each secret-looking name, at the top and deeper, and an ignored one stay here, and a name that
+/// only looks alike travels. Mutation: drop the excludes.
 #[test]
 fn secret_names_left_out_and_named() {
     let h = home("secrets");
@@ -158,8 +158,6 @@ fn secret_names_left_out_and_named() {
     );
     let (code, err, shipped) = stage(&h, &r, &[]);
     assert_eq!(code, 0, "{err}");
-    let line = format!("coreslot: left on this machine: {}\n", named.join(", "));
-    assert_eq!(err, line);
     let tree = files(&r, &shipped.unwrap().commit);
     assert_eq!(tree, ".gitignore\na/key.pem.txt\na/monkey.js\nenv.txt");
 }
@@ -189,7 +187,7 @@ fn linked_worktrees_share_repo_id() {
     assert_ne!(offered(2, &wt)["key"], main["key"]);
 }
 
-/// A shallow clone, an unborn `HEAD` and submodules are not sent: one line, and no ssh.
+/// A shallow clone, an unborn `HEAD` and submodules are not sent: 70, and no ssh.
 #[test]
 fn not_sendable_trees() {
     let h = home("unsendable");
@@ -197,18 +195,10 @@ fn not_sendable_trees() {
     let url = format!("file://{}", r.display());
     git(&h.s.0, &["clone", "-q", "--depth", "1", &url, "shallow"]);
     git(&h.s.0, &["init", "-q", "unborn"]);
-    let rows = [
-        ("shallow", "a shallow repository"),
-        ("unborn", "not in a git work tree with a commit"),
-        ("repo", "submodules at the top of the repository"),
-    ];
     write(&r, &[(".gitmodules", "")]);
-    for (dir, why) in rows {
+    for dir in ["shallow", "unborn", "repo"] {
         let (code, err, shipped) = stage(&h, &h.s.0.join(dir), &[]);
-        assert_eq!(
-            (code, err.as_str()),
-            (70, &*format!("coreslot: pool-stage: {why}\n"))
-        );
+        assert_eq!((code, err.as_str()), (70, ""), "{dir}");
         assert!(shipped.is_none(), "{dir}");
     }
 }
