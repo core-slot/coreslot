@@ -323,14 +323,16 @@ fn pack_failure_stops_the_beat() {
 }
 
 /// A stage whose `prepare` ran to its stamp there, then `go`: `prepare` ran once, in the stage,
-/// and the command once.
+/// and the command once. Its `prepare` is longer than a pipe holds. Mutation: write the stage's
+/// line into its pipe before the stage runs, and it is cut: `prepare` runs at `go` instead.
 #[test]
 fn staged_run_skips_prepare_end_to_end() {
     let (h, peer) = sent("send-staged", "", "[needs.\"t:prepare\"]\nmem = \"100M\"\n");
     let needs = format!(
-        "[needs.\"t\"]\nwhere = \"anywhere\"\nprepare = \"echo >> '{}'\"\n\
+        "[needs.\"t\"]\nwhere = \"anywhere\"\nprepare = \"echo >> '{}' # {}\"\n\
          prepare_key = [\"k.lock\"]\n",
-        h.marker("prepared").0
+        h.marker("prepared").0,
+        "x".repeat(100 << 10)
     );
     std::fs::write(h.s.state().join("needs.toml"), needs).unwrap();
     std::fs::write(h.repo().join("k.lock"), "1").unwrap();
