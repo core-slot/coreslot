@@ -32,6 +32,8 @@ pub enum Command {
     Report(ReportOpts),
     /// The peer's end of a pool session, which a home starts over ssh: no arguments, no usage.
     PoolServe,
+    /// The home's stage of a run on a peer, which a waiting run starts: no arguments, no usage.
+    PoolStage,
     Version,
     /// Help on stdout: a command's usage, or with `None` the list of commands.
     Help(Option<&'static str>),
@@ -454,6 +456,11 @@ fn command(a: &mut Args) -> Result<Command, Stop> {
             a.none(&g, "pool-serve takes no arguments")?;
             Command::PoolServe
         }
+        "pool-stage" => {
+            let g = a.given(USAGE, "", false)?;
+            a.none(&g, "pool-stage takes no arguments")?;
+            Command::PoolStage
+        }
         "version" => {
             let g = a.given(VERSION_USAGE, "", false)?;
             a.none(&g, "version takes no arguments")?;
@@ -773,6 +780,7 @@ pub mod tests {
             C::Stats(o) => format!("{o:?}"),
             C::Report(o) => format!("{o:?}"),
             C::PoolServe => "pool-serve".to_owned(),
+            C::PoolStage => "pool-stage".to_owned(),
             C::Version => "version".to_owned(),
             C::Help(h) => format!("help {:?}", h.and_then(|h| h.split(['\n', '[']).next())),
         };
@@ -782,7 +790,7 @@ pub mod tests {
     /// Each kept option; a run's options ending at its command's first word, whatever follows;
     /// an option after a command's operand (`trim <id> --to SIZE`); `--` before an id; helps.
     /// Mutation: keep reading a run's options after its first word, and the `make` row reddens;
-    /// require `--from` for `--age`, and the `--age` rows refuse; list `pool-serve` in the usage.
+    /// require `--from` for `--age`, and the `--age` rows refuse; list `pool-serve` or `pool-stage` in the usage.
     #[test]
     fn commands() {
         for (line, want) in cases(COMMANDS) {
@@ -797,7 +805,7 @@ pub mod tests {
         };
         assert_eq!((none.text(), none.msg), (USAGE.to_owned(), None));
         assert!(matches!(p("run --help"), Ok(C::Help(Some(RUN_HELP)))));
-        assert!(!USAGE.contains("pool-serve"));
+        assert!(!USAGE.contains("pool-s"));
     }
 
     const COMMANDS: &str = r#"
@@ -832,6 +840,7 @@ pub mod tests {
         report => ReportOpts { days: 7, json: false }
         report --days=30 --json => ReportOpts { days: 30, json: true }
         pool-serve => pool-serve
+        pool-stage => pool-stage
         version => version
         --version => version
         help => help None
@@ -909,6 +918,7 @@ pub mod tests {
         doctor x => doctor: unexpected arguments
         version extra => version takes no arguments
         pool-serve x => pool-serve takes no arguments
+        pool-stage x => pool-stage takes no arguments
         cancel xESC => "x\x1b" is not a ticket id (the id column of `coreslot status`)
         stop @x => "00000000000000000001-0000000002-000003x" is not a hold id (the id coreslot status shows on a hold's line)
     "#;

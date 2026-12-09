@@ -18,7 +18,8 @@ use coreslot_core::wire::names::TicketName;
 use coreslot_sys::event::EventLoop;
 use coreslot_sys::spawn::{Child, Group, Search, SpawnSpec, set_nonblocking};
 
-use super::send::repo_id;
+use super::corner::class;
+use super::send::{prepare_key, repo_id};
 use super::wire::{MarkReader, OfferRequest, POOL, PeerEvent, nonce};
 use crate::cli::{RunOpts, Where as Place};
 use crate::cmd::run::request::{Asked, container_program};
@@ -334,7 +335,8 @@ impl<'a> Pool<'a> {
         if hosts.is_empty() {
             return None;
         }
-        let (repo, subdir) = match repo_id(&std::env::current_dir().ok()?) {
+        let dir = std::env::current_dir().ok()?;
+        let (repo, subdir) = match repo_id(&dir) {
             Ok(id) => id,
             Err(e) => return say(&format!("coreslot: this run stays here: {}", e.0)),
         };
@@ -354,7 +356,8 @@ impl<'a> Pool<'a> {
             age_ms: 0,
             needs: asked.entry.needs.clone(),
             prepare: asked.entry.prepare.clone(),
-            key: None,
+            key: (asked.entry.prepare.as_deref().map(|p| class(Some(p))))
+                .and_then(|class| prepare_key(&dir, &class, &asked.entry.prepare_key).ok()),
             stage: false,
         };
         let end = || opts.timeout.and_then(|t| Instant::now().checked_add(t));
