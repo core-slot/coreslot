@@ -2,11 +2,13 @@
 //! starts the run's proxy, which waits in this machine's queue, and what the proxy reports goes
 //! back as marked lines until it ends, the home's lease does, or the home sends `go`. After `go`
 //! the session carries the command's output, then the end mark and the trailer with the verdict.
+//! A stage session checks a snapshot out and leaves its `prepare` running on its own.
 
 use std::ffi::OsString;
 use std::fs::File;
 use std::io::{self, PipeReader, PipeWriter, Read, Write};
 use std::os::fd::AsFd;
+use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -30,13 +32,31 @@ const SILENCE: Duration = Duration::from_secs(30);
 /// How long after the lease's SIGTERM the command's group gets SIGKILL.
 const GRACE: Duration = Duration::from_secs(5);
 const SIGKILL: i32 = 9;
-/// The argv before the command of a label with `prepare`, fixed when the offer is answered: it
-/// unsets `CORESLOT_POOL_RUN_DIR`, set for it alone, and `exec`s the command.
-const GO_WRAPPER: &str = "unset CORESLOT_POOL_RUN_DIR; exec \"$@\"";
+/// The argv before the command of a label with `prepare`, fixed when the offer is answered. It
+/// reads what `go` wrote in the run directory, named by `CORESLOT_POOL_RUN_DIR`, which is set for
+/// it alone and unset before anything runs. Unless the workspace's stamp has the key, it removes
+/// the stamp, runs `prepare` (a failure is written to `prepare-failed` and is its exit) and
+/// stamps after exit 0; then it `exec`s the command.
+const GO_WRAPPER: &str = r#"r=$CORESLOT_POOL_RUN_DIR; unset CORESLOT_POOL_RUN_DIR
+k=$(cat "$r/key") s=$(cat "$r/stamp")
+if [ -z "$k" ] || [ "$(cat "$s" 2>/dev/null)" != "$k" ]; then
+  rm -f "$s"
+  "${SHELL:-/bin/sh}" -c "$(cat "$r/prepare")" || { e=$?; echo $e > "$r/prepare-failed"; exit $e; }
+  echo "$k" > "$s"
+fi
+exec "$@""#;
+/// The command of a stage's `prepare`, given the key, the stamp's path and `prepare`, in the tree
+/// staged at `CORESLOT_POOL_TREE`. Unless a `go` has since moved the tree or stamped it, it
+/// removes the stamp, runs `prepare` and stamps after exit 0. It runs no command.
+const STAGE_WRAPPER: &str = r#"t=$CORESLOT_POOL_TREE; unset CORESLOT_POOL_TREE
+[ "$(git rev-parse -q --verify 'HEAD^{tree}')" = "$t" ] && [ "$(cat "$2" 2>/dev/null)" != "$1" ] || exit 0
+rm -f "$2"
+"${SHELL:-/bin/sh}" -c "$3" && echo "$1" > "$2""#;
 
 /// Reads the request, evicts what has aged in the corner, and answers in one line marked with
 /// the request's nonce; an eligible offer goes on with its proxy. A request without a nonce
-/// cannot be answered: that is said on stderr, 64.
+/// cannot be answered: that is said on stderr, 64. A stage answers nothing marked: it exits 0
+/// once staged, else says why on stderr, 70.
 pub fn run(io: &mut Io) -> ExitStatus {
     let got = Input::new().and_then(|mut input| Ok((input.request()?, input)));
     let (line, mut input) = match got {
@@ -55,6 +75,13 @@ pub fn run(io: &mut Io) -> ExitStatus {
         let _ = io.err(&format!("coreslot: pool-serve: eviction: {e}"));
     }
     let (event, req) = answer(value, &corner);
+    if let Some(req) = req.as_ref().filter(|req| req.stage) {
+        let Err(e) = stage((req, &corner), &event, &mut input) else {
+            return ExitStatus::Ok;
+        };
+        let said = io.err(&format!("coreslot: pool-serve: stage: {e}"));
+        return said.map_or_else(|s| s, |()| ExitStatus::Internal);
+    }
     match (say(io, &nonce, &event), event, req) {
         (ExitStatus::Ok, PeerEvent::Offer { eligible: true, .. }, Some(req)) => {
             offered(io, &nonce, (&req, &corner), &mut input)
@@ -76,7 +103,6 @@ fn answer(value: Value, corner: &Corner) -> (PeerEvent, Option<OfferRequest>) {
     }
     match serde_json::from_value::<OfferRequest>(value) {
         Err(_) => (withdrawn("invalid"), None),
-        Ok(req) if req.stage => (withdrawn("stage"), None),
         Ok(req) => match answer_offer(&req, corner) {
             Ok(event) | Err(event) => (event, Some(req)),
         },
@@ -123,7 +149,7 @@ fn offered(
         let left = req
             .timeout_s
             .map(|s| s.saturating_sub(offered.elapsed().as_secs()).max(1));
-        let start = setup((req, corner), input, &go, left);
+        let start = setup((req, corner), input, &go, (left, &run.path));
         return went(io, nonce, (&child, to, run), input, start);
     }
     let lapsed = !matches!(end, Ok(End::Exited));
@@ -144,17 +170,38 @@ fn offered(
     say(io, nonce, &withdrawn(why))
 }
 
-/// What `go <commit> <n>` asks: the pack of its `n` bytes in the store, a workspace of the run's
-/// class checked out at the snapshot, and the start line for the proxy's 4, which gives the
-/// command `left` of the home's `--timeout`.
+/// What `go <commit> <n>` asks: the workspace of `workspace`, what `GO_WRAPPER` reads in the run
+/// directory `run`, and the start line for the proxy's 4, which gives the command `left` of the
+/// home's `--timeout`.
 fn setup(
     (req, corner): (&OfferRequest, &Corner),
     input: &mut Input,
     go: &[u8],
-    left: Option<u64>,
+    (left, run): (Option<u64>, &Path),
 ) -> io::Result<(Workspace, Vec<u8>)> {
-    let go = String::from_utf8_lossy(go);
-    let (commit, n) = match go.split(' ').collect::<Vec<_>>()[..] {
+    let (ws, _) = workspace((req, corner), input, go)?;
+    if let Some(prepare) = &req.prepare {
+        // None of it is secret: the key is a digest of `prepare`'s inputs.
+        std::fs::write(run.join("prepare"), prepare)?;
+        std::fs::write(run.join("key"), req.key.as_deref().unwrap_or_default())?;
+        std::fs::write(run.join("stamp"), ws.stamp.as_os_str().as_bytes())?;
+    }
+    let dir = serde_json::to_value(ws.tree.join(&req.subdir))?;
+    let tmp = serde_json::to_value(&ws.tmp)?;
+    let line = json!({"dir": dir, "tmpdir": tmp, "timeout_s": left});
+    Ok((ws, format!("{line}\n").into_bytes()))
+}
+
+/// For `<commit> <n>`, the pack of its `n` bytes in the store, and a workspace of the run's class
+/// checked out at the commit, the one `take` prefers for the key and the commit's tree; and the
+/// tree.
+fn workspace(
+    (req, corner): (&OfferRequest, &Corner),
+    input: &mut Input,
+    words: &[u8],
+) -> io::Result<(Workspace, String)> {
+    let words = String::from_utf8_lossy(words);
+    let (commit, n) = match words.split(' ').collect::<Vec<_>>()[..] {
         [commit, n] if valid_commit(commit) => (commit, n.parse().map_err(io::Error::other)?),
         _ => return Err(io::ErrorKind::InvalidInput.into()),
     };
@@ -167,10 +214,62 @@ fn setup(
     };
     let ws = corner.take(&req.repo, &class(req.prepare.as_deref()), want)?;
     ws.checkout(&store, commit)?;
-    let dir = serde_json::to_value(ws.tree.join(&req.subdir))?;
-    let tmp = serde_json::to_value(&ws.tmp)?;
-    let line = json!({"dir": dir, "tmpdir": tmp, "timeout_s": left});
-    Ok((ws, format!("{line}\n").into_bytes()))
+    Ok((ws, tree))
+}
+
+/// A stage of an offer this machine can take: `pack <commit> <n>` and the pack, a workspace
+/// checked out at the commit and let go; then, unless its stamp has the key, `prepare` started
+/// as a budgeted run that takes the workspace's lock without waiting once admitted (busy, it
+/// skips), in the tree, in a session of its own with no descriptor of this one: it outlives the
+/// session and the home, and nothing waits for it.
+fn stage(
+    (req, corner): (&OfferRequest, &Corner),
+    event: &PeerEvent,
+    input: &mut Input,
+) -> io::Result<()> {
+    if !matches!(event, PeerEvent::Offer { eligible: true, .. }) {
+        return Err(io::Error::other(format!("not taken here: {event:?}")));
+    }
+    let line = input.request()?;
+    let words = line
+        .strip_prefix(b"pack ")
+        .ok_or(io::ErrorKind::InvalidInput)?;
+    let (ws, tree) = workspace((req, corner), input, words)?;
+    let due = req
+        .key
+        .as_ref()
+        .filter(|&key| ws.stamp_key().as_ref() != Some(key));
+    let (dir, stamp) = (ws.tree.clone(), ws.stamp.clone());
+    ws.release();
+    let (Some(prepare), Some(key)) = (&req.prepare, due) else {
+        return Ok(());
+    };
+    let mut lock = dir.clone().into_os_string();
+    lock.push(".lock");
+    // The label last, as a word of its own: it may hold a space.
+    let head = format!(
+        "run --age={} --restart=yes --timeout=30m --label",
+        req.age_ms
+    );
+    let mut args: Vec<OsString> = head.split(' ').map(OsString::from).collect();
+    let label = format!("{}:prepare", req.label);
+    args.extend([label.into(), "--lock".into(), lock, "--".into()]);
+    args.extend(["/bin/sh", "-c", STAGE_WRAPPER, "sh", key].map(OsString::from));
+    args.extend([stamp.into_os_string(), prepare.into()]);
+    let mut env: Vec<(OsString, OsString)> = std::env::vars_os().collect();
+    env.push(("CORESLOT_POOL_TREE".into(), tree.into()));
+    std::env::set_current_dir(&dir)?;
+    let (null, exe) = (File::open("/dev/null")?, std::env::current_exe()?);
+    let child = Child::spawn(&SpawnSpec {
+        program: exe.as_os_str(),
+        args: &args,
+        env: &env,
+        pass: &[(0, null.as_fd()), (1, null.as_fd()), (2, null.as_fd())],
+        group: Group::Session,
+        close_others: true,
+        search: Search::NoRelativeEntries,
+    });
+    child.map(drop).map_err(|_| io::ErrorKind::NotFound.into())
 }
 
 /// After `go`: the start line on the proxy's 4, or on a failure of `start` its 4 closed and the

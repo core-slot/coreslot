@@ -59,10 +59,10 @@ fn serve(state: &Path, line: &str) -> (i32, String) {
     (out.status.code().unwrap_or(-1), text)
 }
 
-/// `pool-serve` answers one request with one line marked with its nonce: an offer, `stage` for a
-/// stage request, `protocol` for another pool number whatever its other keys, and `invalid` for
-/// one it cannot read; and it removes a killed session's run directory first. Mutation: start
-/// the session without the eviction.
+/// `pool-serve` answers one request with one line marked with its nonce: an offer, `protocol` for
+/// another pool number whatever its other keys, and `invalid` for one it cannot read; and it
+/// removes a killed session's run directory first. Mutation: start the session without the
+/// eviction.
 #[test]
 fn serve_answers_one_offer() {
     let s = Scratch::new("serve");
@@ -75,8 +75,7 @@ fn serve_answers_one_offer() {
         "argv": ["sh"], "subdir": "", "restart": "no", "mem_mib": null, "timeout_s": null,
         "age_ms": 0, "needs": [], "prepare": null, "key": null, "stage": false,
     });
-    let (mut stage, mut other, mut bad) = (offer.clone(), offer.clone(), offer.clone());
-    stage["stage"] = json!(true);
+    let (mut other, mut bad) = (offer.clone(), offer.clone());
     other["pool"] = json!(3);
     other.as_object_mut().unwrap().remove("label");
     bad["argv"] = json!("sh");
@@ -86,7 +85,6 @@ fn serve_answers_one_offer() {
             offer,
             r#"{"ev":"offer","eligible":true,"missing":[],"bases":[],"prepared":false}"#.into(),
         ),
-        (stage, withdrawn("stage")),
         (other, withdrawn("protocol")),
         (bad, withdrawn("invalid")),
     ];
