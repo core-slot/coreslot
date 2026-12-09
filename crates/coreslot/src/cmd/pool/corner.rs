@@ -356,9 +356,14 @@ impl Workspace {
 
 /// A workspace's class: `plain` without `prepare`, else 16 hex of a 64-bit FNV-1a of it.
 pub fn class(prepare: Option<&str>) -> String {
-    let fnv = |h: u64, b: u8| (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3);
-    let hash = |p: &str| format!("{:016x}", p.bytes().fold(0xcbf2_9ce4_8422_2325, fnv));
+    let hash = |p: &str| format!("{:016x}", fnv1a(p.as_bytes()));
     prepare.map_or_else(|| "plain".into(), hash)
+}
+
+/// The 64-bit FNV-1a of `bytes`.
+pub fn fnv1a<'a>(bytes: impl IntoIterator<Item = &'a u8>) -> u64 {
+    let fnv = |h: u64, b: &u8| (h ^ u64::from(*b)).wrapping_mul(0x0100_0000_01b3);
+    bytes.into_iter().fold(0xcbf2_9ce4_8422_2325, fnv)
 }
 
 /// `git <-C or --git-dir> <path> <args>` to its end with this process's environment (in
