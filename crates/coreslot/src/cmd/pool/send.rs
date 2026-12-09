@@ -2,22 +2,29 @@
 
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File};
-use std::io::{self, BufRead, Read, Seek, Write};
+use std::io::{self, BufRead, PipeWriter, Read, Seek, Write};
 use std::os::fd::AsFd;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread::Thread;
 use std::time::{Duration, Instant, SystemTime};
 
 use coreslot_core::config;
 use coreslot_core::spec::{PoolName, Untrusted};
 use coreslot_core::wire::escape::escape_human;
-use coreslot_sys::spawn::{Captured, Exit, Input, Output, capture};
+use coreslot_sys::event::{Event, EventLoop};
+use coreslot_sys::spawn::{Captured, Exit, Input, Output, capture, set_nonblocking};
 use serde::Deserialize;
 
-use super::caller::ssh_command;
+use super::caller::{BEAT_EVERY, Session, drain, ssh_command};
 use super::corner::fnv1a;
-use super::wire::{LINE_MAX, OfferRequest, nonce, valid_commit};
+use super::wire::{LINE_MAX, OfferRequest, StreamFilter, Verdict, go_line, nonce, valid_commit};
 use crate::cmd::run::label::repo_name;
+use crate::cmd::run::signals;
+use crate::cmd::run::wait::Taken;
 use crate::exit::{ExitStatus, Io};
+use crate::support::RealClock;
+use crate::text::duration_text;
 
 /// The longest the sendability check's `git` may take, in all.
 const GIT_DEADLINE: Duration = Duration::from_secs(2);
@@ -31,6 +38,8 @@ const SECRETS: [&str; 7] = [
 ];
 /// A file this old in `out/` is a killed run's.
 const STALE: Duration = Duration::from_secs(3600);
+/// Whether this run has named the files its snapshots leave here.
+static LEFT_SAID: AtomicBool = AtomicBool::new(false);
 /// The snapshot's identity and date: one tree on one `HEAD` is one commit.
 const IDENTITY: [(&str, &str); 6] = [
     ("GIT_AUTHOR_NAME", "coreslot"),
@@ -45,8 +54,6 @@ const IDENTITY: [(&str, &str); 6] = [
 /// the untracked files it left here.
 pub struct Snapshot {
     pub commit: String,
-    #[allow(dead_code)] // `go` sends it.
-    pub subdir: String,
     pub left_out: Vec<String>,
 }
 
@@ -117,7 +124,7 @@ pub fn repo_id(dir: &Path) -> Result<(String, String), NotSendable> {
 /// `corner/out/`, removed after; ignored files and the secret-looking names stay here. The user's
 /// index, stash and `HEAD` are untouched. Not sendable as [`repo_id`] says, or when git fails.
 pub fn snapshot(dir: &Path, corner: &Path) -> Result<Snapshot, NotSendable> {
-    let (_, subdir) = repo_id(dir)?;
+    repo_id(dir)?;
     let failed = NotSendable("its snapshot could not be made");
     let end = Instant::now() + BUILD_DEADLINE;
     let real = git(dir, &["rev-parse", "--git-path", "index"], end).ok_or(failed)?;
@@ -155,7 +162,6 @@ pub fn snapshot(dir: &Path, corner: &Path) -> Result<Snapshot, NotSendable> {
     let commit = git_with(dir, &args, &identity, end).ok_or(failed)?;
     Ok(Snapshot {
         commit: commit.trim_end().to_owned(),
-        subdir,
         left_out: left_out.split_terminator('\0').map(String::from).collect(),
     })
 }
@@ -215,7 +221,8 @@ struct Stage {
 /// `coreslot pool-stage` (hidden): reads one line `{host, request, bases}`, takes a snapshot of
 /// its working directory and ships the request, `pack <commit> <n>` and the thin pack from one
 /// unlinked file in `pool/out/` as ssh's stdin, its stdout and stderr nowhere. Its status is
-/// ssh's; one that cannot ship says why on stderr, 70.
+/// ssh's, and after ssh's 0 its stdout names the commit; one that cannot ship says why on
+/// stderr, 70.
 pub fn stage_main(io: &mut Io) -> ExitStatus {
     match stage(io) {
         Ok(Exit::Code(code)) => ExitStatus::Child(code),
@@ -245,14 +252,7 @@ fn stage(io: &mut Io) -> Result<Exit, String> {
         .join("pool");
     let dir = std::env::current_dir().map_err(|e| e.to_string())?;
     let snap = snapshot(&dir, &corner).map_err(|e| e.0)?;
-    if !snap.left_out.is_empty() {
-        let line = format!(
-            "coreslot: left on this machine: {}",
-            snap.left_out.join(", ")
-        );
-        let line = escape_human(&Untrusted::new(line.into_bytes()));
-        let _ = io.err(&line);
-    }
+    say_left_out(io, &snap.left_out);
     let shipped = (|| {
         let (mut pack, n) = pack(&dir, &corner, &snap.commit, &bases)?;
         (request.nonce, request.stage) = (nonce(), true);
@@ -275,7 +275,187 @@ fn stage(io: &mut Io) -> Result<Exit, String> {
             0,
         )
     })();
-    shipped.map(|out| out.exit).map_err(|e| e.to_string())
+    let exit = shipped.map(|out| out.exit).map_err(|e| e.to_string())?;
+    if exit == Exit::Code(0) {
+        let _ = io.out(&snap.commit);
+    }
+    Ok(exit)
+}
+
+/// Names the files a snapshot left on this machine, escaped, in one line.
+fn say_left_out(io: &mut Io, left_out: &[String]) {
+    if !left_out.is_empty() {
+        let line = format!("coreslot: left on this machine: {}", left_out.join(", "));
+        let _ = io.err(&escape_human(&Untrusted::new(line.into_bytes())));
+    }
+}
+
+/// How a run sent to a peer ended there.
+pub enum Sent {
+    Exit(ExitStatus),
+    /// Lost before its command started there: back in the queue at its first arrival, the host
+    /// backed off from when the session failed.
+    Requeue {
+        back_off: bool,
+    },
+}
+
+/// Sends the run `t` took. Its snapshot and the thin pack against the peer's bases and the
+/// staged commit are built while a thread beats the lease, stopped and joined before `go` is
+/// written. Then `go` and the pack, and the command's output and verdict, relayed until both
+/// marks are in. A failure before the pack's last byte, or `refused`, puts the run back in the
+/// queue; after it a loss is 69, said in a line; a signal that ends a wait closes the session.
+pub fn go(mut t: Taken, corner: &Path, events: &mut EventLoop, io: &mut Io) -> Sent {
+    let Some(stdin) = t.session.stdin.take() else {
+        return requeue(io, &t.host, true);
+    };
+    let mut bases = std::mem::take(&mut t.session.bases);
+    bases.extend(t.staged.take());
+    let stop = AtomicBool::new(false);
+    // The lease is never silent at `go`: the thread beats at once and every 5 s on a borrowed
+    // descriptor, and the guard stops it when the build ends, however it ends.
+    let built = std::thread::scope(|scope| {
+        let beat = scope.spawn(|| beats(&stdin, &stop));
+        let _stop = StopBeat(&stop, beat.thread());
+        let dir = std::env::current_dir().ok()?;
+        let snap = snapshot(&dir, corner).ok()?;
+        let (pack, n) = pack(&dir, corner, &snap.commit, &bases).ok()?;
+        Some((snap, pack, n))
+    });
+    let Some((snap, mut pack, n)) = built else {
+        return requeue(io, &t.host, false);
+    };
+    if !LEFT_SAID.swap(true, Ordering::Relaxed) {
+        say_left_out(io, &snap.left_out);
+    }
+    let mut to = &stdin;
+    let written = set_nonblocking(stdin.as_fd(), false)
+        .and_then(|()| to.write_all(&go_line(&snap.commit, n)))
+        .and_then(|()| io::copy(&mut pack, &mut to));
+    if written.is_err() {
+        return requeue(io, &t.host, true);
+    }
+    let waited = RealClock.now().wall.0.saturating_sub(t.first_arrival.0);
+    let waited = duration_text(Duration::from_nanos(u64::try_from(waited).unwrap_or(0)));
+    let host = t.host.as_str();
+    let _ = io.err(&format!("coreslot: sent to {host} (waited {waited} here)"));
+    let lost = |io: &mut Io, why: String| {
+        let _ = io.err(&format!("coreslot: {why}"));
+        Sent::Exit(ExitStatus::Unavailable)
+    };
+    match relay(&mut t.session, &stdin, events, io) {
+        Err(sig) => Sent::Exit(ExitStatus::ChildSignal(sig)),
+        Ok(Some(Verdict::Exit(n))) => Sent::Exit(ExitStatus::Child(n)),
+        Ok(Some(Verdict::Refused)) => requeue(io, host, false),
+        Ok(Some(Verdict::LostLease)) => lost(
+            io,
+            format!("{host} ended the run: no word from this machine for 30 s"),
+        ),
+        Ok(Some(Verdict::LostWorker)) => lost(
+            io,
+            format!("coreslot on {host} died mid-run; the command's group was ended there"),
+        ),
+        Ok(Some(Verdict::LostPrepare(n))) => {
+            lost(io, format!("prepare failed on {host} (exit {n})"))
+        }
+        Ok(None) => {
+            let why = match t.session.child.try_reap() {
+                Ok(Some((Exit::Code(n), _))) => format!("ssh exited {n}"),
+                Ok(Some((Exit::Signal(n), _))) => format!("ssh ended by signal {n}"),
+                _ => "its streams ended".into(),
+            };
+            lost(
+                io,
+                format!(
+                    "{host} lost mid-run ({why}); it may still be running there: up to 35 s \
+                     while that machine is awake, longer if it sleeps"
+                ),
+            )
+        }
+    }
+}
+
+/// The line of a run back in the queue.
+fn requeue(io: &mut Io, host: &str, back_off: bool) -> Sent {
+    let _ = io.err(&format!(
+        "coreslot: {host} did not take the run; back in the queue here"
+    ));
+    Sent::Requeue { back_off }
+}
+
+/// Writes an empty line on `to` at once and then every 5 s until `stop`; a failed write ends it.
+fn beats(mut to: &PipeWriter, stop: &AtomicBool) {
+    while !stop.load(Ordering::Acquire) && to.write(b"\n").is_ok() {
+        let due = Instant::now() + BEAT_EVERY;
+        while !stop.load(Ordering::Acquire)
+            && let Some(left) = due.checked_duration_since(Instant::now())
+        {
+            std::thread::park_timeout(left);
+        }
+    }
+}
+
+/// Stops the beat thread when it is dropped: the flag set, the thread woken.
+struct StopBeat<'a>(&'a AtomicBool, &'a Thread);
+
+impl Drop for StopBeat<'_> {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+        self.1.unpark();
+    }
+}
+
+/// Passes the session's stdout and stderr on, each through its filter, beating the lease every
+/// 5 s on a 1 s timer, until both marks are in or both streams have ended: the trailer's verdict,
+/// `None` without both marks; a signal that ends a wait ends it with that signal.
+fn relay(
+    s: &mut Session,
+    stdin: &PipeWriter,
+    events: &mut EventLoop,
+    io: &mut Io,
+) -> Result<Option<Verdict>, i32> {
+    let streams = [s.stdout.take(), s.stderr.take()];
+    let mut streams = streams.map(|r| (r, StreamFilter::new(&s.nonce), None));
+    for reader in streams.iter().filter_map(|s| s.0.as_ref()) {
+        // Already watched for the wait on Linux, where a second watch fails and is not needed.
+        let _ = events.watch_read(reader.as_fd(), 0);
+    }
+    let _ = events.arm_timer(Duration::from_secs(1));
+    let mut next_beat = Instant::now() + BEAT_EVERY;
+    let ended = loop {
+        let mut over = true;
+        for (i, (stream, filter, mark)) in streams.iter_mut().enumerate() {
+            let gone = drain(stream, |bytes| {
+                let (out, got) = filter.feed(bytes);
+                let _ = io.raw(i == 1, &out);
+                *mark = mark.take().or(got);
+            });
+            over &= gone || mark.is_some();
+        }
+        if over {
+            break Ok(());
+        }
+        match events.wait(None) {
+            Ok(Some(Event::Signal(sig))) if signals::between_steps(sig) => break Err(sig),
+            Ok(Some(Event::Timer)) if Instant::now() >= next_beat => {
+                let _ = (&*stdin).write(b"\n");
+                next_beat = Instant::now() + BEAT_EVERY;
+            }
+            Err(_) => std::thread::sleep(Duration::from_millis(100)),
+            _ => {}
+        }
+    };
+    let _ = events.disarm_timer();
+    ended?;
+    let [(_, out, end), (_, err, trailer)] = streams;
+    for (i, filter, marked) in [(false, out, end.is_some()), (true, err, trailer.is_some())] {
+        if !marked {
+            // A stream that ended without its mark: what was held back for one.
+            let _ = io.raw(i, &filter.finish());
+        }
+    }
+    let verdict = trailer.and_then(|t| Verdict::parse_trailer(&t, &s.nonce));
+    Ok(verdict.filter(|_| end.is_some()))
 }
 
 /// `corner/out/`, made when absent, every file in it older than an hour removed first.

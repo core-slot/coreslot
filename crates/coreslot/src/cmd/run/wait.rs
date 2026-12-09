@@ -43,7 +43,6 @@ pub enum Waited<'e> {
 }
 
 /// A run a peer took: what `go` needs once the pool is gone.
-#[allow(dead_code)] // `go` reads it.
 pub struct Taken {
     pub host: String,
     /// Moved out of the pool, which closes every other session.
