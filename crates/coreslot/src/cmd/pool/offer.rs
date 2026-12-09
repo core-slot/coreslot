@@ -7,16 +7,13 @@ use coreslot_core::spec::{Label, PoolName};
 use coreslot_sys::spawn::{Search, is_executable, resolve};
 
 use super::corner::{Corner, class};
-use super::wire::{OfferRequest, POOL, PeerEvent, valid_id, valid_relative};
+use super::wire::{OfferRequest, PeerEvent, valid_id, valid_relative};
 
 /// Validates the offer and answers it, reading only: `missing` names each need not found on
 /// `PATH`, and the command's program when it has no slash; `bases` are the store's of `repo`
 /// when there is one; `prepared` says a free workspace is stamped with the key.
 pub fn answer_offer(req: &OfferRequest, corner: &Corner) -> Result<PeerEvent, PeerEvent> {
     let withdrawn = |why: &str| PeerEvent::Withdrawn { why: why.into() };
-    if req.pool != POOL {
-        return Err(withdrawn("protocol"));
-    }
     // Checks against a caller bug, not an adversary: names and paths that stay in the corner, a
     // key that is an object id or none, and the label as `coreslot run` takes it.
     let valid = PoolName::new(&req.caller).is_some()
@@ -138,8 +135,8 @@ mod tests {
         assert!(!read(&other, &corner).2);
     }
 
-    /// Another pool number is `protocol`; a caller, subdir, key or label that `coreslot run`
-    /// would not take is `invalid`. Mutations: compare no pool number; take a key unchecked.
+    /// A caller, subdir, key or label that `coreslot run` would not take is `invalid`. Mutation:
+    /// take a key unchecked.
     #[test]
     fn offer_answers_its_protocol() {
         let corner = Corner::new(Path::new("/nonexistent"));
@@ -151,7 +148,6 @@ mod tests {
                 other => panic!("{other:?}"),
             }
         };
-        assert_eq!(why(|r| r.pool = POOL + 1), "protocol");
         let invalid: [fn(&mut OfferRequest); 4] = [
             |r| r.caller = "../x".into(),
             |r| r.subdir = "/a".into(),

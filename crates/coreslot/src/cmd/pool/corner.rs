@@ -8,7 +8,6 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
-use coreslot_core::spec::PoolName;
 use coreslot_sys::fs::try_lock_exclusive;
 use coreslot_sys::spawn::{Input, Output};
 
@@ -134,7 +133,7 @@ impl Corner {
     }
 
     /// The tips of `refs/coreslot/last/*` in the store of `repo`, none when there is no store;
-    /// it makes nothing. Each is a commit id, others dropped, before they reach the home's git.
+    /// it makes nothing.
     pub fn bases(&self, repo: &str) -> io::Result<Vec<String>> {
         let git_dir = self.repos().join(format!("{repo}.git"));
         if !git_dir.join("HEAD").exists() {
@@ -146,8 +145,8 @@ impl Corner {
             "refs/coreslot/last/",
         ];
         let out = git(("--git-dir", &git_dir), &each)?;
-        let mut tips: Vec<String> = (String::from_utf8_lossy(&out).lines())
-            .filter(|l| valid_id(l))
+        let mut tips: Vec<String> = String::from_utf8_lossy(&out)
+            .lines()
             .map(String::from)
             .collect();
         tips.sort_unstable();
@@ -222,9 +221,7 @@ impl Corner {
         let path = runs.join(nonce());
         fs::create_dir(&path)?;
         let lock = open_lock(&path.join(".lock"))?;
-        if !try_lock_exclusive(lock.as_fd())? {
-            return Err(io::ErrorKind::WouldBlock.into());
-        }
+        try_lock_exclusive(lock.as_fd())?;
         Ok(RunDir { path, _lock: lock })
     }
 }
@@ -240,9 +237,6 @@ impl Store {
     /// `refs/coreslot/last/<caller>` at `commit`; above 50 packs, repacks. With `n` 0 there is no
     /// pack: `commit` is one the store has, and `update-ref` refuses one it lacks.
     pub fn add_pack(&self, input: impl Read, n: u64, caller: &str, commit: &str) -> io::Result<()> {
-        if PoolName::new(caller).is_none() || !valid_id(commit) {
-            return Err(io::ErrorKind::InvalidInput.into());
-        }
         let at = ("--git-dir", self.git_dir.as_path());
         if n > 0 {
             // What follows the pack on a session's stdin is not the pack's, so git reads a copy.
@@ -319,10 +313,6 @@ impl Workspace {
     /// Checks the tree out at `commit`. It is made on first use with the store's objects as its
     /// alternates, and made again when half-made: no worktree registration can go stale.
     pub fn checkout(&self, store: &Store, commit: &str) -> io::Result<()> {
-        // A check against a caller bug; it also keeps a leading `-` from reaching git.
-        if !valid_id(commit) {
-            return Err(io::ErrorKind::InvalidInput.into());
-        }
         let dot_git = self.tree.join(".git");
         if !dot_git.join("HEAD").exists() {
             gone(fs::remove_dir_all(&self.tree))?;
