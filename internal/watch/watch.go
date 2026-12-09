@@ -92,6 +92,7 @@ type Sample struct {
 	Host        memsample.HostReading `json:"host"`
 	Jobs        []Job                 `json:"jobs"`
 	Live        []string              `json:"live,omitempty"` // every live hold, running or not
+	Oldest      string                `json:"-"`              // the oldest live job, running or not
 	RoomMiB     int64                 `json:"room_mib"`
 	ShortMiB    int64                 `json:"short_mib"`
 	HeadroomMiB int64                 `json:"-"`

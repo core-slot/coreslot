@@ -66,12 +66,11 @@ func Keeps(j Job, rec Kept, seen bool, nowNS int64) (Kept, bool) {
 // and the next victim alone covers what the round must free, holds at least minFootprintMiB and has
 // done less CPU work: one substitute, never a chain; a floor round keeps nothing and takes every
 // learned victim first, then the learning ones. It returns kept with the record of the job it kept.
-func StopList(jobs []Job, floor bool, shortMiB int64, kept map[string]Kept, atNS int64) ([]string, map[string]Kept) {
-	newest := slices.Clone(jobs)
+func StopList(jobs []Job, oldest string, floor bool, shortMiB int64, kept map[string]Kept, atNS int64) ([]string, map[string]Kept) {
+	newest := slices.DeleteFunc(slices.Clone(jobs), func(j Job) bool { return j.Hold == oldest })
 	slices.SortStableFunc(newest, func(a, b Job) int {
 		return cmp.Or(cmp.Compare(b.ArrivalNS, a.ArrivalNS), cmp.Compare(b.Hold, a.Hold))
 	})
-	newest = newest[:max(len(newest)-1, 0)] // never the oldest
 	var stop []string
 	var freed int64
 	for _, learned := range []bool{true, false} {
