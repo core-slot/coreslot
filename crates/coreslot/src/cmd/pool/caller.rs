@@ -178,9 +178,10 @@ pub struct Session {
     answered: bool,
     pub bases: Vec<String>,
     pub prepared: bool,
-    /// The proxy waits there: it said `queued`, with `exp_s`.
+    /// The proxy waits there: it said `queued`, with `exp_s` and its arrival there.
     queued: bool,
     pub exp_s: Option<u64>,
+    arrival: Option<u64>,
     pub ready: Option<PeerEvent>,
 }
 
@@ -219,7 +220,9 @@ impl Session {
                 } => {
                     (self.answered, self.bases, self.prepared) = (true, bases, prepared);
                 }
-                PeerEvent::Queued { exp_s } => (self.exp_s, self.queued) = (exp_s, true),
+                PeerEvent::Queued { exp_s, arrival } => {
+                    (self.exp_s, self.arrival, self.queued) = (exp_s, arrival, true);
+                }
                 ready @ PeerEvent::Ready { .. } => self.ready = Some(ready),
                 PeerEvent::Withdrawn { why } => return Turn::Declined(format!("withdrawn: {why}")),
             }
@@ -363,6 +366,7 @@ impl<'a> Pool<'a> {
             key: (asked.entry.prepare.as_deref().map(|p| class(Some(p))))
                 .and_then(|class| prepare_key(&dir, &class, &asked.entry.prepare_key).ok()),
             stage: false,
+            ahead_of: None,
         };
         let end = || opts.timeout.and_then(|t| Instant::now().checked_add(t));
         kept.end = kept.end.or_else(end);
@@ -443,6 +447,7 @@ impl<'a> Pool<'a> {
             prepared: false,
             queued: false,
             exp_s: None,
+            arrival: None,
             ready: None,
         })
     }
@@ -503,12 +508,14 @@ impl<'a> Pool<'a> {
     fn stage(&mut self, name: &str, now: Instant) -> io::Result<()> {
         let host = self.hosts.iter().find(|(n, _)| n.as_str() == name);
         let host = host.ok_or(ErrorKind::NotFound)?.1.as_str();
-        let bases = self
-            .sessions
-            .get(name)
-            .map(|s| s.bases.clone())
-            .unwrap_or_default();
-        let line = json!({"host": host, "request": self.request(now), "bases": bases});
+        let session = self.sessions.get(name);
+        let bases = session.map(|s| s.bases.clone()).unwrap_or_default();
+        let ahead_of = session.and_then(|s| s.arrival);
+        let request = OfferRequest {
+            ahead_of,
+            ..self.request(now)
+        };
+        let line = json!({"host": host, "request": request, "bases": bases});
         let mut line = serde_json::to_vec(&line)?;
         line.push(b'\n');
         let ((in_r, in_w), (out_r, out_w)) = (io::pipe()?, io::pipe()?);

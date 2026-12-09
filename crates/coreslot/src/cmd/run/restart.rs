@@ -276,9 +276,11 @@ impl Around for Steps<'_, '_> {
     fn line(&mut self, w: &Waiting, snap: Option<&Snapshot>) {
         self.rec.waiting(self.req, w, snap);
         if let Some(a) = &mut self.awaiting {
+            let arrival = self.req.arrival.and_then(|a| u64::try_from(a.0).ok());
             a.say(&format!(
-                "wait {}",
-                or_dash(w.expected.map(|e| e.as_secs()))
+                "wait {} {}",
+                or_dash(w.expected.map(|e| e.as_secs())),
+                or_dash(arrival)
             ));
         }
     }

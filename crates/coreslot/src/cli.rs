@@ -7,8 +7,8 @@ use std::time::Duration;
 use coreslot_core::engine::cancel::TicketRef;
 use coreslot_core::engine::order::Place;
 use coreslot_core::spec::{
-    HoldName, Label, LabelError, MAX_LABEL_BYTES, Mib, PoolName, TicketId, Untrusted, parse_digits,
-    parse_size,
+    HoldName, Label, LabelError, MAX_LABEL_BYTES, Mib, PoolName, TicketId, Untrusted, WallNs,
+    parse_digits, parse_size,
 };
 use coreslot_core::wire::escape::escape_human;
 use coreslot_core::wire::names::TicketName;
@@ -59,6 +59,8 @@ pub struct RunOpts {
     pub from: Option<PoolName>,
     /// Valid alone too: a run that arrived this long ago.
     pub age: Option<Duration>,
+    /// Valid alone too, and over `--age`: a run that arrived at this wall time, in ns.
+    pub arrival: Option<WallNs>,
     pub awaits: bool,
     pub run_dir: Option<PathBuf>,
     /// Valid alone: a lock file taken without waiting once the run is admitted.
@@ -330,7 +332,7 @@ fn command(a: &mut Args) -> Result<Command, Stop> {
     Ok(match name.to_str().unwrap_or_default() {
         "run" => {
             let spec = "restart= mem= label= timeout= on-timeout= no-wait strict where= from= \
-                        age= await run-dir= lock=";
+                        age= arrival= await run-dir= lock=";
             let g = a.given(RUN_USAGE, spec, true)?;
             if g.operands.is_empty() {
                 return Err(a.fail("no command given"));
@@ -360,6 +362,7 @@ fn command(a: &mut Args) -> Result<Command, Stop> {
                 age: a
                     .convert(&g, "age", ms, "want milliseconds, 0 or more")?
                     .map(Duration::from_millis),
+                arrival: a.convert(&g, "arrival", wall_ns, "want nanoseconds, 0 or more")?,
                 awaits: g.flag("await"),
                 run_dir: a.convert(&g, "run-dir", abs, "want an absolute path")?,
                 lock: a.convert(&g, "lock", abs, "want an absolute path")?,
@@ -633,6 +636,13 @@ fn shown(v: &OsStr) -> String {
     escape_human(&Untrusted::new(v.as_encoded_bytes().to_vec()))
 }
 
+/// A wall time in ns, digits alone, that fits an `i64`.
+fn wall_ns(v: &OsStr) -> Option<WallNs> {
+    let digits =
+        Some(v.to_str()?).filter(|v| !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit()));
+    digits?.parse().ok().map(WallNs)
+}
+
 fn yes_no(v: &OsStr) -> Option<bool> {
     match v.as_encoded_bytes() {
         b"yes" => Some(true),
@@ -809,14 +819,15 @@ pub mod tests {
     }
 
     const COMMANDS: &str = r#"
-        run --restart=yes --mem 3G --label=a_b --timeout 1h30m --on-timeout run --no-wait --strict -- make -j8 => RunOpts { restart: Some(true), mem: Some(Mib(3072)), label: Some(Label([97, 95, 98])), timeout: Some(5400s), on_timeout: Run, no_wait: true, strict: true, place: Default, from: None, age: None, awaits: false, run_dir: None, lock: None, argv: ["make", "-j8"] }
-        run --restart no --label= --timeout=0 --on-timeout=fail true => RunOpts { restart: Some(false), mem: None, label: None, timeout: None, on_timeout: Fail, no_wait: false, strict: false, place: Default, from: None, age: None, awaits: false, run_dir: None, lock: None, argv: ["true"] }
-        run --restart=yes --restart=no --mem 1G make --mem 2G -- --json => RunOpts { restart: Some(false), mem: Some(Mib(1024)), label: None, timeout: None, on_timeout: Fail, no_wait: false, strict: false, place: Default, from: None, age: None, awaits: false, run_dir: None, lock: None, argv: ["make", "--mem", "2G", "--", "--json"] }
-        run -- --strict => RunOpts { restart: None, mem: None, label: None, timeout: None, on_timeout: Fail, no_wait: false, strict: false, place: Default, from: None, age: None, awaits: false, run_dir: None, lock: None, argv: ["--strict"] }
-        run --where local --from alpha --age 5000 --await --run-dir /r --lock /l -- true => RunOpts { restart: None, mem: None, label: None, timeout: None, on_timeout: Fail, no_wait: false, strict: false, place: Local, from: Some(PoolName("alpha")), age: Some(5s), awaits: true, run_dir: Some("/r"), lock: Some("/l"), argv: ["true"] }
-        run --where=auto --from examplemac true => RunOpts { restart: None, mem: None, label: None, timeout: None, on_timeout: Fail, no_wait: false, strict: false, place: Auto, from: Some(PoolName("examplemac")), age: None, awaits: false, run_dir: None, lock: None, argv: ["true"] }
-        run --age 5000 -- true => RunOpts { restart: None, mem: None, label: None, timeout: None, on_timeout: Fail, no_wait: false, strict: false, place: Default, from: None, age: Some(5s), awaits: false, run_dir: None, lock: None, argv: ["true"] }
-        run --age 5000 --lock /x -- true => RunOpts { restart: None, mem: None, label: None, timeout: None, on_timeout: Fail, no_wait: false, strict: false, place: Default, from: None, age: Some(5s), awaits: false, run_dir: None, lock: Some("/x"), argv: ["true"] }
+        run --restart=yes --mem 3G --label=a_b --timeout 1h30m --on-timeout run --no-wait --strict -- make -j8 => RunOpts { restart: Some(true), mem: Some(Mib(3072)), label: Some(Label([97, 95, 98])), timeout: Some(5400s), on_timeout: Run, no_wait: true, strict: true, place: Default, from: None, age: None, arrival: None, awaits: false, run_dir: None, lock: None, argv: ["make", "-j8"] }
+        run --restart no --label= --timeout=0 --on-timeout=fail true => RunOpts { restart: Some(false), mem: None, label: None, timeout: None, on_timeout: Fail, no_wait: false, strict: false, place: Default, from: None, age: None, arrival: None, awaits: false, run_dir: None, lock: None, argv: ["true"] }
+        run --restart=yes --restart=no --mem 1G make --mem 2G -- --json => RunOpts { restart: Some(false), mem: Some(Mib(1024)), label: None, timeout: None, on_timeout: Fail, no_wait: false, strict: false, place: Default, from: None, age: None, arrival: None, awaits: false, run_dir: None, lock: None, argv: ["make", "--mem", "2G", "--", "--json"] }
+        run -- --strict => RunOpts { restart: None, mem: None, label: None, timeout: None, on_timeout: Fail, no_wait: false, strict: false, place: Default, from: None, age: None, arrival: None, awaits: false, run_dir: None, lock: None, argv: ["--strict"] }
+        run --where local --from alpha --age 5000 --await --run-dir /r --lock /l -- true => RunOpts { restart: None, mem: None, label: None, timeout: None, on_timeout: Fail, no_wait: false, strict: false, place: Local, from: Some(PoolName("alpha")), age: Some(5s), arrival: None, awaits: true, run_dir: Some("/r"), lock: Some("/l"), argv: ["true"] }
+        run --where=auto --from examplemac true => RunOpts { restart: None, mem: None, label: None, timeout: None, on_timeout: Fail, no_wait: false, strict: false, place: Auto, from: Some(PoolName("examplemac")), age: None, arrival: None, awaits: false, run_dir: None, lock: None, argv: ["true"] }
+        run --age 5000 -- true => RunOpts { restart: None, mem: None, label: None, timeout: None, on_timeout: Fail, no_wait: false, strict: false, place: Default, from: None, age: Some(5s), arrival: None, awaits: false, run_dir: None, lock: None, argv: ["true"] }
+        run --age 5000 --lock /x -- true => RunOpts { restart: None, mem: None, label: None, timeout: None, on_timeout: Fail, no_wait: false, strict: false, place: Default, from: None, age: Some(5s), arrival: None, awaits: false, run_dir: None, lock: Some("/x"), argv: ["true"] }
+        run --age 5000 --arrival 7 -- true => RunOpts { restart: None, mem: None, label: None, timeout: None, on_timeout: Fail, no_wait: false, strict: false, place: Default, from: None, age: Some(5s), arrival: Some(WallNs(7)), awaits: false, run_dir: None, lock: None, argv: ["true"] }
         status --json --docker => StatusOpts { json: true, docker: true }
         cancel -- @ => cancel @
         cancel --label b => cancel label=b
@@ -896,6 +907,7 @@ pub mod tests {
         run --run-dir /r -- true => --await and --run-dir are only for a run with --from
         run --lock x -- true => --lock x: want an absolute path
         run --age 5s -- true => --age 5s: want milliseconds, 0 or more
+        run --arrival -7 -- true => --arrival -7: want nanoseconds, 0 or more
         run --from= true => --from : want a pool name: a-z, 0-9, '.' and '-', starting with a letter or digit, at most 63 bytes
         run --from .x true => --from .x: want a pool name: a-z, 0-9, '.' and '-', starting with a letter or digit, at most 63 bytes
         run --from aSPACEb true => --from a b: want a pool name: a-z, 0-9, '.' and '-', starting with a letter or digit, at most 63 bytes

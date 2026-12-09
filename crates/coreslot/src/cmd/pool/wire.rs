@@ -47,6 +47,9 @@ pub struct OfferRequest {
     pub key: Option<String>,
     /// A stage session: a pack follows, and no proxy starts.
     pub stage: bool,
+    /// A stage's: its run's proxy's arrival there, in ns on that machine's clock, which its
+    /// `prepare` goes just ahead of.
+    pub ahead_of: Option<u64>,
 }
 
 /// What a peer says before `go`, each as a marked line.
@@ -61,6 +64,8 @@ pub enum PeerEvent {
     },
     Queued {
         exp_s: Option<u64>,
+        /// The proxy's arrival, in ns on this machine's clock.
+        arrival: Option<u64>,
     },
     Ready {
         d_s: Option<u64>,
@@ -68,9 +73,7 @@ pub enum PeerEvent {
         forced: bool,
     },
     /// The proxy ended there: the name its refusal gave, or `protocol` or `invalid` for an offer.
-    Withdrawn {
-        why: String,
-    },
+    Withdrawn { why: String },
 }
 
 /// Before `go`: the events of the lines marked with one nonce, every other line dropped, as a
@@ -294,7 +297,10 @@ mod tests {
     /// Mutations: no length bound (the long line is yielded); no resynchronising after it.
     #[test]
     fn the_mark_reader_keeps_only_its_marked_lines() {
-        let event = PeerEvent::Queued { exp_s: Some(5) };
+        let event = PeerEvent::Queued {
+            exp_s: Some(5),
+            arrival: None,
+        };
         let json = serde_json::to_vec(&event).unwrap();
         let long = PeerEvent::Withdrawn {
             why: "x".repeat(LINE_MAX),
