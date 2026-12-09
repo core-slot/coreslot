@@ -493,7 +493,8 @@ fn round_list(
     now: HostNs,
 ) -> (Vec<HoldName>, BTreeMap<String, Kept>) {
     // The oldest live hold, running or not: a starved oldest spares no running hold in its place.
-    let open = |h: &&LiveHold| h.body.as_ref().is_some_and(|b| !b.child_exited);
+    // A run outside the budget (need 0) never counts, so the oldest budgeted job stays exempt.
+    let open = |h: &&LiveHold| matches!(&h.body, Some(b) if !b.child_exited && b.need.0 > 0);
     let key = |h: &&LiveHold| (h.body.as_ref().map(|b| b.arrival_ns), h.name.format());
     let oldest = live.iter().filter(open).min_by_key(key).map(|h| &h.name);
     let mut kept = d.kept.clone();
@@ -659,11 +660,11 @@ mod tests {
         holds.iter().min_by_key(|h| h.arrival_ns).map(|h| &h.name)
     }
 
-    /// `holds` as live holds whose commands run.
+    /// `holds` as live budgeted holds whose commands run.
     fn live(holds: &[RunningHold]) -> Vec<LiveHold> {
         let each = |h: &RunningHold| LiveHold {
             name: h.name.clone(),
-            ..hold(|b| b.arrival_ns = h.arrival_ns)
+            ..hold(|b| (b.arrival_ns, b.need) = (h.arrival_ns, Mib(1)))
         };
         holds.iter().map(each).collect()
     }
@@ -1129,6 +1130,23 @@ mod tests {
         assert_eq!((seqs(&preview), &d), (vec![2], &before));
         let round = choose(&mut d, &holds, &live, Mib(100), HostNs(77), 0, false).unwrap();
         assert_eq!((round.stop, kept_seqs(&d.kept)), (preview, vec![3]));
+    }
+
+    /// An older run outside the budget (need 0, its command alive) never counts as the oldest: the
+    /// round spares the oldest budgeted job. Mutation: include unbudgeted holds in the oldest.
+    #[test]
+    fn a_run_outside_the_budget_is_never_the_oldest() {
+        let holds = [victim(1, 1, 512, true), victim(2, 2, 512, true)];
+        let mut live = live(&holds);
+        let outside = hold(|b| b.arrival_ns = WallNs(0));
+        live.push(LiveHold {
+            name: named(0),
+            ..outside
+        });
+        let mut d = Detector::default();
+        d.level = Level::Floor;
+        let preview = stop_preview(&d, &holds, &live, Mib(1 << 20), HostNs(0));
+        assert_eq!(seqs(&preview), [2]);
     }
 
     /// Mutation: pruning by the running holds instead drops a hold that missed a tick.

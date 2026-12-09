@@ -12,11 +12,12 @@ current and the CLI surface.
 
 ### Fixed
 
-- A stop round at the memory floor could leave the newest job running and stop nothing. When the oldest job's own
-  coreslot run had not ticked for more than 6 s, which is likely at the floor, the round spared the next-oldest
-  running job in its place; with two jobs that was the only one it could stop. The round now spares only the oldest
-  live job whose command has not ended, running or not, so with that job starved it stops the newest one. `status`
-  names the next victim by the same rule, and so does the Go reference client.
+- A stop round, at the memory floor or at red, could spare the wrong job and leave the newest one running. When the
+  oldest job's own coreslot run had been starved for more than 6 s, the round spared the next-oldest running job in
+  its place; with two jobs it stopped nothing. The round now spares only the oldest job whose command has not ended,
+  starved or not, so it stops the newest one. A run outside the budget (fail-open or `--on-timeout run`) never counts
+  as the oldest, so the oldest budgeted job stays exempt while one runs. `status` names the next victim by the same
+  rule, and so does the Go reference client.
 
 ## v0.16.0 (2026-12-08)
 

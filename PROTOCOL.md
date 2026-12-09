@@ -150,7 +150,7 @@ Every conforming client MUST preserve these invariants:
 - **I6 one budget:** every client of format 8 reads the same holds and the same
   `watch.json` under the same admission lock.
 - **I7 own children only:** a stop round lists only running holds (section 23.3), never the oldest
-  live hold whose command has not ended, one whose `victim` is false nor one whose label has no normal share, and a run signals only the process group of its own
+  live hold whose command has not ended and whose `need_mib` is not 0, one whose `victim` is false nor one whose label has no normal share, and a run signals only the process group of its own
   command, only while it has not reaped it (section 23.5).
 
 ## 4. State directory and filesystem policy
@@ -2032,7 +2032,8 @@ that the next comparison starts afresh.
 
 A **running** hold is a live hold whose body is well-formed, whose `child_exited` is false and whose
 `sampled_ns` is at most 6 s old on the wall clock: its run still ticks. Any other live hold reserves
-memory (section 12) but is no job of the watchdog. For each running hold,
+memory (section 12) but is no job of the watchdog, save that one whose command has not ended and
+whose `need_mib` is not 0 can be the oldest live hold a stop round spares (section 23.5). For each running hold,
 `S = (d_sys + d_page_wait) / (d_user + d_sys + d_page_wait)`
 over its latest tick period. Its normal share `S0` is the median of `tick_share` (section 20, the same
 measure over the ticks whose gate was read and closed) over the last 20 counted runs of its label that report
@@ -2109,8 +2110,9 @@ has `victim` true. Rounds are one at a time.
 1. The ticker that advanced the detector writes the stop list into `detector.stop`, and the round's
    time into `detector.last_round_ns`. The list holds the **victims** from the newest arrival to the
    oldest: running holds whose `victim` is true, never the oldest live hold whose command has not
-   ended (`child_exited` false) by arrival, running or not (of equal arrivals the smallest hold name
-   counts as the oldest, and the greatest as the newest). A red
+   ended (`child_exited` false) and whose `need_mib` is not 0 by arrival, running or not (of equal
+   arrivals the smallest hold name counts as the oldest, and the greatest as the newest; a run
+   outside the budget never counts). A red
    round takes the victims that have a normal share (section 23.3). A floor round takes every
    such victim first and only then the learning ones, newest first within each. It takes victims
    until their footprints sum to at least the **shortage**, `max(margin + reserve − headroom, 0)` MiB
@@ -2155,7 +2157,7 @@ The oldest live hold whose command has not ended, a hold whose run did not decla
 CLI's `--restart=no`), a hold whose label has `no_restart`, container work, a hold marked
 do-not-stop and a run that shares coreslot's process group are never victims, and a hold that is learning (it has no normal share) is a victim of
 a floor round only. A run outside the budget (section 14, `--on-timeout run`) ticks nothing, so it
-is no running hold: it is never a victim, though its hold can be the oldest live hold. A run that finds its command ended
+is no running hold: it is never a victim, and its hold, with `need_mib` 0, is never the oldest. A run that finds its command ended
 by a `SIGKILL` it did not send does not restart it (section 24.3). The kill reaches the command's
 process group only: a descendant that left it (`setsid`, a daemon) survives the stop and may still
 hold memory, ports or files when the command comes back, although its footprint counted as freed.
