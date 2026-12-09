@@ -12,6 +12,7 @@ use coreslot_core::spec::PoolName;
 use coreslot_sys::fs::try_lock_exclusive;
 use coreslot_sys::spawn::{Input, Output};
 
+use super::send::unlinked;
 use super::wire::{nonce, valid_id};
 use crate::support;
 
@@ -94,7 +95,7 @@ impl Corner {
 
     /// The lowest free workspace of `class` preferring, in order: one stamped with `want.key` at
     /// the tree `want.tree`; one stamped with the key; any; else a new one. It touches the
-    /// mtimes of its lock and of the store's, and empties `.tmp/`, where a killed run's files are.
+    /// mtimes of its lock and of the store's, and empties `.tmp/`, where the last run's files are.
     pub fn take(&self, repo: &str, class: &str, want: Want<'_>) -> io::Result<Workspace> {
         let dir = self.dir.join("ws").join(repo);
         fs::create_dir_all(&dir)?;
@@ -245,9 +246,7 @@ impl Store {
         let at = ("--git-dir", self.git_dir.as_path());
         if n > 0 {
             // What follows the pack on a session's stdin is not the pack's, so git reads a copy.
-            let path = self.git_dir.join(format!("incoming-{}", nonce()));
-            let mut pack = File::create_new(&path)?;
-            fs::remove_file(&path)?;
+            let mut pack = unlinked(&self.git_dir)?;
             if io::copy(&mut input.take(n), &mut pack)? != n {
                 return Err(io::ErrorKind::UnexpectedEof.into());
             }
@@ -339,11 +338,6 @@ impl Workspace {
         git(at, &["checkout", "-q", "-f", "--detach", commit])?;
         // Without `-x`: ignored files, a `node_modules`, survive between runs.
         git(at, &["clean", "-ffdq"]).map(drop)
-    }
-
-    /// Empties `.tmp/` and lets go of the lock, after the verdict is read: never a drop's.
-    pub fn release(self) {
-        let _ = fs::remove_dir_all(&self.tmp);
     }
 
     /// The key the `prepare` stamp starts with, when it is one.
