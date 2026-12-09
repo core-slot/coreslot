@@ -221,6 +221,7 @@ impl<'a> Tick<'a> {
         if !self.listings.is_multiple_of(2) {
             return;
         }
+        hooks::point("tick.before-write");
         self.m.peak.tick(read);
         let (d, fresh) = deltas(&mut self.prev, &tree);
         let cpu = self.m.cpu_ns.get_or_insert(0);
@@ -394,8 +395,8 @@ impl<'a> Shared<'a> {
             .map_or(Mib(0), |hr| cfg.floor().saturating_sub(hr));
         let observe = cfg.mode == Mode::Observe;
         let round = host.map_or(Err(NoRound::Calm), |h| {
-            let d = &mut w.detector;
-            watch::choose(d, &self.running, short, h.wall_ns, post_kill_s(), observe)
+            let (d, at) = (&mut w.detector, h.wall_ns);
+            watch::choose(d, &self.running, &live, short, at, post_kill_s(), observe)
         });
         if cfg.telemetry {
             let readings = coreslot_sys::host::telemetry_readings();

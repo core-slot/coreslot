@@ -11,6 +11,7 @@ use serde_json::{Map, Value};
 
 use crate::memsample::{HostSample, gap};
 use crate::spec::{HoldName, HostNs, Mib, Ns, WallNs};
+use crate::store::holds::LiveHold;
 
 /// The detector's thresholds. They were configuration and are now the Go coreslot's defaults;
 /// calibration/README.md has the numbers.
@@ -443,6 +444,7 @@ pub struct StopRound {
 pub fn choose(
     d: &mut Detector,
     holds: &[RunningHold],
+    live: &[LiveHold],
     short: Mib,
     now: HostNs,
     post_kill_s: u64,
@@ -462,7 +464,7 @@ pub fn choose(
         }
     }
     let floor = d.level == Level::Floor;
-    let (stop, kept) = round_list(d, holds, short, now);
+    let (stop, kept) = round_list(d, holds, live, short, now);
     d.stop = stop.iter().filter_map(HoldName::format).collect();
     (d.kept, d.last_round_ns, d.observed, d.round_floor) = (kept, Some(now), observe, floor);
     Ok(StopRound { stop, floor })
@@ -471,8 +473,14 @@ pub fn choose(
 /// The holds a round at host time `now` would stop, at `d`'s level, as [`choose`] lists them,
 /// keep rule included, without starting the round: it writes nothing into `d`. `status` shows its
 /// first as the next victim.
-pub fn stop_preview(d: &Detector, holds: &[RunningHold], short: Mib, now: HostNs) -> Vec<HoldName> {
-    round_list(d, holds, short, now).0
+pub fn stop_preview(
+    d: &Detector,
+    holds: &[RunningHold],
+    live: &[LiveHold],
+    short: Mib,
+    now: HostNs,
+) -> Vec<HoldName> {
+    round_list(d, holds, live, short, now).0
 }
 
 /// The list of a round at `d`'s level and the keep records it would leave: the one path of
@@ -480,11 +488,18 @@ pub fn stop_preview(d: &Detector, holds: &[RunningHold], short: Mib, now: HostNs
 fn round_list(
     d: &Detector,
     holds: &[RunningHold],
+    live: &[LiveHold],
     short: Mib,
     now: HostNs,
 ) -> (Vec<HoldName>, BTreeMap<String, Kept>) {
+    // The oldest live hold, running or not: a starved oldest spares no running hold in its place.
+    // A run outside the budget (need 0) never counts, so the oldest budgeted job stays exempt.
+    let open = |h: &&LiveHold| matches!(&h.body, Some(b) if !b.child_exited && b.need.0 > 0);
+    let key = |h: &&LiveHold| (h.body.as_ref().map(|b| b.arrival_ns), h.name.format());
+    let oldest = live.iter().filter(open).min_by_key(key).map(|h| &h.name);
     let mut kept = d.kept.clone();
-    let stop = stop_list(holds, d.level == Level::Floor, short, &mut kept, now);
+    let floor = d.level == Level::Floor;
+    let stop = stop_list(holds, oldest, floor, short, &mut kept, now);
     (stop, kept)
 }
 
@@ -495,23 +510,24 @@ fn substitutes(next: &RunningHold, kept: &RunningHold, need: Mib) -> bool {
     next.footprint >= need.max(MIN_FOOTPRINT) && next.cpu_ns < kept.cpu_ns
 }
 
-/// The holds a round at `at` stops: victims, newest arrival first, never the oldest running hold,
-/// until their footprints sum to `max(short, 1)`. A red round takes learned victims only, and passes
-/// over the newest of them when it `keeps` and the next victim alone covers what the round must
-/// free, holds at least 128 MiB and has done less CPU work: one substitute, never a chain. A floor
-/// round keeps nothing and takes every learned victim first, then the learning ones. The record of
-/// a hold it kept goes into `kept`.
+/// The holds a round at `at` stops: victims, newest arrival first, never `oldest`, the oldest live
+/// hold, until their footprints sum to `max(short, 1)`. A red round takes learned victims only, and
+/// passes over the newest of them when it `keeps` and the next victim alone covers what the round
+/// must free, holds at least 128 MiB and has done less CPU work: one substitute, never a chain. A
+/// floor round keeps nothing and takes every learned victim first, then the learning ones. The
+/// record of a hold it kept goes into `kept`.
 fn stop_list(
     holds: &[RunningHold],
+    oldest: Option<&HoldName>,
     floor: bool,
     short: Mib,
     kept: &mut BTreeMap<String, Kept>,
     at: HostNs,
 ) -> Vec<HoldName> {
     let name = |h: &RunningHold| h.name.format().unwrap_or_default();
-    let mut newest: Vec<_> = holds.iter().map(|h| (h, name(h))).collect();
+    let others = holds.iter().filter(|h| Some(&h.name) != oldest);
+    let mut newest: Vec<_> = others.map(|h| (h, name(h))).collect();
     newest.sort_by(|a, b| (b.0.arrival_ns, &b.1).cmp(&(a.0.arrival_ns, &a.1)));
-    newest.pop(); // never the oldest
     let need = short.max(Mib(1));
     let (mut stop, mut freed) = (Vec::new(), Mib(0));
     for learned in [true, false] {
@@ -543,6 +559,7 @@ fn stop_list(
 #[allow(clippy::field_reassign_with_default)]
 mod tests {
     use super::*;
+    use crate::engine::reserve::tests::hold;
     use crate::spec::{Label, MonoNs, Pid};
     use serde_json::json;
 
@@ -638,9 +655,23 @@ mod tests {
         }
     }
 
+    /// The oldest of `holds`, as when every live hold is running.
+    fn oldest(holds: &[RunningHold]) -> Option<&HoldName> {
+        holds.iter().min_by_key(|h| h.arrival_ns).map(|h| &h.name)
+    }
+
+    /// `holds` as live budgeted holds whose commands run.
+    fn live(holds: &[RunningHold]) -> Vec<LiveHold> {
+        let each = |h: &RunningHold| LiveHold {
+            name: h.name.clone(),
+            ..hold(|b| (b.arrival_ns, b.need) = (h.arrival_ns, Mib(1)))
+        };
+        holds.iter().map(each).collect()
+    }
+
     fn listed(holds: &[RunningHold], floor: bool, short: u64) -> Vec<u32> {
-        let mut kept = BTreeMap::new();
-        seqs(&stop_list(holds, floor, Mib(short), &mut kept, HostNs(0)))
+        let (mut kept, first, at) = (BTreeMap::new(), oldest(holds), HostNs(0));
+        seqs(&stop_list(holds, first, floor, Mib(short), &mut kept, at))
     }
 
     /// One sample every 2 s, as the watchdog takes them, on a machine with room in swap.
@@ -947,13 +978,17 @@ mod tests {
     }
 
     /// Victims newest first until their footprints cover the shortage, at least one, never the
-    /// oldest, never a learning one in a red round. Mutation: list the oldest hold, and the round
-    /// of the oldest alone lists it.
+    /// oldest live hold, never a learning one in a red round. Mutation: list the oldest hold, and
+    /// the round of the oldest alone lists it. Mutation: take the oldest from the running holds
+    /// again, and the round whose oldest live hold is not running spares 1.
     #[test]
     fn stop_list_newest_first_never_the_oldest() {
         let four = [(1, 8192), (5, 307), (6, 410), (7, 512)];
         let mut holds = four.map(|(s, mib)| victim(s, i64::from(s), mib, true));
         assert_eq!(listed(&holds, false, 1024), [7, 6, 5]);
+        let (starved, mut kept, at) = (named(0), BTreeMap::new(), HostNs(0));
+        let all = stop_list(&holds, Some(&starved), false, Mib(1 << 20), &mut kept, at);
+        assert_eq!(seqs(&all), [7, 6, 5, 1]);
         assert_eq!(listed(&holds, false, 1 << 20), [7, 6, 5]);
         assert_eq!(listed(&holds, false, 0), [7]);
         assert!(listed(&holds[..1], false, 1024).is_empty());
@@ -1051,7 +1086,8 @@ mod tests {
         let other = kept(HostNs(0), 1.0);
         let round = |holds: &[RunningHold], short, floor| {
             let mut kept = BTreeMap::from([("other".to_owned(), other)]);
-            let stop = stop_list(holds, floor, Mib(short), &mut kept, HostNs(77));
+            let first = oldest(holds);
+            let stop = stop_list(holds, first, floor, Mib(short), &mut kept, HostNs(77));
             assert_eq!(kept.remove("other"), Some(other));
             (seqs(&stop), kept_seqs(&kept))
         };
@@ -1089,10 +1125,28 @@ mod tests {
         let mut d = Detector::default();
         d.level = Level::Red;
         let before = d.clone();
-        let preview = stop_preview(&d, &holds, Mib(100), HostNs(77));
+        let live = live(&holds);
+        let preview = stop_preview(&d, &holds, &live, Mib(100), HostNs(77));
         assert_eq!((seqs(&preview), &d), (vec![2], &before));
-        let round = choose(&mut d, &holds, Mib(100), HostNs(77), 0, false).unwrap();
+        let round = choose(&mut d, &holds, &live, Mib(100), HostNs(77), 0, false).unwrap();
         assert_eq!((round.stop, kept_seqs(&d.kept)), (preview, vec![3]));
+    }
+
+    /// An older run outside the budget (need 0, its command alive) never counts as the oldest: the
+    /// round spares the oldest budgeted job. Mutation: include unbudgeted holds in the oldest.
+    #[test]
+    fn a_run_outside_the_budget_is_never_the_oldest() {
+        let holds = [victim(1, 1, 512, true), victim(2, 2, 512, true)];
+        let mut live = live(&holds);
+        let outside = hold(|b| b.arrival_ns = WallNs(0));
+        live.push(LiveHold {
+            name: named(0),
+            ..outside
+        });
+        let mut d = Detector::default();
+        d.level = Level::Floor;
+        let preview = stop_preview(&d, &holds, &live, Mib(1 << 20), HostNs(0));
+        assert_eq!(seqs(&preview), [2]);
     }
 
     /// Mutation: pruning by the running holds instead drops a hold that missed a tick.
@@ -1125,7 +1179,8 @@ mod tests {
         let mut d = Detector::default();
         d.level = Level::Red;
         let round = |d: &mut Detector, holds, s, observe| {
-            choose(d, holds, Mib(100), at(s), 15, observe).map(|r| (seqs(&r.stop), r.floor))
+            let round = choose(d, holds, &live(holds), Mib(100), at(s), 15, observe);
+            round.map(|r| (seqs(&r.stop), r.floor))
         };
         assert_eq!(round(&mut d, &holds, 0, false), Ok((vec![2], false)));
         assert_eq!(d.last_round_ns, Some(at(0)));
