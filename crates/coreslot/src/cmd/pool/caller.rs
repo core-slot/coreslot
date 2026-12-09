@@ -486,8 +486,7 @@ impl<'a> Pool<'a> {
 
     /// Starts `coreslot pool-stage` for the peer `name` in the run's directory: on its stdin the
     /// line `{host, request, bases}`, on its stdout the commit it shipped; its stderr goes nowhere,
-    /// since `go` names the files a snapshot leaves here. A line longer than a pipe holds is cut,
-    /// and that stage fails.
+    /// since `go` names the files a snapshot leaves here.
     fn stage(&mut self, name: &str, now: Instant) -> io::Result<()> {
         let host = self.hosts.iter().find(|(n, _)| n.as_str() == name);
         let host = host.ok_or(ErrorKind::NotFound)?.1.as_str();
@@ -500,9 +499,7 @@ impl<'a> Pool<'a> {
         let mut line = serde_json::to_vec(&line)?;
         line.push(b'\n');
         let ((in_r, in_w), (out_r, out_w)) = (io::pipe()?, io::pipe()?);
-        set_nonblocking(in_w.as_fd(), true)?;
         set_nonblocking(out_r.as_fd(), true)?;
-        let _ = (&in_w).write_all(&line);
         let (null, exe) = (File::create("/dev/null")?, std::env::current_exe()?);
         let child = Child::spawn(&SpawnSpec {
             program: exe.as_os_str(),
@@ -514,6 +511,10 @@ impl<'a> Pool<'a> {
             search: Search::NoRelativeEntries,
         });
         let child = child.map_err(|_| io::Error::from(ErrorKind::NotFound))?;
+        // Written whole once the child runs, which reads this line first: a long `prepare` makes it
+        // more than a pipe holds. Without the read end here, a child gone gives EPIPE, not a wait.
+        drop(in_r);
+        let _ = (&in_w).write_all(&line);
         self.fresh_stages.push(child.pid());
         self.staging.push((name.to_owned(), child, out_r));
         Ok(())
