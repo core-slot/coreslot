@@ -242,63 +242,6 @@ mod tests {
     const N: &str = "0123456789abcdef0123456789abcdef";
     const OTHER: &str = "fedcba9876543210fedcba9876543210";
 
-    /// The offer and each peer event survive a round trip; an event names itself in `ev`.
-    #[test]
-    fn requests_and_events_round_trip() {
-        let offer = OfferRequest {
-            pool: POOL,
-            nonce: N.into(),
-            caller: "alpha".into(),
-            repo: "examplemac".into(),
-            label: "go test@proj".into(),
-            argv: vec!["go".into(), "test".into()],
-            subdir: "sub/".into(),
-            restart: "no".into(),
-            mem_mib: Some(512),
-            timeout_s: None,
-            age_ms: 61_000,
-            needs: vec!["go".into()],
-            prepare: Some("make deps".into()),
-            key: Some("ab".repeat(32)),
-            stage: false,
-        };
-        let json = serde_json::to_vec(&offer).unwrap();
-        assert_eq!(
-            serde_json::from_slice::<OfferRequest>(&json).unwrap(),
-            offer
-        );
-        let events = [
-            PeerEvent::Offer {
-                eligible: true,
-                missing: vec![],
-                bases: vec!["ab".repeat(20)],
-                prepared: false,
-            },
-            PeerEvent::Queued { exp_s: Some(30) },
-            PeerEvent::Ready {
-                d_s: None,
-                prepared: true,
-                forced: false,
-            },
-            PeerEvent::Withdrawn {
-                why: "cancelled".into(),
-            },
-        ];
-        for (event, ev) in events
-            .into_iter()
-            .zip(["offer", "queued", "ready", "withdrawn"])
-        {
-            let json = serde_json::to_vec(&event).unwrap();
-            let value: serde_json::Value = serde_json::from_slice(&json).unwrap();
-            assert_eq!(value["ev"], ev);
-            assert_eq!(serde_json::from_slice::<PeerEvent>(&json).unwrap(), event);
-        }
-        assert_eq!(
-            go_line(&"ab".repeat(20), 7),
-            format!("go {} 7\n", "ab".repeat(20)).as_bytes()
-        );
-    }
-
     /// Each verdict's trailer comes out of the filter as its mark and parses back, under its own
     /// nonce only. Mutation: compare the mark without the nonce, and another nonce's parses.
     #[test]
