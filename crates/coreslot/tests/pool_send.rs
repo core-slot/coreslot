@@ -238,6 +238,7 @@ fn refused_once(name: &str) -> (Home, Scratch, home::Run, home::Run) {
     let run = h.wait("t", &[&OLD[..], &["--", "echo", "ran"]].concat());
     until("the proxy's ticket", || ticket(&peer, "t").is_some());
     // A stage may be writing the store: its lock, held as eviction holds it, waits that out.
+    // The lock file stays, so that a session starting meanwhile waits on the same one.
     let repos = peer.state().join("pool/repos");
     let mut paths = std::fs::read_dir(&repos)
         .unwrap()
@@ -246,9 +247,10 @@ fn refused_once(name: &str) -> (Home, Scratch, home::Run, home::Run) {
     let lock = paths
         .find(|p| p.extension() == Some("lock".as_ref()))
         .unwrap();
+    let git_dir = lock.with_extension("git");
     let lock = std::fs::File::open(lock).unwrap();
     lock.lock().unwrap();
-    std::fs::remove_dir_all(&repos).unwrap();
+    std::fs::remove_dir_all(git_dir).unwrap();
     drop(lock);
     let later = h.wait("later", &[]);
     until("the later run's line", || lines(&later) == 1);
