@@ -1,10 +1,11 @@
 //! What the commands share: the engine opened or the reason it was not, the one place a refusal
 //! is printed, the texts they render from the view model, the observer `status` asks the decision
-//! with, the waits for a run's answer outside the section, and the command's clock.
+//! with, the waits for a run's answer outside the section, the command's clock, and `git`.
 
-use std::ffi::OsString;
-use std::io::ErrorKind::PermissionDenied;
+use std::ffi::{OsStr, OsString};
+use std::io::{self, ErrorKind::PermissionDenied};
 use std::os::unix::ffi::OsStrExt;
+use std::path::Path;
 use std::time::Duration;
 
 use coreslot_core::config::Mode;
@@ -26,6 +27,7 @@ use coreslot_core::watch::Level;
 use coreslot_core::wire::admitlock::AdmitLock;
 use coreslot_core::wire::escape::escape_human;
 use coreslot_sys::host;
+use coreslot_sys::spawn::{Exit, Input, Output, capture};
 
 use crate::cli::MOVE_USAGE;
 use crate::exit::{ExitStatus, Io};
@@ -34,6 +36,9 @@ use crate::text::{duration_text, label_text};
 /// How long a verb waits to enter the admission section, so that a client stopped inside it
 /// cannot keep the verb waiting; then it refuses.
 pub const CANCEL_WAIT: Duration = Duration::from_secs(1);
+
+/// More than any output of `git` read here.
+const GIT_MAX: usize = 1 << 20;
 
 /// How often a command looks for a run's answer outside the section.
 const ANSWER_POLL: Duration = Duration::from_millis(250);
@@ -385,6 +390,38 @@ impl RealClock {
 
     pub fn sleep(&self, d: Duration) {
         std::thread::sleep(d);
+    }
+}
+
+/// `git <-C or --git-dir> <path> <args>` to its end within `deadline`, with this process's
+/// environment and `env`, its stdin and stdout as `io` says: its stdout when it exits 0, else its
+/// stderr as the error. A `git` found through a relative or empty `PATH` entry is not run.
+pub fn git(
+    at: (&str, &Path),
+    args: &[&str],
+    env: &[(&str, &OsStr)],
+    (input, output): (Input<'_>, Output<'_>),
+    deadline: Duration,
+) -> io::Result<Vec<u8>> {
+    let mut argv: Vec<OsString> = vec![at.0.into(), at.1.into()];
+    argv.extend(args.iter().map(OsString::from));
+    let mut all: Vec<(OsString, OsString)> = std::env::vars_os().collect();
+    all.extend(env.iter().map(|(n, v)| (n.into(), v.into())));
+    let got = capture(
+        OsStr::new("git"),
+        &argv,
+        &all,
+        input,
+        output,
+        deadline,
+        GIT_MAX,
+    )?;
+    match got.exit {
+        Exit::Code(0) => Ok(got.stdout),
+        _ => Err(io::Error::other(format!(
+            "git: {}",
+            String::from_utf8_lossy(&got.stderr).trim()
+        ))),
     }
 }
 

@@ -1,7 +1,6 @@
 //! A peer's corner of the state directory: the repositories sent to it, their workspaces, and the
 //! run directories of its sessions, all under `<state>/pool/`.
 
-use std::ffi::{OsStr, OsString};
 use std::fs::{self, File};
 use std::io::{self, Read, Seek};
 use std::os::fd::AsFd;
@@ -11,9 +10,10 @@ use std::time::{Duration, SystemTime};
 
 use coreslot_core::spec::PoolName;
 use coreslot_sys::fs::try_lock_exclusive;
-use coreslot_sys::spawn::{Exit, Input, Output, capture};
+use coreslot_sys::spawn::{Input, Output};
 
 use super::wire::{nonce, valid_commit, valid_key};
+use crate::support;
 
 const DAY: u64 = 86_400;
 /// Unused this long, a workspace is removed; a repository, with its workspaces, after `REPO_AGE`.
@@ -22,9 +22,8 @@ const REPO_AGE: Duration = Duration::from_secs(30 * DAY);
 /// A temporary pack this old is an `index-pack` a lost session killed.
 const STALE_PACK: Duration = Duration::from_secs(3600);
 const MAX_PACKS: usize = 50;
-/// How long one git step may take, and how much of its output is kept.
+/// How long one git step may take.
 const GIT_DEADLINE: Duration = Duration::from_secs(600);
-const GIT_MAX: usize = 1 << 20;
 
 pub struct Corner {
     dir: PathBuf,
@@ -254,7 +253,8 @@ impl Store {
             }
             pack.rewind()?;
             let index = ["index-pack", "--stdin", "--fix-thin"];
-            git_with(Input::Fd(pack.as_fd()), at, &index)?;
+            let input = (Input::Fd(pack.as_fd()), Output::Captured);
+            support::git(at, &index, &[], input, GIT_DEADLINE)?;
         }
         let name = format!("refs/coreslot/last/{caller}");
         git(at, &["update-ref", &name, commit])?;
@@ -366,27 +366,10 @@ pub fn fnv1a<'a>(bytes: impl IntoIterator<Item = &'a u8>) -> u64 {
     bytes.into_iter().fold(0xcbf2_9ce4_8422_2325, fnv)
 }
 
-/// `git <-C or --git-dir> <path> <args>` to its end with this process's environment (in
-/// `pool-serve`, the login shell's): its stdout, or its stderr as the error.
+/// [`support::git`] within `GIT_DEADLINE`, with this process's environment (in `pool-serve`, the
+/// login shell's).
 fn git(at: (&str, &Path), args: &[&str]) -> io::Result<Vec<u8>> {
-    git_with(Input::Null, at, args)
-}
-
-fn git_with(input: Input<'_>, at: (&str, &Path), args: &[&str]) -> io::Result<Vec<u8>> {
-    let env: Vec<(OsString, OsString)> = std::env::vars_os().collect();
-    let args = [at.0.into(), at.1.into()]
-        .into_iter()
-        .chain(args.iter().map(OsString::from));
-    let args: Vec<OsString> = args.collect();
-    let (program, output) = (OsStr::new("git"), Output::Captured);
-    let got = capture(program, &args, &env, input, output, GIT_DEADLINE, GIT_MAX)?;
-    match got.exit {
-        Exit::Code(0) => Ok(got.stdout),
-        _ => Err(io::Error::other(format!(
-            "git: {}",
-            String::from_utf8_lossy(&got.stderr).trim()
-        ))),
-    }
+    support::git(at, args, &[], (Input::Null, Output::Captured), GIT_DEADLINE)
 }
 
 fn open_lock(path: &Path) -> io::Result<File> {

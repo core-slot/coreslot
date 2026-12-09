@@ -14,7 +14,7 @@ use coreslot_core::engine::report::SentRun;
 use coreslot_core::spec::{Label, PoolName, Untrusted};
 use coreslot_core::wire::escape::escape_human;
 use coreslot_sys::event::{Event, EventLoop};
-use coreslot_sys::spawn::{Captured, Exit, Input, Output, capture, set_nonblocking};
+use coreslot_sys::spawn::{Exit, Input, Output, capture, set_nonblocking};
 use serde::Deserialize;
 
 use super::caller::{BEAT_EVERY, Session, drain, ssh_command};
@@ -24,15 +24,13 @@ use crate::cmd::run::label::repo_name;
 use crate::cmd::run::signals;
 use crate::cmd::run::wait::Taken;
 use crate::exit::{ExitStatus, Io};
-use crate::support::RealClock;
+use crate::support::{self, RealClock};
 use crate::text::duration_text;
 
 /// The longest the sendability check's `git` may take, in all.
 const GIT_DEADLINE: Duration = Duration::from_secs(2);
 /// The longest one `git` building a snapshot or a pack may take.
 const BUILD_DEADLINE: Duration = Duration::from_secs(600);
-/// More than any line git prints here.
-const GIT_MAX: usize = 64 << 10;
 /// The secret-looking names a snapshot leaves out, at any depth.
 const SECRETS: [&str; 7] = [
     ".env*", ".npmrc", ".netrc", "*.pem", "*.key", "id_*", "*.p12",
@@ -80,6 +78,7 @@ pub fn repo_id(dir: &Path) -> Result<(String, String), NotSendable> {
     let parsed = git(
         dir,
         &[&["rev-parse"][..], &flags, &["--verify", "HEAD"]].concat(),
+        &[],
         end,
     );
     let parsed = parsed.ok_or(NotSendable("not in a git work tree with a commit"))?;
@@ -97,7 +96,7 @@ pub fn repo_id(dir: &Path) -> Result<(String, String), NotSendable> {
     if attributes.contains("filter=lfs") {
         return Err(NotSendable("an LFS filter at the top of the repository"));
     }
-    let roots = git(dir, &["rev-list", "--max-parents=0", "HEAD"], end);
+    let roots = git(dir, &["rev-list", "--max-parents=0", "HEAD"], &[], end);
     let root = roots
         .as_deref()
         .and_then(|r| r.lines().last())
@@ -131,7 +130,7 @@ pub fn snapshot(dir: &Path, corner: &Path) -> Result<Snapshot, NotSendable> {
     repo_id(dir)?;
     let failed = NotSendable("its snapshot could not be made");
     let end = Instant::now() + BUILD_DEADLINE;
-    let real = git(dir, &["rev-parse", "--git-path", "index"], end).ok_or(failed)?;
+    let real = git(dir, &["rev-parse", "--git-path", "index"], &[], end).ok_or(failed)?;
     let out = out_dir(corner).map_err(|_| failed)?;
     let index = out.join(format!("{}.index", std::process::id()));
     if let Err(e) = fs::copy(dir.join(real.trim_end()), &index) {
@@ -152,9 +151,9 @@ pub fn snapshot(dir: &Path, corner: &Path) -> Result<Snapshot, NotSendable> {
     let others = "ls-files -z --others --exclude-standard --full-name --";
     let others: Vec<_> = others.split(' ').collect();
     let others = [&others[..], &names.each_ref().map(String::as_str)];
-    let built = git_with(dir, &add.concat(), &env, end)
-        .and_then(|_| git_with(dir, &others.concat(), &env, end))
-        .zip(git_with(dir, &["write-tree"], &env, end));
+    let built = git(dir, &add.concat(), &env, end)
+        .and_then(|_| git(dir, &others.concat(), &env, end))
+        .zip(git(dir, &["write-tree"], &env, end));
     let _ = fs::remove_file(&index);
     let (left_out, tree) = built.ok_or(failed)?;
     let identity = IDENTITY.map(|(name, value)| (name, OsStr::new(value)));
@@ -163,7 +162,7 @@ pub fn snapshot(dir: &Path, corner: &Path) -> Result<Snapshot, NotSendable> {
         tree.trim_end()
     );
     let args: Vec<_> = args.split(' ').collect();
-    let commit = git_with(dir, &args, &identity, end).ok_or(failed)?;
+    let commit = git(dir, &args, &identity, end).ok_or(failed)?;
     Ok(Snapshot {
         commit: commit.trim_end().to_owned(),
         left_out: left_out.split_terminator('\0').map(String::from).collect(),
@@ -180,18 +179,16 @@ pub fn pack(dir: &Path, corner: &Path, commit: &str, bases: &[String]) -> io::Re
     let end = Instant::now() + BUILD_DEADLINE;
     // Peer to home: a base that is no commit id never reaches git as an option.
     let known = bases.iter().filter(|b| valid_commit(b));
-    let known =
-        known.filter(|b| git(dir, &["cat-file", "-e", &format!("{b}^{{commit}}")], end).is_some());
+    let known = known.filter(|b| {
+        let commit = format!("{b}^{{commit}}");
+        git(dir, &["cat-file", "-e", &commit], &[], end).is_some()
+    });
     let revs: String = known.map(|b| format!("^{b}\n")).collect();
     let revs = format!("{commit}\n{revs}");
     let args = ["pack-objects", "--revs", "--thin", "--stdout", "-q"];
     let (input, output) = (Input::Bytes(revs.as_bytes()), Output::Fd(file.as_fd()));
-    let out = run_git(dir, &args, &[], (input, output), end)?;
-    if out.exit != Exit::Code(0) {
-        return Err(io::Error::other(
-            String::from_utf8_lossy(&out.stderr).into_owned(),
-        ));
-    }
+    let left = end.saturating_duration_since(Instant::now());
+    support::git(("-C", dir), &args, &[], (input, output), left)?;
     let n = file.stream_position()?;
     file.rewind()?;
     Ok((file, n))
@@ -203,12 +200,12 @@ pub fn pack(dir: &Path, corner: &Path, commit: &str, bases: &[String]) -> io::Re
 pub fn prepare_key(dir: &Path, class: &str, files: &[String]) -> io::Result<String> {
     let end = Instant::now() + GIT_DEADLINE;
     let failed = || io::Error::other("git hash-object failed");
-    let up = git(dir, &["rev-parse", "--show-cdup"], end).ok_or_else(failed)?;
+    let up = git(dir, &["rev-parse", "--show-cdup"], &[], end).ok_or_else(failed)?;
     let args = [
         &["hash-object", "--"][..],
         &files.iter().map(String::as_str).collect::<Vec<_>>(),
     ];
-    let ids = git(&dir.join(up.trim_end()), &args.concat(), end).ok_or_else(failed)?;
+    let ids = git(&dir.join(up.trim_end()), &args.concat(), &[], end).ok_or_else(failed)?;
     let text = format!("{class}\n{ids}");
     let lane = |i: u8| fnv1a([i].iter().chain(text.as_bytes()));
     Ok((0..4).map(|i| format!("{:016x}", lane(i))).collect())
@@ -536,33 +533,11 @@ fn unlinked(out: &Path) -> io::Result<File> {
     Ok(file)
 }
 
-/// What `git -C dir ARGS` prints, when it ends with 0 before `end`; a `git` found through a
-/// relative or empty `PATH` entry is not run.
-fn git(dir: &Path, args: &[&str], end: Instant) -> Option<String> {
-    git_with(dir, args, &[], end)
-}
-
-/// [`git`] with `env` added to this process's environment.
-fn git_with(dir: &Path, args: &[&str], env: &[(&str, &OsStr)], end: Instant) -> Option<String> {
-    let out = run_git(dir, args, env, (Input::Null, Output::Captured), end).ok();
-    let out = out.filter(|o| o.exit == Exit::Code(0))?;
-    String::from_utf8(out.stdout).ok()
-}
-
-/// `git -C dir ARGS` to its end or `end`, with `env` added to this process's environment.
-fn run_git(
-    dir: &Path,
-    args: &[&str],
-    env: &[(&str, &OsStr)],
-    (input, output): (Input<'_>, Output<'_>),
-    end: Instant,
-) -> io::Result<Captured> {
-    let mut argv: Vec<OsString> = vec!["-C".into(), dir.into()];
-    argv.extend(args.iter().map(OsString::from));
-    let mut all: Vec<(OsString, OsString)> = std::env::vars_os().collect();
-    all.extend(env.iter().map(|(n, v)| (n.into(), v.into())));
+/// What `git -C dir ARGS`, with `env` added, prints when it ends with 0 before `end`.
+fn git(dir: &Path, args: &[&str], env: &[(&str, &OsStr)], end: Instant) -> Option<String> {
     let left = end.saturating_duration_since(Instant::now());
-    capture(OsStr::new("git"), &argv, &all, input, output, left, GIT_MAX)
+    let io = (Input::Null, Output::Captured);
+    String::from_utf8(support::git(("-C", dir), args, env, io, left).ok()?).ok()
 }
 
 /// The line that says the run left, with its pack's size when that is over `BIG_PACK`.
