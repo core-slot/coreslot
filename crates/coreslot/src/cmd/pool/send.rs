@@ -214,38 +214,29 @@ struct Stage {
 /// `coreslot pool-stage` (hidden): reads one line `{host, request, bases}`, takes a snapshot of
 /// its working directory and ships the request, `pack <commit> <n>` and the thin pack from one
 /// unlinked file in `pool/out/` as ssh's stdin, its stdout and stderr nowhere. Its status is
-/// ssh's, and after ssh's 0 its stdout names the commit; one that cannot ship says why on
-/// stderr, 70.
+/// ssh's, and after ssh's 0 its stdout names the commit; one that cannot ship exits 70. It says
+/// nothing on stderr: the home that starts it reads only its status and stdout.
 pub fn stage_main(io: &mut Io) -> ExitStatus {
     match stage(io) {
-        Ok(Exit::Code(code)) => ExitStatus::Child(code),
-        Ok(Exit::Signal(sig)) => ExitStatus::ChildSignal(sig),
-        Err(e) => {
-            let said = io.err(&format!("coreslot: pool-stage: {e}"));
-            said.map_or_else(|s| s, |()| ExitStatus::Internal)
-        }
+        Some(Exit::Code(code)) => ExitStatus::Child(code),
+        Some(Exit::Signal(sig)) => ExitStatus::ChildSignal(sig),
+        None => ExitStatus::Internal,
     }
 }
 
-fn stage(io: &mut Io) -> Result<Exit, String> {
+fn stage(io: &mut Io) -> Option<Exit> {
     let mut line = Vec::new();
     let mut stdin = io::stdin().lock().take(LINE_MAX as u64);
-    stdin
-        .read_until(b'\n', &mut line)
-        .map_err(|e| e.to_string())?;
+    stdin.read_until(b'\n', &mut line).ok()?;
     let Stage {
         host,
         mut request,
         bases,
-    } = serde_json::from_slice(&line).map_err(|e| e.to_string())?;
-    let host = PoolName::new(&host).ok_or("the host is no pool name")?;
-    let corner = config::paths()
-        .map_err(|_| "no state directory")?
-        .state_dir
-        .join("pool");
-    let dir = std::env::current_dir().map_err(|e| e.to_string())?;
-    let snap = snapshot(&dir, &corner).map_err(|e| e.0)?;
-    say_left_out(io, &snap.left_out);
+    } = serde_json::from_slice(&line).ok()?;
+    let host = PoolName::new(&host)?;
+    let corner = config::paths().ok()?.state_dir.join("pool");
+    let dir = std::env::current_dir().ok()?;
+    let snap = snapshot(&dir, &corner).ok()?;
     let shipped = (|| {
         let (mut pack, n) = pack(&dir, &corner, &snap.commit, &bases)?;
         (request.nonce, request.stage) = (nonce(), true);
@@ -268,19 +259,11 @@ fn stage(io: &mut Io) -> Result<Exit, String> {
             0,
         )
     })();
-    let exit = shipped.map(|out| out.exit).map_err(|e| e.to_string())?;
+    let exit = shipped.ok()?.exit;
     if exit == Exit::Code(0) {
         let _ = io.out(&snap.commit);
     }
-    Ok(exit)
-}
-
-/// Names the files a snapshot left on this machine, escaped, in one line.
-fn say_left_out(io: &mut Io, left_out: &[String]) {
-    if !left_out.is_empty() {
-        let line = format!("coreslot: left on this machine: {}", left_out.join(", "));
-        let _ = io.err(&escape_human(&Untrusted::new(line.into_bytes())));
-    }
+    Some(exit)
 }
 
 /// How a run sent to a peer ended there.
@@ -317,8 +300,12 @@ pub fn go(mut t: Taken, label: &Label, corner: &Path, events: &mut EventLoop, io
     let Some((snap, mut pack, n)) = built else {
         return requeue(io, &t.host, true);
     };
-    if !LEFT_SAID.swap(true, Ordering::Relaxed) {
-        say_left_out(io, &snap.left_out);
+    if !LEFT_SAID.swap(true, Ordering::Relaxed) && !snap.left_out.is_empty() {
+        let line = format!(
+            "coreslot: left on this machine: {}",
+            snap.left_out.join(", ")
+        );
+        let _ = io.err(&escape_human(&Untrusted::new(line.into_bytes())));
     }
     let mut to = &stdin;
     let written = set_nonblocking(stdin.as_fd(), false)
