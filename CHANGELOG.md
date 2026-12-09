@@ -8,6 +8,15 @@ current and the CLI surface.
 
 ## Unreleased
 
+### Fixed
+
+- A run whose other machine says `ready` before a send would pay is offered there again the moment
+  it would, not at its next waiting line 30 s later; a run that arrived later no longer goes first.
+- A label's `prepare` staged on another machine is queued there just ahead of its own run, so it
+  runs while the run waits there rather than after it.
+- A host in `[pool.hosts]` named as this machine is left out, so one `config.toml` can list every
+  machine.
+
 ## v0.18.0 (2026-12-09)
 
 A pool of machines, with no server. A run that waits on one machine can also wait in the queues of
