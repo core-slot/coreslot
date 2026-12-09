@@ -4,7 +4,7 @@
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File};
 use std::io::{self, Read, Seek};
-use std::os::fd::{AsFd, BorrowedFd};
+use std::os::fd::AsFd;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
@@ -39,7 +39,6 @@ pub struct Want<'a> {
 }
 
 /// A repository's bare store, its lock held shared while it is used.
-#[allow(dead_code)]
 pub struct Store {
     pub git_dir: PathBuf,
     lock: File,
@@ -47,7 +46,6 @@ pub struct Store {
 
 /// A workspace of a class, its lock held: the work tree, the run's `TMPDIR` beside it (so that
 /// a check listing the tree's untracked files sees the tree the home had), and the stamp.
-#[allow(dead_code)]
 pub struct Workspace {
     pub tree: PathBuf,
     pub tmp: PathBuf,
@@ -56,7 +54,6 @@ pub struct Workspace {
 }
 
 /// A session's own directory, its lock held for its life; dropping it removes the directory.
-#[allow(dead_code)]
 pub struct RunDir {
     pub path: PathBuf,
     _lock: File,
@@ -75,7 +72,6 @@ impl Corner {
 
     /// The bare store of `repo`, made on first use, its lock held shared and its mtime touched;
     /// a temporary pack older than an hour is removed.
-    #[allow(dead_code)]
     pub fn store(&self, repo: &str) -> io::Result<Store> {
         fs::create_dir_all(self.repos())?;
         let lock = open_lock(&self.repos().join(format!("{repo}.lock")))?;
@@ -100,7 +96,6 @@ impl Corner {
     /// The lowest free workspace of `class` preferring, in order: one stamped with `want.key` at
     /// the tree `want.tree`; one stamped with the key; any; else a new one. It touches the
     /// mtimes of its lock and of the store's, and empties `.tmp/`, where a killed run's files are.
-    #[allow(dead_code)]
     pub fn take(&self, repo: &str, class: &str, want: Want<'_>) -> io::Result<Workspace> {
         let dir = self.dir.join("ws").join(repo);
         fs::create_dir_all(&dir)?;
@@ -220,7 +215,6 @@ impl Corner {
 
     /// A run directory of its own, `run/<id>/` under a fresh random id, made exclusively (one
     /// that exists is an error), its `.lock` held until it is dropped.
-    #[allow(dead_code)]
     pub fn run_dir(&self) -> io::Result<RunDir> {
         // Made empty under a fresh id, so that no session can read another's `verdict`.
         let runs = self.dir.join("run");
@@ -241,17 +235,10 @@ impl Drop for RunDir {
     }
 }
 
-#[allow(dead_code)]
 impl Store {
     /// Indexes a thin pack of exactly `n` bytes read from `input`, then points
     /// `refs/coreslot/last/<caller>` at `commit`; above 50 packs, repacks.
-    pub fn add_pack(
-        &self,
-        input: BorrowedFd<'_>,
-        n: u64,
-        caller: &str,
-        commit: &str,
-    ) -> io::Result<()> {
+    pub fn add_pack(&self, input: impl Read, n: u64, caller: &str, commit: &str) -> io::Result<()> {
         if PoolName::new(caller).is_none() || !valid_commit(commit) {
             return Err(io::ErrorKind::InvalidInput.into());
         }
@@ -259,7 +246,6 @@ impl Store {
         let path = self.git_dir.join(format!("incoming-{}", nonce()));
         let mut pack = File::create_new(&path)?;
         fs::remove_file(&path)?;
-        let input = File::from(input.try_clone_to_owned()?);
         if io::copy(&mut input.take(n), &mut pack)? != n {
             return Err(io::ErrorKind::UnexpectedEof.into());
         }
@@ -270,6 +256,16 @@ impl Store {
         let name = format!("refs/coreslot/last/{caller}");
         git(at, &["update-ref", &name, commit])?;
         self.repack()
+    }
+
+    /// The tree of `commit`, which the store has.
+    pub fn tree(&self, commit: &str) -> io::Result<String> {
+        let at = ("--git-dir", self.git_dir.as_path());
+        let tree = git(
+            at,
+            &["rev-parse", "-q", "--verify", &format!("{commit}^{{tree}}")],
+        )?;
+        Ok(String::from_utf8_lossy(tree.trim_ascii()).into_owned())
     }
 
     /// One pack, nothing dropped: `-k` keeps what a workspace may still have checked out. Only
@@ -290,7 +286,6 @@ impl Store {
     }
 }
 
-#[allow(dead_code)]
 impl Workspace {
     /// Workspace `n` of `class` in `dir`, or `None` when another holds its lock.
     fn lock(dir: &Path, class: &str, n: u64) -> io::Result<Option<Workspace>> {
@@ -452,7 +447,6 @@ pub mod fixture;
 
 #[cfg(test)]
 mod tests {
-    use std::os::fd::AsFd;
     use std::time::Duration;
 
     use super::fixture::{Scratch, git, until};
@@ -475,7 +469,7 @@ mod tests {
     fn send(store: &Store, repo: &super::fixture::Repo, snaps: &[&str]) {
         for (i, snap) in snaps.iter().enumerate() {
             let (pack, n) = repo.pack(snap, &snaps[..i]);
-            store.add_pack(pack.as_fd(), n, "alpha", snap).unwrap();
+            store.add_pack(&pack, n, "alpha", snap).unwrap();
         }
     }
 
@@ -541,7 +535,7 @@ mod tests {
         for i in 1..=50 {
             let snap = repo.snapshot(&[("a", &i.to_string())]);
             let (pack, n) = repo.pack(&snap, &[&last]);
-            store.add_pack(pack.as_fd(), n, "alpha", &snap).unwrap();
+            store.add_pack(&pack, n, "alpha", &snap).unwrap();
             last = snap;
         }
         let dir = store.git_dir.join("objects/pack");

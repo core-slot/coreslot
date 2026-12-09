@@ -1,10 +1,11 @@
 //! `coreslot pool-serve`: the peer's end of an offer or stage session. An offer it can take
 //! starts the run's proxy, which waits in this machine's queue, and what the proxy reports goes
-//! back as marked lines until it ends or the home's lease does.
+//! back as marked lines until it ends, the home's lease does, or the home sends `go`. After `go`
+//! the session carries the command's output, then the end mark and the trailer with the verdict.
 
 use std::ffi::OsString;
 use std::fs::File;
-use std::io::{self, PipeReader, PipeWriter, Read};
+use std::io::{self, PipeReader, PipeWriter, Read, Write};
 use std::os::fd::AsFd;
 use std::path::Path;
 use std::time::{Duration, Instant, SystemTime};
@@ -12,11 +13,13 @@ use std::time::{Duration, Instant, SystemTime};
 use coreslot_core::config;
 use coreslot_sys::event::{Event, EventLoop};
 use coreslot_sys::spawn::{Child, Exit, Group, Search, SpawnSpec, kill_group};
-use serde_json::Value;
+use serde_json::{Value, json};
 
-use super::corner::{Corner, class};
+use super::corner::{Corner, RunDir, Want, Workspace, class};
 use super::offer::answer_offer;
-use super::wire::{LINE_MAX, OfferRequest, POOL, PeerEvent, marked};
+use super::wire::{
+    LINE_MAX, OfferRequest, POOL, PeerEvent, Verdict, end_mark, marked, valid_commit,
+};
 use crate::cmd::run::signals::SIGTERM;
 use crate::exit::{ExitStatus, Io};
 use crate::support::RealClock;
@@ -35,14 +38,14 @@ const GO_WRAPPER: &str = "unset CORESLOT_POOL_RUN_DIR; exec \"$@\"";
 /// the request's nonce; an eligible offer goes on with its proxy. A request without a nonce
 /// cannot be answered: that is said on stderr, 64.
 pub fn run(io: &mut Io) -> ExitStatus {
-    let line = read_line();
-    let value: Value = (line.as_deref().ok())
-        .and_then(|line| serde_json::from_slice(line).ok())
-        .unwrap_or_default();
+    let got = Input::new().and_then(|mut input| Ok((input.request()?, input)));
+    let (line, mut input) = match got {
+        Ok(got) => got,
+        Err(e) => return usage(io, &e.to_string()),
+    };
+    let value: Value = serde_json::from_slice(&line).unwrap_or_default();
     let Some(nonce) = value["nonce"].as_str().map(String::from) else {
-        let why = line.map_or_else(|e| e.to_string(), |_| "the request has no nonce".into());
-        let said = io.err(&format!("coreslot: pool-serve: {why}"));
-        return said.map_or_else(|s| s, |()| ExitStatus::Usage);
+        return usage(io, "the request has no nonce");
     };
     let Ok(paths) = config::paths() else {
         return say(io, &nonce, &withdrawn("state"));
@@ -54,10 +57,16 @@ pub fn run(io: &mut Io) -> ExitStatus {
     let (event, req) = answer(value, &corner);
     match (say(io, &nonce, &event), event, req) {
         (ExitStatus::Ok, PeerEvent::Offer { eligible: true, .. }, Some(req)) => {
-            offered(io, &nonce, &req, &corner)
+            offered(io, &nonce, (&req, &corner), &mut input)
         }
         (said, ..) => said,
     }
+}
+
+/// A request that cannot be answered, said on stderr: 64.
+fn usage(io: &mut Io, why: &str) -> ExitStatus {
+    let said = io.err(&format!("coreslot: pool-serve: {why}"));
+    said.map_or_else(|s| s, |()| ExitStatus::Usage)
 }
 
 /// The pool number first, so that a request of another protocol is told so whatever its keys.
@@ -86,11 +95,16 @@ fn say(io: &mut Io, nonce: &str, event: &PeerEvent) -> ExitStatus {
         .map_or_else(|s| s, |()| ExitStatus::Ok)
 }
 
-/// Starts the proxy of `req` in a run directory of its own and relays its reports. When it exits
-/// before a start it is `withdrawn`, by the name its verdict gives; when the lease ends first,
-/// the proxy and its group are ended and nothing more is said.
-fn offered(io: &mut Io, nonce: &str, req: &OfferRequest, corner: &Corner) -> ExitStatus {
-    let run = corner.run_dir();
+/// Starts the proxy of `req` in a run directory of its own and relays its reports until `go`.
+/// When it exits before `go` it is `withdrawn`, by the name its verdict gives; when the lease
+/// ends first, the proxy and its group are ended and nothing more is said.
+fn offered(
+    io: &mut Io,
+    nonce: &str,
+    (req, corner): (&OfferRequest, &Corner),
+    input: &mut Input,
+) -> ExitStatus {
+    let (run, offered) = (corner.run_dir(), Instant::now());
     let started = run.and_then(|run| Ok((proxy(req, &run.path)?, run)));
     let Ok(((child, from, to), run)) = started else {
         return say(io, nonce, &withdrawn("state"));
@@ -102,7 +116,17 @@ fn offered(io: &mut Io, nonce: &str, req: &OfferRequest, corner: &Corner) -> Exi
         from: Some(from),
         line: Vec::new(),
     };
-    let lapsed = watch(io, nonce, &child, &mut reports, &prepared).unwrap_or(true);
+    let end = watch(io, nonce, &child, (&mut reports, &prepared), (input, false));
+    if let Ok(End::Go(go)) = end {
+        // The proxy closes its 3 at the start; nothing it says there is relayed after `go`.
+        drop(reports);
+        let left = req
+            .timeout_s
+            .map(|s| s.saturating_sub(offered.elapsed().as_secs()).max(1));
+        let start = setup((req, corner), input, &go, left);
+        return went(io, nonce, (&child, to, run), input, start);
+    }
+    let lapsed = !matches!(end, Ok(End::Exited));
     // Before a start the proxy releases its hold quietly at the end of its 4.
     drop(to);
     let killed = matches!(child.try_reap(), Ok(Some((Exit::Signal(_), _))));
@@ -118,6 +142,79 @@ fn offered(io: &mut Io, nonce: &str, req: &OfferRequest, corner: &Corner) -> Exi
     let verdict = std::fs::read_to_string(run.path.join("verdict")).unwrap_or_default();
     let why = verdict.split_whitespace().nth(2).unwrap_or("state");
     say(io, nonce, &withdrawn(why))
+}
+
+/// What `go <commit> <n>` asks: the pack of its `n` bytes in the store, a workspace of the run's
+/// class checked out at the snapshot, and the start line for the proxy's 4, which gives the
+/// command `left` of the home's `--timeout`.
+fn setup(
+    (req, corner): (&OfferRequest, &Corner),
+    input: &mut Input,
+    go: &[u8],
+    left: Option<u64>,
+) -> io::Result<(Workspace, Vec<u8>)> {
+    let go = String::from_utf8_lossy(go);
+    let (commit, n) = match go.split(' ').collect::<Vec<_>>()[..] {
+        [commit, n] if valid_commit(commit) => (commit, n.parse().map_err(io::Error::other)?),
+        _ => return Err(io::ErrorKind::InvalidInput.into()),
+    };
+    let store = corner.store(&req.repo)?;
+    store.add_pack(input, n, &req.caller, commit)?;
+    let tree = store.tree(commit)?;
+    let want = Want {
+        key: req.key.as_deref(),
+        tree: Some(&tree),
+    };
+    let ws = corner.take(&req.repo, &class(req.prepare.as_deref()), want)?;
+    ws.checkout(&store, commit)?;
+    let dir = serde_json::to_value(ws.tree.join(&req.subdir))?;
+    let tmp = serde_json::to_value(&ws.tmp)?;
+    let line = json!({"dir": dir, "tmpdir": tmp, "timeout_s": left});
+    Ok((ws, format!("{line}\n").into_bytes()))
+}
+
+/// After `go`: the start line on the proxy's 4, or on a failure of `start` its 4 closed and the
+/// run `refused`. No marked line follows until the end: the command's output, and a restart's
+/// notices, reach the session from the proxy itself. Once the proxy has exited, or the lease or
+/// its death has ended its group, the verdict is read with the workspace still held; then the
+/// workspace and the run directory go, and the end mark and the trailer end the two streams,
+/// each in one write.
+fn went(
+    io: &mut Io,
+    nonce: &str,
+    (child, mut to, run): (&Child, PipeWriter, RunDir),
+    input: &mut Input,
+    start: io::Result<(Workspace, Vec<u8>)>,
+) -> ExitStatus {
+    let ws = start.and_then(|(ws, line)| to.write_all(&line).map(|()| ws));
+    drop(to);
+    let mut none = Reports {
+        from: None,
+        line: Vec::new(),
+    };
+    let end = watch(io, nonce, child, (&mut none, &|| false), (input, true));
+    let lapsed = !matches!(end, Ok(End::Exited));
+    if lapsed || !matches!(child.try_reap(), Ok(Some((Exit::Code(_), _)))) {
+        end_group(child, &run.path);
+    }
+    let failed = std::fs::read_to_string(run.path.join("prepare-failed")).ok();
+    let verdict = match child.try_reap() {
+        _ if lapsed => Verdict::LostLease,
+        Ok(Some((Exit::Code(n), _))) => match failed {
+            Some(failed) => Verdict::LostPrepare(failed.trim().parse().unwrap_or(n)),
+            None if ws.is_err() || run.path.join("verdict").exists() => Verdict::Refused,
+            None => Verdict::Exit(n),
+        },
+        _ => Verdict::LostWorker,
+    };
+    if let Ok(ws) = ws {
+        ws.release();
+    }
+    drop(run);
+    let text = |mark: Vec<u8>| String::from_utf8_lossy(&mark).trim_end().to_owned();
+    let _ = io.out(&text(end_mark(nonce)));
+    let _ = io.err(&text(verdict.trailer(nonce)));
+    ExitStatus::Ok
 }
 
 /// Starts `coreslot run` as the proxy of `req`, waiting here at the home's arrival, in a group of
@@ -160,37 +257,50 @@ fn proxy(req: &OfferRequest, run: &Path) -> io::Result<(Child, PipeReader, PipeW
     Ok((child, from, to))
 }
 
-/// Relays the proxy's reports until it exits, `false`, or the lease ends, `true`: at the end of
-/// stdin, or once the wall clock has passed `SILENCE` since its last byte.
+/// How a wait of `watch` ended.
+enum End {
+    /// The lease: the end of stdin, or `SILENCE` of wall clock since its last byte.
+    Lapsed,
+    Exited,
+    /// What follows `go ` on its line.
+    Go(Vec<u8>),
+}
+
+/// Relays the proxy's reports until it exits, the lease ends, or, unless `went`, `go` comes.
 fn watch(
     io: &mut Io,
     nonce: &str,
     child: &Child,
-    reports: &mut Reports,
-    prepared: &dyn Fn() -> bool,
-) -> io::Result<bool> {
-    let mut stdin = File::from(io::stdin().as_fd().try_clone_to_owned()?);
+    (reports, prepared): (&mut Reports, &dyn Fn() -> bool),
+    (input, went): (&mut Input, bool),
+) -> io::Result<End> {
     let mut events = EventLoop::new(&[])?;
-    events.watch_read(stdin.as_fd(), 0)?;
+    events.watch_read(input.file.as_fd(), 0)?;
     if let Some(from) = &reports.from {
         events.watch_read(from.as_fd(), 1)?;
     }
     events.watch_child(child.pid())?;
     events.arm_timer(Duration::from_secs(1))?;
     let wall = || RealClock.now().wall.0;
-    let (mut last, mut buf) = (wall(), [0u8; 4096]);
+    let mut last = wall();
     loop {
+        // `go` may have come in the same read as the request or a beat.
+        if let Some(go) = input.go()
+            && !went
+        {
+            return Ok(End::Go(go));
+        }
         match events.wait(None)? {
-            Some(Event::Readable(0)) => match stdin.read(&mut buf) {
-                Ok(0) | Err(_) => return Ok(true),
+            Some(Event::Readable(0)) => match input.fill() {
+                Ok(0) | Err(_) => return Ok(End::Lapsed),
                 Ok(_) => last = wall(),
             },
             Some(Event::Readable(1)) => reports.read(io, nonce, prepared),
-            Some(Event::ChildExited) => return Ok(false),
+            Some(Event::ChildExited) => return Ok(End::Exited),
             Some(Event::Timer) => {
                 let silent = u64::try_from(wall().saturating_sub(last)).unwrap_or(0);
                 if Duration::from_nanos(silent) > SILENCE {
-                    return Ok(true);
+                    return Ok(End::Lapsed);
                 }
             }
             _ => {}
@@ -262,26 +372,81 @@ fn end_group(child: &Child, run: &Path) {
     }
 }
 
-/// One line from stdin, at most `LINE_MAX` bytes, each read within `SILENCE` of the last; what
-/// follows it is a later step's.
-fn read_line() -> std::io::Result<Vec<u8>> {
-    let mut stdin = File::from(std::io::stdin().as_fd().try_clone_to_owned()?);
-    let mut events = EventLoop::new(&[])?;
-    events.watch_read(stdin.as_fd(), 0)?;
-    let (mut line, mut buf) = (Vec::new(), [0u8; 4096]);
-    loop {
-        if events.wait(Some(SILENCE))?.is_none() {
-            return Err(std::io::ErrorKind::TimedOut.into());
+/// The session's stdin through one buffer, so that each step takes only its own bytes: the
+/// request line, the beats, `go` and the pack. Each read waits at most `SILENCE`.
+struct Input {
+    file: File,
+    events: EventLoop,
+    buf: Vec<u8>,
+}
+
+impl Input {
+    fn new() -> io::Result<Input> {
+        let file = File::from(io::stdin().as_fd().try_clone_to_owned()?);
+        let mut events = EventLoop::new(&[])?;
+        events.watch_read(file.as_fd(), 0)?;
+        Ok(Input {
+            file,
+            events,
+            buf: Vec::new(),
+        })
+    }
+
+    /// Adds what one read gives: 0 at the end of stdin.
+    fn fill(&mut self) -> io::Result<usize> {
+        if self.events.wait(Some(SILENCE))?.is_none() {
+            return Err(io::ErrorKind::TimedOut.into());
         }
-        let n = stdin.read(&mut buf)?;
-        line.extend_from_slice(&buf[..n]);
-        if let Some(end) = line.iter().position(|&b| b == b'\n') {
-            line.truncate(end);
-            return Ok(line);
+        let mut chunk = [0u8; 4096];
+        let n = self.file.read(&mut chunk)?;
+        self.buf.extend_from_slice(&chunk[..n]);
+        Ok(n)
+    }
+
+    /// The next whole line read, without its newline.
+    fn line(&mut self) -> Option<Vec<u8>> {
+        let end = self.buf.iter().position(|&b| b == b'\n')?;
+        let mut line: Vec<u8> = self.buf.drain(..=end).collect();
+        line.pop();
+        Some(line)
+    }
+
+    /// The request: one line of at most `LINE_MAX` bytes.
+    fn request(&mut self) -> io::Result<Vec<u8>> {
+        loop {
+            if let Some(line) = self.line() {
+                return Ok(line);
+            }
+            if self.fill()? == 0 || self.buf.len() > LINE_MAX {
+                let why = "the request ends before its newline or passes 1 MiB";
+                return Err(io::Error::new(io::ErrorKind::InvalidData, why));
+            }
         }
-        if n == 0 || line.len() > LINE_MAX {
-            let why = "the request ends before its newline or passes 1 MiB";
-            return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, why));
+    }
+
+    /// What follows `go ` on the first `go` line read; the lines before it, beats, are dropped.
+    fn go(&mut self) -> Option<Vec<u8>> {
+        while let Some(line) = self.line() {
+            if let Some(go) = line.strip_prefix(b"go ") {
+                return Some(go.to_vec());
+            }
         }
+        if self.buf.len() > LINE_MAX {
+            self.buf.clear();
+        }
+        None
+    }
+}
+
+impl Read for Input {
+    /// What was read past the last line taken first, then stdin.
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        if self.buf.is_empty() {
+            self.fill()?;
+        }
+        let n = out.len().min(self.buf.len());
+        out[..n].copy_from_slice(&self.buf[..n]);
+        self.buf.drain(..n);
+        Ok(n)
     }
 }
