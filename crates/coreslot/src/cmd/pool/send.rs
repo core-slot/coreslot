@@ -6,6 +6,7 @@ use std::io::{self, BufRead, PipeWriter, Read, Seek, Write};
 use std::os::fd::AsFd;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Mutex, PoisonError};
 use std::thread::Thread;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -36,8 +37,8 @@ const SECRETS: [&str; 7] = [
 ];
 /// A file this old in `out/` is a killed run's.
 const STALE: Duration = Duration::from_secs(3600);
-/// Whether this run has named the files its snapshots leave here.
-static LEFT_SAID: AtomicBool = AtomicBool::new(false);
+/// The files this run last named as left here: a snapshot leaving others names them again.
+static LEFT_SAID: Mutex<Vec<String>> = Mutex::new(Vec::new());
 /// A pack over this many bytes is named in the `sent to` line, since untracked files travel unless
 /// ignored: this repository packs to about 8 MB, with its build directory unignored to 124 MB.
 const BIG_PACK: u64 = 50_000_000;
@@ -300,7 +301,9 @@ pub fn go(mut t: Taken, label: &Label, corner: &Path, events: &mut EventLoop, io
     let Some((snap, mut pack, n)) = built else {
         return requeue(io, &t.host, true);
     };
-    if !LEFT_SAID.swap(true, Ordering::Relaxed) && !snap.left_out.is_empty() {
+    let mut said = LEFT_SAID.lock().unwrap_or_else(PoisonError::into_inner);
+    if *said != snap.left_out && !snap.left_out.is_empty() {
+        said.clone_from(&snap.left_out);
         let line = format!(
             "coreslot: left on this machine: {}",
             snap.left_out.join(", ")
