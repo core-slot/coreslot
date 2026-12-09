@@ -42,6 +42,19 @@ boundary and does not enforce anything.
   filesystems are not host-local, and a second user's processes are not part of the budget.
   coreslot refuses a state directory on a network, FUSE or VM-shared filesystem (NFS, SMB, AFP,
   WebDAV, macFUSE, 9p, vboxsf, Ceph, AFS). Multi-user hosts are not supported.
+- **A pool runs what its owner's machines send.** With `[pool]` naming other machines, a run whose
+  label's `where` or `--where auto` lets it go is sent over `ssh`, as the user `ssh` logs in as
+  there, and `coreslot pool-serve` there runs what the session asks: the command, and the label's
+  `prepare` from the sending machine's `needs.toml`. A peer so runs what an opted-in run of the
+  owner's own machines sends, which anyone who can log in there with that key could run anyway.
+  The peer receives the repository's objects (its whole history at the first send), the working
+  tree as a commit, the command's argv, label, `needs` and `prepare`. A snapshot leaves ignored
+  files and untracked secret-looking files (`.env*`, `.npmrc`, `.netrc`, `*.pem`, `*.key`, `id_*`,
+  `*.p12`) behind and names the latter; it carries everything else, and a secret once committed
+  travels with the history. Nothing of the environment travels: `ssh` gets `HOME`, `USER`, `PATH`
+  and `SSH_AUTH_SOCK` alone, with agent and port forwarding off, and the command runs in the peer's
+  login environment. Opting in is a default, not a control: it lives in the configuration
+  directory, which a cloned repository cannot write, and an agent with a shell can run `ssh` itself.
 
 ### State directory policy
 
@@ -61,6 +74,9 @@ The full rules are in
   coreslot follows the ancestors of the state directory without checking them, so that user could
   replace one of them.
 - Every directory coreslot creates is mode `0700`, every file `0600`, created with `O_NOFOLLOW`.
+  `pool/`, the pool's repositories, workspaces and temporary files, is the exception: it is outside
+  the layout, its entries take the umask's modes and git's, and only the state directory's own
+  mode keeps them from other users.
 - The state directory itself has no permission bit for group or others: one that has any is a
   state error, and `coreslot doctor` names the `chmod go=` that closes it. This keeps another user
   from reading the run log and the local record and from holding its locks.
@@ -92,8 +108,9 @@ section), anything that requires write access to the user's state directory or c
 and a command that uses more than its need. Reports about them are welcome as ordinary issues when coreslot could detect or report
 the situation better.
 
-coreslot sends nothing anywhere and opens no network connection itself. Its optional local record
-(`[telemetry]`, off by default) stays in the state directory and holds labels, the names of the
+coreslot opens no network connection itself, and sends nothing anywhere unless a pool is
+configured and a run opts in: then it runs `ssh` to the machines `[pool]` names (above). Its
+optional local record (`[telemetry]`, off by default) stays in the state directory and holds labels, the names of the
 user's largest processes, whether or not coreslot runs them; it reads no Docker socket. coreslot
 connects only to unix sockets on this machine. `coreslot status --docker` reads the Docker socket
 when the user runs it with that flag: it shows the name, image, Compose project and `local-ci-pool`

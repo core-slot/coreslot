@@ -21,13 +21,14 @@ escape one before printing it to a terminal.
 | `gen` | int | the queue's generation counter |
 | `reconciled_ns` | int | when the state was last reconciled |
 | `config_error` | string | set when the configuration or the machine's memory could not be read, otherwise empty |
-| `config_warnings` | array of string | always `[]`: no key of the configuration is lenient |
+| `config_warnings` | array of string | always `[]`: the one lenient table, `[pool]`, is read only by a run that may go to another machine, which says itself what is wrong with it |
 | `degraded` | object or null | the degraded-mode record; null when none is recorded |
 | `section` | object | the admission section |
 | `mem` | object or null | the memory budget; null when the configuration or the machine's free memory cannot be read |
 | `watch` | object | the watchdog |
 | `holds` | array | the live holds, in name order |
 | `tickets` | array | the queue, in queue order |
+| `sent` | array | the runs this machine sent to another machine of its pool that have not returned, oldest first; `[]` when none |
 | `cancel_requests` | array of string | pending cancel requests (ticket ids) |
 | `start_requests` | array | pending start requests (`coreslot start`) |
 | `head` | string or null | the id of the ticket a waiter's re-election would pick now: the first live ticket in queue order; null with none. Each waiter decides on its own, so one that has just found the first ticket STALLED may act on another for up to one election |
@@ -146,6 +147,7 @@ The watchdog, from the newest shared sample.
 | `name` | string | the hold's file name in `holds/` |
 | `id` | string | its first three fields: what `coreslot trim` takes |
 | `label` | string | the holder's label |
+| `pool_from` | string | present for a run another machine of the pool sent here: that machine's name in the pool |
 | `pid` | int | the owner's pid as the hold names it: the `coreslot run` process that published it |
 | `start_ns` | int | when the hold was admitted |
 | `held_for_s` | number | how long it has been held |
@@ -192,6 +194,16 @@ only the watchdog's own stops restart it. `coreslot stop <hold-id>` is such a re
 that runs the hold: it makes these checks itself, reading the process table just before the
 signal, and refuses (exit 75) when it cannot read it.
 
+## `sent[]`
+
+A run is listed from the last byte of what it sent until it returns, whatever ends it there.
+
+| key | type | meaning |
+|---|---|---|
+| `label` | string | its label |
+| `host` | string | the machine it went to, by its name in `[pool.hosts]` |
+| `since_ns` | int | when it was sent |
+
 ## `start_requests[]`
 
 | key | type | meaning |
@@ -207,6 +219,7 @@ signal, and refuses (exit 75) when it cannot read it.
 | `name` | string | the ticket's file name in `queue/`, the value telemetry's `enqueue.ticket` carries |
 | `id` | string | the ticket's first three name fields: what `cancel` names |
 | `label` | string | the requester's label |
+| `pool_from` | string | present as on a hold |
 | `pid` | int | the requester's pid |
 | `need_mib` | int | the memory it asks for |
 | `created_ns` | int | when it was published |

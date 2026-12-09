@@ -28,8 +28,10 @@ of the repository is. No contributor agreement or sign-off line is needed.
   regenerates [`THIRD_PARTY_LICENSES.md`](THIRD_PARTY_LICENSES.md) from `cargo metadata` with
   `python3 -I scripts/licenses.py > THIRD_PARTY_LICENSES.md`; CI fails when the two differ.
 - **Nothing leaves the machine.** coreslot sends nothing anywhere, opens no network connection
-  itself and writes nothing outside the user's state directory. The optional local record is off by
-  default. `status --docker` reads the local Docker socket when asked; coreslot connects only to
+  itself and writes nothing outside the user's state directory. The one exception is the pool: with
+  `[pool]` naming other machines and a run that opts in, coreslot runs `ssh` to them, and a sent
+  run's snapshot adds git objects to that run's own repository (README, "Several machines"); a
+  change keeps it the only one. The optional local record is off by default. `status --docker` reads the local Docker socket when asked; coreslot connects only to
   unix sockets on this machine, and a change must keep it so. Looking up the user's home directory
   goes through the system's name services, which may contact a directory service such as LDAP
   ([SECURITY.md](SECURITY.md)). The run log and the local record never hold the
