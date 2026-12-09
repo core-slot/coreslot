@@ -506,17 +506,48 @@ impl<'a> Pool<'a> {
         }
     }
 
-    /// The predicted taker among the peers where the run waits, when it is one this run has not
-    /// staged and whose offer did not say `prepared`: once per peer per run.
+    /// The predicted taker among the peers that said `queued`, or `ready` where the confirm test
+    /// declines it (a wait of 0 there), when its offer said the run is not `prepared` there and
+    /// this run has not staged it: once per peer per run. A `ready` that passes is not staged: the
+    /// run goes there and `go` prepares.
     pub fn stage_due(&mut self) -> Option<&str> {
-        let waiting = self.sessions.iter().filter(|(_, s)| s.queued);
-        let peers: Vec<_> = waiting.map(|(n, s)| (n.clone(), s.exp_s)).collect();
+        let peers: Vec<_> = (self.sessions.iter())
+            .filter_map(|(n, s)| match &s.ready {
+                Some(ready) => self
+                    .ask(ready)
+                    .filter(|ask| !confirm(ask))
+                    .map(|_| (n.clone(), Some(0))),
+                None => s.queued.then(|| (n.clone(), s.exp_s)),
+            })
+            .collect();
         let (host, s) = self.sessions.get_key_value(predict(self.w_here, &peers)?)?;
         if s.prepared || self.kept.staged.contains_key(host) {
             return None;
         }
         self.kept.staged.insert(host.clone(), None);
         Some(host)
+    }
+
+    /// What the confirm test weighs for the peer's `ready`, once the run has an arrival here.
+    fn ask(&self, ready: &PeerEvent) -> Option<Ask> {
+        let PeerEvent::Ready {
+            d_s,
+            prepared,
+            forced,
+        } = *ready
+        else {
+            return None;
+        };
+        let waited = RealClock.now().wall.0.saturating_sub(self.first_arrival?.0);
+        Some(Ask {
+            w_here: self.w_here,
+            waited: Duration::from_nanos(u64::try_from(waited).unwrap_or(0)),
+            d_here: self.d_here,
+            d_there: d_s,
+            has_prepare: self.offer.prepare.is_some(),
+            prepared,
+            forced,
+        })
     }
 
     /// Starts `coreslot pool-stage` for the peer `name` in the run's directory: on its stdin the
@@ -614,24 +645,7 @@ impl Around for Pool<'_> {
         let ready = self.sessions.iter().find(|(_, s)| s.ready.is_some());
         let host = ready?.0.clone();
         let mut session = self.sessions.remove(&host)?;
-        let Some(PeerEvent::Ready {
-            d_s,
-            prepared,
-            forced,
-        }) = session.ready.take()
-        else {
-            return None;
-        };
-        let waited = RealClock.now().wall.0.saturating_sub(first_arrival.0);
-        let ask = Ask {
-            w_here: self.w_here,
-            waited: Duration::from_nanos(u64::try_from(waited).unwrap_or(0)),
-            d_here: self.d_here,
-            d_there: d_s,
-            has_prepare: self.offer.prepare.is_some(),
-            prepared,
-            forced,
-        };
+        let ask = self.ask(&session.ready.take()?)?;
         if !confirm(&ask) {
             if let Some(due) = due(&ask) {
                 let at = Instant::now() + due.saturating_sub(ask.waited);
