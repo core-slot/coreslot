@@ -10,8 +10,10 @@ mod home;
 #[path = "support/pool.rs"]
 mod pool;
 
+use std::fs::File;
 use std::io::{Read, Write};
-use std::process::{Child, ChildStdin, Stdio};
+use std::os::unix::process::CommandExt;
+use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -26,6 +28,11 @@ const NONCE: &str = "0123456789abcdef0123456789abcdef";
 const GROUP_END: Duration = Duration::from_secs(7);
 /// A restart that needs no calm, and stop rounds with no pause between them.
 const NO_PAUSE: &str = "CalmS 0\nPostKillS 0\nDecomp 0\nSwapIns 0\nHasPSI 0\n";
+/// The peer's own sizing of a stage's `prepare`, a run of the label `P:prepare` without `--mem`.
+const NEEDS: &str = "[needs.\"P:prepare\"]\nmem = \"100M\"\n";
+/// Two `prepare` keys: 64 lowercase hex, as the home's digest of `prepare`'s inputs is.
+const KEY: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+const OTHER: &str = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
 
 /// A `pool-serve` session: its stdin, what it wrote on stdout and stderr so far, and where its
 /// stdout was when `go` was sent.
@@ -53,15 +60,21 @@ fn session(h: &Home, age_ms: u64) -> Session {
     open(h, &offer(1500, age_ms, &["true"]), b"")
 }
 
-/// A session on the peer `h` that sends `offer` and then `then` in one write.
-fn open(h: &Home, offer: &Value, then: &[u8]) -> Session {
+/// `coreslot pool-serve` on the peer `h`, its three streams piped, `$SHELL` `/bin/sh`.
+fn serve(h: &Home) -> Command {
     let mut cmd = h.s.command();
     cmd.arg("pool-serve")
-        .env("CORESLOT_TESTHOOK_HEADROOM_MIB", "4096");
+        .env("CORESLOT_TESTHOOK_HEADROOM_MIB", "4096")
+        .env("SHELL", "/bin/sh");
     cmd.stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let mut child = cmd.spawn().unwrap();
+    cmd
+}
+
+/// A session on the peer `h` that sends `offer` and then `then` in one write.
+fn open(h: &Home, offer: &Value, then: &[u8]) -> Session {
+    let mut child = serve(h).spawn().unwrap();
     let mut stdin = child.stdin.take().unwrap();
     let request = format!("{offer}\n").into_bytes();
     stdin
@@ -525,4 +538,164 @@ fn restart_after_go_keeps_stream() {
     let notices = err.strip_suffix(&mark("exit=0")).unwrap_or_default();
     assert!(notices.contains("memory stop 1 of 3: "), "{err:?}");
     assert!(!notices.contains('\x1e'), "{err:?}");
+}
+
+/// The offer of `P` with `prepare` and its `key`, which needs 100 MiB, its command `argv`.
+fn prepared(prepare: &str, key: &str, argv: &[&str]) -> Value {
+    let mut offer = offer(100, 0, argv);
+    offer["prepare"] = json!(prepare);
+    offer["key"] = json!(key);
+    offer
+}
+
+/// A stage of `offer` with `files` on the peer `h`, as the home's stage child sends it: the
+/// request, `pack <commit> <n>` and the pack, then the end of stdin. `pool-serve` exits 0 having
+/// said nothing, and its group is then hung up, as the end of an ssh session does.
+fn stage(h: &Home, offer: &Value, files: &[(&str, &str)]) {
+    let mut request = offer.clone();
+    request["stage"] = json!(true);
+    // `go <commit> <n>` and the pack, `go` replaced by `pack`.
+    let pack = [format!("{request}\npack").as_bytes(), &go(h, files)[2..]].concat();
+    let mut child = serve(h).process_group(0).spawn().unwrap();
+    child.stdin.take().unwrap().write_all(&pack).unwrap();
+    let group = format!("-{}", child.id());
+    let out = child.wait_with_output().unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!((out.status.code(), out.stdout.len()), (Some(0), 0), "{err}");
+    kill("-HUP", &group);
+}
+
+/// The path of the file `name` in the test's directory.
+fn marker(h: &Home, name: &str) -> String {
+    h.s.0.join(name).to_str().unwrap().to_owned()
+}
+
+/// How many lines the file `name` has: one for each `prepare` or command that wrote it.
+fn count(h: &Home, name: &str) -> usize {
+    let text = std::fs::read_to_string(marker(h, name)).unwrap_or_default();
+    text.lines().count()
+}
+
+/// The stamps of the peer's workspaces, each as it reads.
+fn stamps(h: &Home) -> Vec<String> {
+    let dir = std::fs::read_dir(h.s.state().join("pool/ws/examplemac"));
+    let paths = dir.into_iter().flatten().flatten().map(|e| e.path());
+    let stamps = paths.filter(|p| p.extension().is_some_and(|e| e == "stamp"));
+    stamps
+        .map(|p| std::fs::read_to_string(p).unwrap())
+        .collect()
+}
+
+/// A stage whose session ends right after the pack, its group then hung up: the `prepare` still
+/// runs to exit 0, and the workspace's stamp then has the key. Mutation: start the `prepare` in
+/// `pool-serve`'s group.
+#[test]
+fn stage_outlives_home_and_stamps() {
+    let h = Home::new("serve-stage-outlives", PEER, NEEDS, false);
+    let prepare = format!("sleep 1; echo >> '{}'", marker(&h, "prepared"));
+    stage(&h, &prepared(&prepare, KEY, &["true"]), &[("f", "x")]);
+    until("the stamp", || stamps(&h) == [format!("{KEY}\n")]);
+    assert_eq!(count(&h, "prepared"), 1);
+}
+
+/// A stage, then `go` of the same tree and key while a lower workspace of the class is free: one
+/// `prepare` and one command in all. Mutations: `take` ignores the key (two `prepare`s); `go`
+/// runs the stage's wrapper (no command).
+#[test]
+fn staged_workspace_reused_at_go() {
+    let h = Home::new("serve-staged-reused", PEER, NEEDS, false);
+    let (prepare, ran) = (
+        format!("echo >> '{}'", marker(&h, "prepared")),
+        marker(&h, "ran"),
+    );
+    let offer = prepared(&prepare, KEY, &["/bin/sh", "-c", "echo >> \"$0\"", &ran]);
+    // Workspace 1 of the class, held through the stage, which then takes workspace 2.
+    let fnv = |h: u64, b: u8| (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3);
+    let class = format!("{:016x}", prepare.bytes().fold(0xcbf2_9ce4_8422_2325, fnv));
+    let ws = h.s.state().join("pool/ws/examplemac");
+    std::fs::create_dir_all(&ws).unwrap();
+    let held = File::create(ws.join(format!("{class}-1.lock"))).unwrap();
+    held.lock().unwrap();
+    stage(&h, &offer, &[("f", "x")]);
+    until("the stamp", || stamps(&h) == [format!("{KEY}\n")]);
+    drop(held);
+    let s = open(&h, &offer, &go(&h, &[("f", "x")]));
+    assert_eq!(s.verdict(), "exit=0");
+    assert_eq!((count(&h, "prepared"), count(&h, "ran")), (1, 1));
+}
+
+/// `go` 1 s after a stage whose `prepare` takes 20 s: the run starts at once in another
+/// workspace, its `prepare` run there inside the reservation. Mutation: block on the staged
+/// workspace's lock.
+#[test]
+fn go_never_waits_for_stage() {
+    let h = Home::new("serve-stage-busy", PEER, NEEDS, false);
+    let fast = marker(&h, "fast");
+    // The stage's `prepare` finds no `fast` and sleeps; the one at `go` finds it.
+    let prepare = format!(
+        "echo >> '{}'; [ -e '{fast}' ] || sleep 20",
+        marker(&h, "prepared")
+    );
+    let offer = prepared(&prepare, KEY, &["true"]);
+    stage(&h, &offer, &[("f", "x")]);
+    until("the stage's prepare", || count(&h, "prepared") == 1);
+    std::fs::write(&fast, "").unwrap();
+    std::thread::sleep(Duration::from_secs(1));
+    let at = Instant::now();
+    let s = open(&h, &offer, &go(&h, &[("f", "x")]));
+    assert_eq!(s.verdict(), "exit=0");
+    assert!(at.elapsed() < Duration::from_secs(3), "{:?}", at.elapsed());
+    assert_eq!(count(&h, "prepared"), 2);
+    let staged = h.s.hold_of("P:prepare").unwrap().1.pid.get().to_string();
+    assert!(kill("-TERM", &staged));
+    until("the stage's end", || h.s.hold_of("P:prepare").is_none());
+}
+
+/// A stage whose `prepare` exits 1 leaves no stamp; at `go` the wrapper runs it again in the
+/// reservation, and its second failure is `lost=prepare exit=1`, the command never run.
+#[test]
+fn failed_stage_prepare_reruns_in_reservation() {
+    let h = Home::new("serve-stage-fails", PEER, NEEDS, false);
+    let (prepare, ran) = (
+        format!("echo >> '{}'; exit 1", marker(&h, "prepared")),
+        marker(&h, "ran"),
+    );
+    let offer = prepared(&prepare, KEY, &["/usr/bin/touch", &ran]);
+    stage(&h, &offer, &[("f", "x")]);
+    until("the stage's end", || {
+        count(&h, "prepared") == 1 && h.s.hold_of("P:prepare").is_none()
+    });
+    assert!(stamps(&h).is_empty());
+    let s = open(&h, &offer, &go(&h, &[("f", "x")]));
+    assert_eq!(s.verdict(), "lost=prepare exit=1");
+    assert_eq!((count(&h, "prepared"), count(&h, "ran")), (2, 0));
+}
+
+/// Key A prepared; key B's `prepare` killed midway by the lease; key A then prepares again, since
+/// B had begun to replace what A's left. Mutation: remove the stamp after `prepare`.
+#[test]
+fn stamp_removed_before_prepare() {
+    let h = Home::new("serve-stamp", PEER, NEEDS, false);
+    let hang = marker(&h, "hang");
+    let prepare = format!(
+        "echo >> '{}'; [ ! -e '{hang}' ] || sleep 60",
+        marker(&h, "prepared")
+    );
+    let run = |key| {
+        open(
+            &h,
+            &prepared(&prepare, key, &["true"]),
+            &go(&h, &[("f", "x")]),
+        )
+    };
+    assert_eq!(run(KEY).verdict(), "exit=0");
+    assert_eq!(stamps(&h), [format!("{KEY}\n")]);
+    std::fs::write(&hang, "").unwrap();
+    let b = run(OTHER);
+    until("B's prepare", || count(&h, "prepared") == 2);
+    drop(b);
+    assert_eq!(stamps(&h), Vec::<String>::new());
+    std::fs::remove_file(&hang).unwrap();
+    assert_eq!(run(KEY).verdict(), "exit=0");
+    assert_eq!(count(&h, "prepared"), 3);
 }
