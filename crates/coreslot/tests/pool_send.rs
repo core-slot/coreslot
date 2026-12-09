@@ -237,7 +237,9 @@ fn refused_once(name: &str) -> (Home, Scratch, home::Run, home::Run) {
     let held = peer.publish_hold(&peer.store(), b"holder").1;
     let run = h.wait("t", &[&OLD[..], &["--", "echo", "ran"]].concat());
     until("the proxy's ticket", || ticket(&peer, "t").is_some());
-    std::fs::remove_dir_all(peer.state().join("pool/repos")).unwrap();
+    // Moved out in one step, since a stage may be writing the store: it cannot fail on a write.
+    let repos = peer.state().join("pool/repos");
+    std::fs::rename(&repos, repos.with_extension("lost")).unwrap();
     let later = h.wait("later", &[]);
     until("the later run's line", || lines(&later) == 1);
     drop(held);
