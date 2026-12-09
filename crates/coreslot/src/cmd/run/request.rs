@@ -42,8 +42,6 @@ pub struct Asked {
     pub source: NeedSource,
     pub no_restart: bool,
     pub stats: LabelStats,
-    // The pool's offer reads it.
-    #[allow(dead_code)]
     pub entry: Entry,
 }
 
@@ -152,7 +150,7 @@ fn entry_of(label: &Label, path: &Path, io: &mut Io) -> Entry {
 }
 
 /// A container client's program, `argv[0]`'s base name: a wrapped one (`sh -c`, `env`) is not.
-pub(super) fn container_program(program: &[u8]) -> bool {
+pub(crate) fn container_program(program: &[u8]) -> bool {
     let name = program.rsplit(|&b| b == b'/').next().unwrap_or_default();
     matches!(name, b"docker" | b"docker-compose" | b"podman")
 }

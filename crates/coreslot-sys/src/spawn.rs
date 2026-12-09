@@ -382,6 +382,11 @@ pub fn kill_group(pgid: i32, sig: i32) -> io::Result<bool> {
     }
 }
 
+/// Makes a read or write of `fd` return at once instead of waiting.
+pub fn set_nonblocking(fd: BorrowedFd<'_>) -> io::Result<()> {
+    Ok(rustix::io::ioctl_fionbio(fd, true)?)
+}
+
 /// What a captured program reads.
 pub enum Input<'a> {
     Null,
