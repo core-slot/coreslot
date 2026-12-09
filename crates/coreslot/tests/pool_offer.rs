@@ -11,7 +11,7 @@ use std::collections::BTreeSet;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use home::{ALPHA, ANYWHERE, Home, LINE, POOL, SETTLE, kill, lines, settled, until, within};
+use home::{ALPHA, ANYWHERE, BOUND, Home, LINE, POOL, SETTLE, kill, lines, settled, until, within};
 
 /// What a run outside git says.
 const NOT_GIT: &str = "coreslot: this run stays here: not in a git work tree";
@@ -19,6 +19,10 @@ const NOT_GIT: &str = "coreslot: this run stays here: not in a git work tree";
 const BAD_POOL: &str = "coreslot: [pool] in config.toml: [pool] is not a table";
 /// A command that lasts until its run is finished or dropped: `$0` is the release file.
 const HELD: &str = "while [ ! -e \"$0\" ]; do sleep 0.1; done";
+/// A peer's answer that it is eligible.
+const OFFER: &str = r#"{"ev":"offer","eligible":true,"missing":[],"bases":[],"prepared":false}"#;
+/// A peer's answer that its proxy was admitted there.
+const READY: &str = r#"{"ev":"ready","d_s":null,"prepared":false,"forced":false}"#;
 
 /// Without `[pool]` an opted-in run waits as today: no ssh, no `pool/`, nothing said but its
 /// notice and its waiting line. Mutation: offer to `where`'s hosts when there is no `[pool]`.
@@ -239,4 +243,65 @@ fn ssh_env_is_cleared() {
     let has = |arg| argv.lines().any(|a| a == arg);
     assert!(has("ControlPath=none") && has("alpha"), "{argv}");
     assert!(argv.contains("pool-serve"), "{argv}");
+}
+
+/// Whether `host`'s first session has ended: its ssh, the shim, is gone.
+fn ended(h: &Home, host: &str) -> bool {
+    !kill("-0", &h.first(host, "pid"))
+}
+
+/// A `ready` that fails the confirm test (the run arrived 1 s ago) closes its session, and the
+/// next waiting line offers the run to that peer again. Mutation: decline the peer for the run,
+/// and the next line opens no session.
+#[test]
+fn declined_ready_reoffered_later() {
+    let h = Home::new("declined", ALPHA, ANYWHERE, true);
+    h.set("alpha", "answer", &format!("{OFFER}\n{READY}"));
+    let run = h.wait("t", &[]);
+    until("the declined session's end", || ended(&h, "alpha"));
+    assert_eq!(lines(&run), 1, "{}", run.stderr());
+    let err = settled(&run, 2);
+    assert_eq!(h.sessions(Some("alpha")), 2, "{err}");
+}
+
+/// A peer whose proxy was cancelled there is not offered the run again, and the run still ends,
+/// here. Mutation: re-offer it at a later line as a declined `ready`, and the next line opens a
+/// second session.
+#[test]
+fn withdrawn_stops_offers_to_peer() {
+    let mut h = Home::new("withdrawn", ALPHA, ANYWHERE, true);
+    let withdrawn = r#"{"ev":"withdrawn","why":"cancelled"}"#;
+    h.set("alpha", "answer", &format!("{OFFER}\n{withdrawn}"));
+    let run = h.wait("t", &[]);
+    let err = settled(&run, 2);
+    assert_eq!(h.sessions(Some("alpha")), 1, "{err}");
+    assert!(err.contains("alpha: withdrawn: cancelled"), "{err}");
+    h.hold = None;
+    assert_eq!(run.exited(BOUND), Some(0), "{}", run.stderr());
+}
+
+/// SIGINT while two sessions are open ends the run with 130, and both sessions within 1 s.
+#[test]
+fn interrupt_closes_sessions() {
+    let h = Home::new("interrupt", POOL, ANYWHERE, true);
+    let run = h.wait("t", &[]);
+    h.first("alpha", "req");
+    h.first("beta", "req");
+    assert!(kill("-INT", &run.child.borrow().id().to_string()));
+    let both = || ended(&h, "alpha") && ended(&h, "beta");
+    within(Duration::from_secs(1), "both sessions' end", both);
+    assert_eq!(run.exited(BOUND), Some(130), "{}", run.stderr());
+}
+
+/// One of two peers answers a `ready` that passes the confirm test (the run arrived 120 s ago):
+/// the run leaves the pool, and the other session ends within 1 s. Mutation: leak the other
+/// sessions (`mem::forget` instead of drop), and it stays open.
+#[test]
+fn granted_session_leaves_the_pool() {
+    let h = Home::new("granted", POOL, ANYWHERE, true);
+    h.set("alpha", "answer", &format!("{OFFER}\n{READY}"));
+    let _run = h.wait("t", &["--age", "120000"]);
+    until("the granted session's end", || ended(&h, "alpha"));
+    let other = || ended(&h, "beta");
+    within(Duration::from_secs(1), "the other session's end", other);
 }
