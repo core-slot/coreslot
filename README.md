@@ -354,6 +354,8 @@ prepare = "npm ci"             # run there first when prepare_key's files change
 prepare_key = ["package-lock.json"]
 ```
 
+One `config.toml` can serve every machine: a host named as the machine reading it is left out.
+
 Each other machine needs coreslot, `git` and key login without a prompt. `needs` are looked up on
 its **login** `PATH` (`$SHELL -l`), so a `node` that nvm sets up in `~/.zshrc` must be set up in
 `~/.zprofile` (or `~/.profile`) there. A run is offered only from the first 8 places of its queue,

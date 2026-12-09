@@ -239,6 +239,7 @@ fn parse(data: &[u8]) -> Result<Config, String> {
 pub struct Pool {
     pub name: PoolName,
     /// Each host's name and what ssh is given, in name order: a tie between hosts goes by name.
+    /// A host named as this machine is left out.
     pub hosts: Vec<(PoolName, PoolName)>,
 }
 
@@ -275,6 +276,8 @@ pub fn pool(paths: &Paths) -> Result<Option<Pool>, String> {
         pair.ok_or_else(|| format!("host {k:?} = {v}: {POOL_NAME}"))
     };
     let mut hosts = hosts.into_iter().map(host).collect::<Result<Vec<_>, _>>()?;
+    // One file may list every machine, this one included: a run is never offered to itself.
+    hosts.retain(|(n, _)| *n != name);
     hosts.sort_by(|a, b| a.0.as_str().cmp(b.0.as_str()));
     Ok(Some(Pool { name, hosts }))
 }
@@ -563,15 +566,18 @@ mod tests {
         }
     }
 
-    /// `[pool]` reads leniently: nothing without it; its name and its hosts in name order; a
-    /// table that is none, a host that is no name and a bad name each an error string, while the
-    /// configuration still reads. Mutation: skipping the hosts' value check reddens `alpha = 1`.
+    /// `[pool]` reads leniently: nothing without it; its name and its hosts in name order, this
+    /// machine's own name left out, so one file can list every machine; a table that is none, a
+    /// host that is no name and a bad name each an error string, while the configuration still
+    /// reads. Mutations: skipping the hosts' value check reddens `alpha = 1`; keeping the own name
+    /// lists `examplemac`.
     #[test]
     fn pool_config_is_lenient() {
         let read_pool = |body: &str| pool(&at(&write_config(body.as_bytes()).1, false));
         assert_eq!(read_pool(""), Ok(None));
         assert_eq!(read_pool("[memory]\nlevel = \"max\"\n"), Ok(None));
-        let body = "[pool]\nname = \"examplemac\"\n[pool.hosts]\nbeta = \"beta.local\"\nalpha = \"alpha\"\n";
+        let body = "[pool]\nname = \"examplemac\"\n[pool.hosts]\nbeta = \"beta.local\"\nalpha = \"alpha\"\n\
+                    examplemac = \"examplemac.local\"\n";
         let got = read_pool(body).unwrap().unwrap();
         let hosts: Vec<_> = got
             .hosts
