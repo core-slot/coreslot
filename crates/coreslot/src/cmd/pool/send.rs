@@ -4,13 +4,14 @@ use std::ffi::{OsStr, OsString};
 use std::fs::{self, File};
 use std::io::{self, BufRead, PipeWriter, Read, Seek, Write};
 use std::os::fd::AsFd;
-use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::thread::Thread;
 use std::time::{Duration, Instant, SystemTime};
 
 use coreslot_core::config;
-use coreslot_core::spec::{PoolName, Untrusted};
+use coreslot_core::engine::report::SentRun;
+use coreslot_core::spec::{Label, PoolName, Untrusted};
 use coreslot_core::wire::escape::escape_human;
 use coreslot_sys::event::{Event, EventLoop};
 use coreslot_sys::spawn::{Captured, Exit, Input, Output, capture, set_nonblocking};
@@ -305,7 +306,8 @@ pub enum Sent {
 /// written. Then `go` and the pack, and the command's output and verdict, relayed until both
 /// marks are in. A failure before the pack's last byte, or `refused`, puts the run back in the
 /// queue; after it a loss is 69, said in a line; a signal that ends a wait closes the session.
-pub fn go(mut t: Taken, corner: &Path, events: &mut EventLoop, io: &mut Io) -> Sent {
+/// From the pack's last byte until it returns, an away file shows the run sent, of `label`.
+pub fn go(mut t: Taken, label: &Label, corner: &Path, events: &mut EventLoop, io: &mut Io) -> Sent {
     let Some(stdin) = t.session.stdin.take() else {
         return requeue(io, &t.host, true);
     };
@@ -335,9 +337,18 @@ pub fn go(mut t: Taken, corner: &Path, events: &mut EventLoop, io: &mut Io) -> S
     if written.is_err() {
         return requeue(io, &t.host, true);
     }
-    let waited = RealClock.now().wall.0.saturating_sub(t.first_arrival.0);
+    let now = RealClock.now().wall.0;
+    let waited = now.saturating_sub(t.first_arrival.0);
     let waited = duration_text(Duration::from_nanos(u64::try_from(waited).unwrap_or(0)));
     let host = t.host.as_str();
+    let _away = Away::publish(
+        corner,
+        &SentRun {
+            label: String::from_utf8_lossy(label.as_bytes()).into_owned(),
+            host: host.to_owned(),
+            since_ns: now,
+        },
+    );
     let _ = io.err(&format!("coreslot: sent to {host} (waited {waited} here)"));
     let lost = |io: &mut Io, why: String| {
         let _ = io.err(&format!("coreslot: {why}"));
@@ -372,6 +383,43 @@ pub fn go(mut t: Taken, corner: &Path, events: &mut EventLoop, io: &mut Io) -> S
                 ),
             )
         }
+    }
+}
+
+/// The file `corner/away/<pid>-<seq>` of a run sent, locked while it lives, removed when it is
+/// dropped. A file in `away/` whose lock is free, and that has a body, is a killed run's: the
+/// next one made removes it. An empty one may be another run's, made and not yet locked.
+struct Away(PathBuf, File);
+
+impl Away {
+    fn publish(corner: &Path, run: &SentRun) -> Option<Away> {
+        static SEQ: AtomicU32 = AtomicU32::new(0);
+        let away = corner.join("away");
+        fs::create_dir_all(&away).ok()?;
+        for entry in fs::read_dir(&away).ok()?.flatten() {
+            let file = File::open(entry.path());
+            let had = |f: &File| f.metadata().is_ok_and(|m| m.len() > 0);
+            if file.is_ok_and(|f| had(&f) && f.try_lock().is_ok()) {
+                let _ = fs::remove_file(entry.path());
+            }
+        }
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let path = away.join(format!("{}-{seq}", std::process::id()));
+        let file = File::options()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .ok()?;
+        let away = Away(path, file);
+        away.1.lock().ok()?;
+        serde_json::to_writer(&away.1, run).ok()?;
+        Some(away)
+    }
+}
+
+impl Drop for Away {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
     }
 }
 

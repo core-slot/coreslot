@@ -88,7 +88,7 @@ pub fn queued(
             let (first, host) = (taken.first_arrival, taken.host.clone());
             rec.wait_end(Event::Sent, Fields::default().with("host", &host));
             let corner = engine.paths().state_dir.join("pool");
-            match send::go(*taken, &corner, &mut launch.events, io) {
+            match send::go(*taken, &req.label, &corner, &mut launch.events, io) {
                 Sent::Exit(status) => return status,
                 Sent::Requeue { back_off } => {
                     kept.unstage(&host);

@@ -95,7 +95,7 @@ holds[].typical_s int  holds[].left_s int|null  holds[].stoppable bool  tickets 
 tickets[] object  tickets[].name string  tickets[].id string  tickets[].label string
 tickets[].pid int  tickets[].need_mib int  tickets[].created_ns int  tickets[].waited_s number
 tickets[].position int  tickets[].state string  tickets[].expected_wait_s int|null
-tickets[].quiet bool  tickets[].no_stop bool  cancel_requests array  cancel_requests[] string
+tickets[].quiet bool  tickets[].no_stop bool  sent array  cancel_requests array  cancel_requests[] string
 start_requests array  start_requests[] object  start_requests[].ticket string
 start_requests[].age_s number  start_requests[].unanswered bool  head string|null
 ignored object  ignored.queue int  ignored.holds int  ignored.cancel int  ignored.start int

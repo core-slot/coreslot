@@ -7,7 +7,8 @@ use std::time::Duration;
 use coreslot_core::config::{self, Mode, Paths};
 use coreslot_core::engine::decide::Clock;
 use coreslot_core::engine::report::{
-    HoldView, SectionInfo, Snapshot, TicketView, WatchView, format_pair, format_size, mem_view,
+    HoldView, SectionInfo, SentRun, Snapshot, TicketView, WatchView, format_pair, format_size,
+    mem_view,
 };
 use coreslot_core::memsample::Sampler;
 use coreslot_core::spec::{FORMAT, HoldName, Mib, PoolName, Untrusted, WallNs};
@@ -128,6 +129,7 @@ pub(crate) fn unread(paths: &Paths, now: Clock) -> Snapshot {
         holds: Vec::new(),
         live: Vec::new(),
         tickets: Vec::new(),
+        sent: Vec::new(),
         cancel_requests: Vec::new(),
         start_requests: Vec::new(),
         degraded: None,
@@ -202,6 +204,11 @@ fn text(v: &View) -> String {
     }
     out.push(heading("queue", "empty", s.tickets.is_empty()));
     out.extend(s.tickets.iter().map(|t| ticket_line(t, now)));
+    out.extend(s.sent.iter().map(|r| {
+        let label = label_text(&Untrusted::new(r.label.as_bytes().to_vec()));
+        let since = duration_text(age(now, WallNs(r.since_ns)));
+        format!("sent: {label} to {} ({since})", escaped(&r.host))
+    }));
     match &v.docker {
         Some(d) => out.push(docker_text(d).trim_end_matches('\n').to_owned()),
         None if cfg!(target_os = "macos") => out.push(
@@ -411,6 +418,7 @@ struct Doc<'a> {
     watch: WatchDoc,
     holds: Vec<HoldDoc>,
     tickets: Vec<TicketDoc>,
+    sent: &'a [SentRun],
     cancel_requests: Vec<String>,
     start_requests: Vec<StartDoc>,
     head: Option<String>,
@@ -640,6 +648,7 @@ fn document(v: &View) -> Doc<'_> {
         watch,
         holds: s.holds.iter().map(|h| hold_doc(h, now)).collect(),
         tickets: s.tickets.iter().map(|t| ticket_doc(t, now)).collect(),
+        sent: &s.sent,
         cancel_requests: s.cancel_requests.iter().map(|id| id.format()).collect(),
         start_requests: starts(s),
         head: waiting_tickets(s).first().map(|id| id.format()),
