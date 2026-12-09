@@ -8,15 +8,21 @@ current and the CLI surface.
 
 ## Unreleased
 
+## v0.18.1 (2026-12-09)
+
+Fixes to the peer pool, found by running it between two machines.
+
 ### Fixed
 
 - A run whose other machine says `ready` before a send would pay is offered there again the moment
-  it would, not at its next waiting line 30 s later: a cycle sooner, and with no wait known here,
-  equal run times and no `prepare` left to run, about 61 s after its arrival rather than 91 s.
-  Runs that arrived within about a second of each other can still swap.
+  it would, not at its next waiting line 30 s later: up to a cycle sooner. With no wait known here,
+  equal run times and no `prepare` left to run, that is about 61 s after its arrival rather than
+  91 s. Runs that arrived within about a second of each other can still swap.
 - A label's `prepare` staged on another machine is queued there just ahead of its own run, so it
-  runs while the run waits there rather than after it. A staged `prepare` that prints, as
-  `npm ci` does, no longer fails at its first line there and leaves the run to `prepare` itself.
+  runs while the run waits there rather than after it.
+- A staged `prepare` that prints, as `npm ci` does, no longer fails at its first line there. In
+  0.18.0 such a `prepare` never ran to its stamp, so every run sent to that machine ran `prepare`
+  itself after its start.
 - A host in `[pool.hosts]` named as this machine is left out, so one `config.toml` can list every
   machine.
 

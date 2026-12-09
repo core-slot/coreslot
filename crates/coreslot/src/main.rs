@@ -78,7 +78,7 @@ mod tests {
     const LINES: &str = "
         help => 0 | usage: coreslot <command> [arguments] |
         run --help => 0 | usage: coreslot run --restart=yes|no [--mem SIZE] [--label L] [--timeout D] |
-        version => 0 | coreslot 0.18.0 (protocol formats: 8) |
+        version => 0 | coreslot 0.18.1 (protocol formats: 8) |
         => 64 |  | usage: coreslot <command> [arguments]
         run --refusal-code 70 -- true => 64 |  | coreslot: invalid option '--refusal-code'
         run --noESC[31m -- true => 64 |  | coreslot: invalid option '--no\\x1b[31m'
