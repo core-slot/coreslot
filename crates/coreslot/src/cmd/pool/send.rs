@@ -102,23 +102,9 @@ pub fn repo_id(dir: &Path) -> Result<(String, String), NotSendable> {
         .and_then(|r| r.get(..12));
     let root = root.ok_or(NotSendable("its history cannot be read"))?;
     let name = repo_name(dir, common.as_bytes()).unwrap_or_default();
-    let name = String::from_utf8_lossy(&name).to_ascii_lowercase();
-    let keep = |c: char| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '.' || c == '-';
-    let name: String = name
-        .chars()
-        .map(|c| if keep(c) { c } else { '-' })
-        .collect();
-    // A pool name starts with a letter or a digit, and the id is at most 63 bytes.
-    let name: String = name
-        .trim_start_matches(['.', '-'])
-        .chars()
-        .take(50)
-        .collect();
-    let id = if name.is_empty() {
-        root.to_owned()
-    } else {
-        format!("{name}-{root}")
-    };
+    // At most 50 characters, so that the id is at most 63 bytes.
+    let name = PoolName::lossy(&String::from_utf8_lossy(&name), 50);
+    let id = name.map_or_else(|| root.to_owned(), |n| format!("{}-{root}", n.as_str()));
     Ok((id, prefix.to_owned()))
 }
 

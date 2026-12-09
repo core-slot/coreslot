@@ -118,6 +118,19 @@ impl PoolName {
             .then(|| PoolName(s.into()))
     }
 
+    /// `s` made a pool name: lower-cased, every character outside `[a-z0-9.-]` replaced by `-`,
+    /// leading `.` and `-` dropped, at most `max` characters; `None` when nothing is left.
+    pub fn lossy(s: &str, max: usize) -> Option<PoolName> {
+        let keep = |c: char| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '.' || c == '-';
+        let s = s.to_ascii_lowercase().replace(|c| !keep(c), "-");
+        PoolName::new(
+            &s.trim_start_matches(['.', '-'])
+                .chars()
+                .take(max)
+                .collect::<String>(),
+        )
+    }
+
     pub fn as_str(&self) -> &str {
         &self.0
     }

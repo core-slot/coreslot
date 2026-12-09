@@ -360,10 +360,11 @@ alpha = "alpha"       # a peer's name, and the destination ssh is given for it
   recorded too (section 23.6). A `telemetry` that is not a table, or an `enabled` that is not a
   boolean, reads as disabled and is not an error.
 - `[pool]` (section 25): `name`, a pool name (`[a-z0-9][a-z0-9.-]{0,62}`), default the host name
-  up to its first dot, lower-cased, every other character `-`; `[pool.hosts]`, each key a peer's
-  pool name and its value the `ssh` destination, in the same grammar. No admission reads it: only
-  a run that may be offered to a peer does, and one that is invalid is a line from that run, which
-  then stays on its machine, never an invalid configuration.
+  up to its first dot, lower-cased, every other character `-`, leading `-` dropped;
+  `[pool.hosts]`, each key a peer's pool name and its value the `ssh` destination, in the same
+  grammar. No admission reads it: only a run that may be offered to a peer does, and one that is
+  invalid is a line from that run, which then stays on its machine, never an invalid
+  configuration.
 - `watch`, when present, MUST be a table; any other value of it is invalid. Other tables and
   keys, `[memory]` included, are ignored.
 
