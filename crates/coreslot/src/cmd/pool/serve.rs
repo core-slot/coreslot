@@ -19,9 +19,7 @@ use serde_json::{Value, json};
 
 use super::corner::{Corner, RunDir, Want, Workspace, class};
 use super::offer::answer_offer;
-use super::wire::{
-    LINE_MAX, OfferRequest, POOL, PeerEvent, Verdict, end_mark, marked, valid_commit,
-};
+use super::wire::{LINE_MAX, OfferRequest, POOL, PeerEvent, Verdict, end_mark, marked, valid_id};
 use crate::cmd::run::signals::SIGTERM;
 use crate::exit::{ExitStatus, Io};
 use crate::support::RealClock;
@@ -202,7 +200,7 @@ fn workspace(
 ) -> io::Result<(Workspace, String)> {
     let words = String::from_utf8_lossy(words);
     let (commit, n) = match words.split(' ').collect::<Vec<_>>()[..] {
-        [commit, n] if valid_commit(commit) => (commit, n.parse().map_err(io::Error::other)?),
+        [commit, n] if valid_id(commit) => (commit, n.parse().map_err(io::Error::other)?),
         _ => return Err(io::ErrorKind::InvalidInput.into()),
     };
     let store = corner.store(&req.repo)?;

@@ -18,8 +18,7 @@ use coreslot_sys::spawn::{Exit, Input, Output, capture, set_nonblocking};
 use serde::Deserialize;
 
 use super::caller::{BEAT_EVERY, Session, drain, ssh_command};
-use super::corner::fnv1a;
-use super::wire::{LINE_MAX, OfferRequest, StreamFilter, Verdict, go_line, nonce, valid_commit};
+use super::wire::{LINE_MAX, OfferRequest, StreamFilter, Verdict, go_line, nonce, valid_id};
 use crate::cmd::run::label::repo_name;
 use crate::cmd::run::signals;
 use crate::cmd::run::wait::Taken;
@@ -178,7 +177,7 @@ pub fn pack(dir: &Path, corner: &Path, commit: &str, bases: &[String]) -> io::Re
     }
     let end = Instant::now() + BUILD_DEADLINE;
     // Peer to home: a base that is no commit id never reaches git as an option.
-    let known = bases.iter().filter(|b| valid_commit(b));
+    let known = bases.iter().filter(|b| valid_id(b));
     let known = known.filter(|b| {
         let commit = format!("{b}^{{commit}}");
         git(dir, &["cat-file", "-e", &commit], &[], end).is_some()
@@ -194,9 +193,9 @@ pub fn pack(dir: &Path, corner: &Path, commit: &str, bases: &[String]) -> io::Re
     Ok((file, n))
 }
 
-/// The `prepare` key of the label of `class` in the work tree at `dir`: 64 hex of the class and
-/// the blob ids `git hash-object` gives `files`, paths from the top, as the working tree has
-/// them; four 64-bit FNV-1a lanes, each started with its number.
+/// The `prepare` key of the label of `class` in the work tree at `dir`: the `git hash-object` id
+/// of the class and the blob ids `git hash-object` gives `files`, paths from the top, as the
+/// working tree has them.
 pub fn prepare_key(dir: &Path, class: &str, files: &[String]) -> io::Result<String> {
     let end = Instant::now() + GIT_DEADLINE;
     let failed = || io::Error::other("git hash-object failed");
@@ -207,8 +206,15 @@ pub fn prepare_key(dir: &Path, class: &str, files: &[String]) -> io::Result<Stri
     ];
     let ids = git(&dir.join(up.trim_end()), &args.concat(), &[], end).ok_or_else(failed)?;
     let text = format!("{class}\n{ids}");
-    let lane = |i: u8| fnv1a([i].iter().chain(text.as_bytes()));
-    Ok((0..4).map(|i| format!("{:016x}", lane(i))).collect())
+    let io = (Input::Bytes(text.as_bytes()), Output::Captured);
+    let key = support::git(
+        ("-C", dir),
+        &["hash-object", "--stdin"],
+        &[],
+        io,
+        GIT_DEADLINE,
+    )?;
+    Ok(String::from_utf8_lossy(&key).trim_end().to_owned())
 }
 
 /// What a stage child reads on its stdin.

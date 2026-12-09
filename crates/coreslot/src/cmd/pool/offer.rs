@@ -7,7 +7,7 @@ use coreslot_core::spec::{Label, PoolName};
 use coreslot_sys::spawn::{Search, is_executable, resolve};
 
 use super::corner::{Corner, class};
-use super::wire::{OfferRequest, POOL, PeerEvent, valid_key, valid_relative};
+use super::wire::{OfferRequest, POOL, PeerEvent, valid_id, valid_relative};
 
 /// Validates the offer and answers it, reading only: `missing` names each need not found on
 /// `PATH`, and the command's program when it has no slash; `bases` are the store's of `repo`
@@ -18,13 +18,13 @@ pub fn answer_offer(req: &OfferRequest, corner: &Corner) -> Result<PeerEvent, Pe
         return Err(withdrawn("protocol"));
     }
     // Checks against a caller bug, not an adversary: names and paths that stay in the corner, a
-    // key of 64 lowercase hex or none, and the label as `coreslot run` takes it.
+    // key that is an object id or none, and the label as `coreslot run` takes it.
     let valid = PoolName::new(&req.caller).is_some()
         && PoolName::new(&req.repo).is_some()
         && valid_relative(&req.subdir)
         && matches!(req.restart.as_str(), "yes" | "no")
         && Label::new(req.label.clone().into_bytes()).is_ok()
-        && req.key.as_deref().is_none_or(valid_key);
+        && req.key.as_deref().is_none_or(valid_id);
     let Some(program) = req.argv.first().filter(|_| valid) else {
         return Err(withdrawn("invalid"));
     };

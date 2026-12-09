@@ -22,7 +22,7 @@ use serde_json::json;
 
 use super::corner::class;
 use super::send::{prepare_key, repo_id};
-use super::wire::{MarkReader, OfferRequest, POOL, PeerEvent, nonce, valid_commit};
+use super::wire::{MarkReader, OfferRequest, POOL, PeerEvent, nonce, valid_id};
 use crate::cli::{RunOpts, Where as Place};
 use crate::cmd::run::request::{Asked, container_program};
 use crate::cmd::run::wait::{Around, Taken};
@@ -554,7 +554,7 @@ impl<'a> Pool<'a> {
                 let n = out.read(&mut commit).unwrap_or(0);
                 let commit = String::from_utf8_lossy(&commit[..n]);
                 let commit = commit.trim_end();
-                if valid_commit(commit) {
+                if valid_id(commit) {
                     staged.insert(name.clone(), Some(commit.to_owned()));
                 }
             }
