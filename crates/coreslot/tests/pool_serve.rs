@@ -17,7 +17,6 @@ use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use coreslot_sys::spawn::kill_group;
 use home::{Home, SETTLE, kill, until, within};
 use serde_json::{Value, json};
 
@@ -34,7 +33,6 @@ const NEEDS: &str = "[needs.\"P:prepare\"]\nmem = \"100M\"\n";
 /// Two `prepare` keys: 64 lowercase hex, as the home's digest of `prepare`'s inputs is.
 const KEY: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 const OTHER: &str = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
-const SIGHUP: i32 = 1;
 
 /// A `pool-serve` session: its stdin, what it wrote on stdout and stderr so far, and where its
 /// stdout was when `go` was sent.
@@ -565,13 +563,11 @@ fn stage(h: &Home, offer: &Value, go: &[u8]) {
     let pack = [format!("{request}\npack").as_bytes(), &go[2..]].concat();
     let mut child = serve(h).process_group(0).spawn().unwrap();
     child.stdin.take().unwrap().write_all(&pack).unwrap();
-    let group = i32::try_from(child.id()).unwrap();
+    let group = format!("-{}", child.id());
     let out = child.wait_with_output().unwrap();
     let err = String::from_utf8_lossy(&out.stderr);
     assert_eq!((out.status.code(), out.stdout.len()), (Some(0), 0), "{err}");
-    // Not `/bin/kill -HUP -<group>`: procps before 4.0.5 reads only the first digit of a negative
-    // pid, so a group that starts with 1 hangs up every process of the user.
-    let _ = kill_group(group, SIGHUP);
+    kill("-HUP", &group);
 }
 
 /// The path of the file `name` in the test's directory.
