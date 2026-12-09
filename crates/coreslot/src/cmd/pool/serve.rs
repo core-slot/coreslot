@@ -419,8 +419,7 @@ impl Reports {
             self.from = None;
         }
         self.line.extend_from_slice(&buf[..n]);
-        while let Some(end) = self.line.iter().position(|&b| b == b'\n') {
-            let line: Vec<u8> = self.line.drain(..=end).collect();
+        while let Some(line) = line(&mut self.line) {
             let text = String::from_utf8_lossy(&line);
             let mut words = text.split_whitespace();
             let (what, n) = (words.next(), words.next().and_then(|w| w.parse().ok()));
@@ -495,18 +494,10 @@ impl Input {
         Ok(n)
     }
 
-    /// The next whole line read, without its newline.
-    fn line(&mut self) -> Option<Vec<u8>> {
-        let end = self.buf.iter().position(|&b| b == b'\n')?;
-        let mut line: Vec<u8> = self.buf.drain(..=end).collect();
-        line.pop();
-        Some(line)
-    }
-
     /// The request: one line of at most `LINE_MAX` bytes.
     fn request(&mut self) -> io::Result<Vec<u8>> {
         loop {
-            if let Some(line) = self.line() {
+            if let Some(line) = line(&mut self.buf) {
                 return Ok(line);
             }
             if self.fill()? == 0 || self.buf.len() > LINE_MAX {
@@ -518,7 +509,7 @@ impl Input {
 
     /// What follows `go ` on the first `go` line read; the lines before it, beats, are dropped.
     fn go(&mut self) -> Option<Vec<u8>> {
-        while let Some(line) = self.line() {
+        while let Some(line) = line(&mut self.buf) {
             if let Some(go) = line.strip_prefix(b"go ") {
                 return Some(go.to_vec());
             }
@@ -528,6 +519,14 @@ impl Input {
         }
         None
     }
+}
+
+/// The next whole line in `buf`, taken out of it without its newline.
+fn line(buf: &mut Vec<u8>) -> Option<Vec<u8>> {
+    let end = buf.iter().position(|&b| b == b'\n')?;
+    let mut line: Vec<u8> = buf.drain(..=end).collect();
+    line.pop();
+    Some(line)
 }
 
 impl Read for Input {
