@@ -52,8 +52,8 @@ rm -f "$2"
 "${SHELL:-/bin/sh}" -c "$3" && echo "$1" > "$2""#;
 
 /// Reads the request, evicts what has aged in the corner, and answers in one line marked with
-/// the request's nonce; an offer with nothing missing goes on with its proxy. A request without a nonce
-/// cannot be answered: that is said on stderr, 64. A stage answers nothing marked: it exits 0
+/// the request's nonce; an offer with nothing missing goes on with its proxy. A request without
+/// a nonce cannot be answered: that is said on stderr, 64. A stage answers nothing marked: it exits 0
 /// once staged, else says why on stderr, 70.
 pub fn run(io: &mut Io) -> ExitStatus {
     let got = Input::new().and_then(|mut input| Ok((input.request()?, input)));
@@ -408,7 +408,7 @@ struct Reports {
 
 impl Reports {
     /// Reads once, and says the event of each whole line: `wait` as `queued`, `admitted` as
-    /// `ready`; a `note`, a notice of the proxy's, is dropped. At its end the pipe is closed.
+    /// `ready`; another line is dropped. At its end the pipe is closed.
     fn read(&mut self, io: &mut Io, nonce: &str, prepared: &dyn Fn() -> bool) {
         let Some(from) = &mut self.from else {
             return;
