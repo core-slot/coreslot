@@ -228,6 +228,9 @@ fn caller_stopped_loses_run() {
     assert!(run.stderr().contains(line), "{}", run.stderr());
 }
 
+/// Past the 60 s a refused peer is backed off for, and the bound.
+const BACKED_OFF: Duration = Duration::from_secs(90);
+
 /// A run sent once to seed the peer's store, then a second one whose `go` names that base after
 /// the peer lost its store while the proxy waited there behind a hold, with a run `later`
 /// published here meanwhile: the second run, its stdout and that later run.
@@ -245,11 +248,12 @@ fn refused_once(name: &str) -> (Home, Scratch, home::Run, home::Run) {
 }
 
 /// A `go` refused there: back in the queue ahead of a run published meanwhile, its first arrival
-/// kept, and offered again from it. Mutation: requeue with no arrival, and it is behind that run.
+/// kept, and offered again from it once the backoff ends. Mutation: requeue with no arrival, and
+/// it is behind that run.
 #[test]
 fn refused_requeues_at_first_arrival() {
     let (h, _peer, run, _later) = refused_once("send-refused");
-    assert_eq!(run.exited(BOUND), Some(0), "{}", run.stderr());
+    assert_eq!(run.exited(BACKED_OFF), Some(0), "{}", run.stderr());
     let err = run.stderr();
     let second = err.lines().filter(|l| l.starts_with(LINE)).nth(1).unwrap();
     assert!(second.contains(": position 1 "), "{err}");
@@ -257,12 +261,12 @@ fn refused_requeues_at_first_arrival() {
     assert!(age(2) >= age(1), "{} {}", age(1), age(2));
 }
 
-/// A `go` against a base the peer lacks: `refused`, the run back in the queue and offered again,
-/// now with a whole pack, and run there once.
+/// A `go` against a base the peer lacks: `refused`, the run back in the queue and offered again
+/// once the backoff ends, now with a whole pack, and run there once.
 #[test]
 fn checkout_failure_requeues() {
     let (h, _peer, run, _later) = refused_once("send-checkout");
-    assert_eq!(run.exited(BOUND), Some(0), "{}", run.stderr());
+    assert_eq!(run.exited(BACKED_OFF), Some(0), "{}", run.stderr());
     let err = run.stderr();
     assert!(err.contains("coreslot: alpha did not take the run; back in the queue here"));
     assert_eq!((stdout(&run).as_str(), gos(&h)), ("ran\n", 3));
@@ -305,18 +309,20 @@ fn slow_pack_keeps_lease() {
     assert_eq!(gos(&h), 1);
 }
 
-/// `pack-objects` fails after 6 s: the run goes back to the queue, and the peer's `pool-serve`
-/// sees the session end within 1.5 s: no beat keeps it open.
+/// `pack-objects` fails after 6 s: the peer's `pool-serve` sees the session end within 1.5 s, no
+/// beat keeps it open, and the run says it failed here and goes back to the queue.
 #[test]
 fn pack_failure_stops_the_beat() {
     let (h, _peer) = sent("send-pack-fails", ANYWHERE, "");
     slow_git(&h, "sleep 6; touch 'ATpack-failed'; exit 1");
-    let _run = h.wait("t", &OLD);
+    let run = h.wait("t", &OLD);
     until("the pack's failure", || h.s.0.join("pack-failed").exists());
     let serve = h.record("alpha", 0, "serve");
     within(Duration::from_millis(1500), "pool-serve's end", || {
         !kill("-0", &serve)
     });
+    let line = "coreslot: the run's snapshot or pack for alpha failed here; back in the queue here";
+    until("its line", || run.stderr().contains(line));
 }
 
 /// A stage whose `prepare` ran to its stamp there, then `go`: `prepare` ran once, in the stage,
