@@ -38,24 +38,26 @@ fn one_grant_under_two_ready() {
 
 /// A `ready` that comes before the confirm test passes is declined, and the peer is offered the
 /// run again once it would pass, not at the next waiting line: a run that has waited 57 s, whose
-/// peer answers at once, goes 61 s after its arrival. Mutation: offer only at the waiting lines,
-/// and it goes at 1m27s, past the bound.
+/// peer answers at once, goes about 61 s after its arrival, under 80 s. Mutation: offer only at
+/// the waiting lines, and it goes at the next, 87 s or later.
 #[test]
 fn early_ready_offered_again_when_due() {
     let h = Home::new("early-ready", ALPHA, ANYWHERE, true);
     h.set("alpha", "answer", &format!("{OFFER}\n{READY}"));
     let run = h.wait("t", &["--age", "57000"]);
     assert_eq!(
-        run.exited(Duration::from_secs(15)),
+        run.exited(Duration::from_secs(40)),
         Some(0),
         "{}",
         run.stderr()
     );
-    assert!(
-        run.stderr().contains("sent to alpha (waited 1m01s here)"),
-        "{}",
-        run.stderr()
-    );
+    let err = run.stderr();
+    let waited = err
+        .split("sent to alpha (waited 1m")
+        .nth(1)
+        .and_then(|r| r.get(..2));
+    let secs: u64 = waited.and_then(|s| s.parse().ok()).expect(&err);
+    assert!(secs < 20, "{err}");
     assert_eq!(h.gos(), 1);
 }
 

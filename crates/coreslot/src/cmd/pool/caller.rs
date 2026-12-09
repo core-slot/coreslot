@@ -100,7 +100,7 @@ pub struct Ask {
 }
 
 /// How long the run must have waited, since its first arrival, for a peer's `ready` to take it:
-/// the `ready` must save at least the difference of the run times, the shipping and a margin,
+/// the `ready` must save more than the difference of the run times, the shipping and a margin,
 /// against the known wait here (nothing when it does, `None`, never, when it does not) or,
 /// unknown, against what the run has waited, at least 60 s. An unknown run time on either side
 /// makes the difference 0; the shipping is 1 s, or 120 s for a `prepare` the peer has not done.
@@ -115,8 +115,8 @@ pub fn due(a: &Ask) -> Option<Duration> {
     let bar = Duration::from_secs(u64::try_from(d + ship + MARGIN_S).unwrap_or(0));
     match a.w_here {
         _ if a.forced => Some(Duration::ZERO),
-        Some(w) => (w >= bar).then_some(Duration::ZERO),
-        None => Some(bar.max(FLOOR)),
+        Some(w) => (w > bar).then_some(Duration::ZERO),
+        None => Some((bar + Duration::from_nanos(1)).max(FLOOR)),
     }
 }
 
@@ -589,8 +589,7 @@ impl Around for Pool<'_> {
 
     /// At most one `ready` a call: failing the confirm test, its session closes (the peer
     /// releases) and the peer is offered the run again once the test would pass, or at a later
-    /// line; passing it, the session leaves the pool
-    /// with the run. Exactly one taker: adversary, races; anchor, this single-threaded wait,
+    /// line; passing it, the session leaves the pool with the run. Exactly one taker: adversary, races; anchor, this single-threaded wait,
     /// which returns the one taken run, withdraws its ticket before `go` is written, and drops
     /// every other session with the pool.
     fn taken(&mut self) -> Option<Taken> {
@@ -674,7 +673,7 @@ mod tests {
     /// have waited 60 s; a forced start passes. What the test asks is the time an early `ready` is
     /// offered again: the bar with the wait here unknown, never when a known one fails it.
     /// Mutations: drop the 60 s floor (the 30 s row grants); a floor of 59 s (the 59 s row
-    /// grants); a strict bar (the 180 s row declines).
+    /// grants); a bar met, not passed (the 180 s and 61 s rows grant).
     #[test]
     fn confirm_table() {
         // W_here, waited, d_here, d_there, has_prepare, prepared: whether it grants.
@@ -682,16 +681,14 @@ mod tests {
             ((Some(62), 0, Some(10), Some(10), true, true), true),
             ((Some(60), 0, Some(10), Some(10), true, true), false),
             ((Some(181), 0, None, None, true, false), true),
-            ((Some(180), 0, None, None, true, false), true),
-            ((Some(179), 0, None, None, true, false), false),
+            ((Some(180), 0, None, None, true, false), false),
             ((Some(62), 0, None, None, false, false), true),
             ((Some(62), 0, None, Some(500), false, false), true),
             ((None, 30, Some(130), Some(10), true, true), false),
             ((None, 60, Some(130), Some(10), true, true), true),
             ((None, 59, Some(130), Some(10), true, true), false),
             ((None, 62, Some(10), Some(10), true, true), true),
-            ((None, 61, Some(10), Some(10), true, true), true),
-            ((None, 60, Some(10), Some(10), true, true), false),
+            ((None, 61, Some(10), Some(10), true, true), false),
         ];
         for (i, ((w, waited, d_here, d_there, has_prepare, prepared), want)) in
             rows.iter().enumerate()
@@ -718,10 +715,11 @@ mod tests {
             forced: false,
         };
         let s = |n| Some(Duration::from_secs(n));
-        assert_eq!(due(&ask(None, None, None)), s(61));
+        let past = Duration::from_secs(61) + Duration::from_nanos(1);
+        assert_eq!(due(&ask(None, None, None)), Some(past));
         assert_eq!(due(&ask(None, Some(130), Some(10))), s(60));
-        assert_eq!(due(&ask(Some(61), None, None)), s(0));
-        assert_eq!(due(&ask(Some(60), None, None)), None);
+        assert_eq!(due(&ask(Some(62), None, None)), s(0));
+        assert_eq!(due(&ask(Some(61), None, None)), None);
     }
 
     /// The likely taker: the peer with the smallest expected wait, unknown ones last, ties by
