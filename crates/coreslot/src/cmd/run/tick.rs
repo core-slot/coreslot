@@ -11,7 +11,6 @@ use std::time::Duration;
 use coreslot_core::config::file::STOP_FLOOR;
 use coreslot_core::config::{self, Mode};
 use coreslot_core::engine::Engine;
-use coreslot_core::engine::decide::Clock;
 use coreslot_core::engine::holder::{TickInput, next_body};
 use coreslot_core::engine::reserve::room;
 use coreslot_core::engine::tunables::{post_kill_s, trim_window_s};
@@ -264,7 +263,8 @@ impl<'a> Tick<'a> {
             return;
         }
         self.say_trimmed(io);
-        let det = self.shared.tick(now, false);
+        hooks::point("tick.before-shared");
+        let det = self.shared.tick(false);
         // The tick's time counts toward the run's share over the ticks whose paging gate was
         // closed in a sample whose pair was compared: only then is the level green or yellow.
         let compared = |d: &Detector| matches!(d.level, Level::Green | Level::Yellow);
@@ -354,21 +354,25 @@ impl<'a> Shared<'a> {
         }
     }
 
-    /// The run's part in the shared watch tick at `now`: inside the section, entered within its
-    /// bound, a new machine sample when the stored one is 1.5 s old or from the future, the
-    /// detector advanced on it and a stop round chosen when one is due, then written; with
-    /// `live_only`, only while a hold is live. It returns the detector, `None` when the section
-    /// stayed held, the state could not be read or written, or no hold was live to tick for.
-    pub fn tick(&mut self, now: Clock, live_only: bool) -> Option<Detector> {
+    /// The run's part in the shared watch tick: inside the section, entered within its bound, a
+    /// new machine sample when the stored one is 1.5 s old or from the future, the detector
+    /// advanced on it and a stop round chosen when one is due, then written; with `live_only`,
+    /// only while a hold is live. It returns the detector, `None` when the section stayed held,
+    /// the state could not be read or written, or no hold was live to tick for.
+    pub fn tick(&mut self, live_only: bool) -> Option<Detector> {
         let store = self.engine.store();
         let sec = store.enter(SECTION_BOUND).ok()?;
         let mut w = store.read_watch();
+        let now = RealClock.now();
         let age = now.wall.0.saturating_sub(w.sampled_ns.0);
         if w.sampled_ns <= now.wall && age < SAMPLE_AGE_NS {
             return Some(w.detector);
         }
         let (cfg, m) = (self.engine.config().ok()?, config::machine().ok()?);
         let live = sec.live_holds().map(|l| l.0);
+        // Timed after the listing, no hold listed is sampled in the tick's future: a run that
+        // rewrote its hold while this tick waited is a running hold (PROTOCOL.md section 23.3).
+        let now = RealClock.now();
         if live_only && live.as_ref().is_ok_and(Vec::is_empty) {
             return None;
         }

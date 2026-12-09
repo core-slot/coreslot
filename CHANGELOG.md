@@ -29,6 +29,15 @@ and exit status come back. Nothing changes until `[pool]` names other machines a
   `sent`, and ticket and hold bodies the optional key `pool_from`
   ([`PROTOCOL.md` section 25](PROTOCOL.md#25-the-pool)). The local record has a `sent` event.
 
+## v0.17.1 (2026-12-09)
+
+### Fixed
+
+- A stop round at the memory floor or at red could stop nothing. A job whose run wrote its memory sample while another
+  run waited to tick looked sampled after the tick's own time, so the tick did not count it as running. When it was the
+  only job to stop, the round stopped no one, and the next round still waited as if a job had been stopped. The tick
+  now takes its time after it lists the jobs, so every job it lists counts as running.
+
 ## v0.17.0 (2026-12-09)
 
 One reserve percent. By default coreslot may use all of the machine's memory, since measurements run on the

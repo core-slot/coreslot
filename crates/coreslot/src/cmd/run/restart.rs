@@ -265,7 +265,7 @@ impl Around for Steps<'_, '_> {
     /// when no command's run ticks: the step itself does not tick.
     fn before_step(&mut self) {
         if let Some(own) = &mut self.tick {
-            own.tick(RealClock.now(), true);
+            own.tick(true);
         }
     }
 
