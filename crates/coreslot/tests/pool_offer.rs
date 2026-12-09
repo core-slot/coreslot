@@ -101,11 +101,16 @@ fn never_offers() {
         });
         run
     };
-    let (_older, run) = (start("a"), start("t"));
+    let (older, run) = (start("a"), start("t"));
     let floor = "SwapUsedMiB 1024\nSwapFreeMiB 0\nVMVolumeFreeMiB 0\nMemAvailableMiB 0\n";
     r.s.readings(&format!("{quiet}{floor}"));
     let err = settled(&run, 1);
     assert_eq!(r.sessions(None), 0, "{err}");
+    // Ended here, while the release file exists: a run killed on drop leaves its command polling
+    // for a file that the home's removal takes away.
+    r.s.readings(&format!("{quiet}{roomy}"));
+    older.finish();
+    run.finish();
 }
 
 /// Offers open only at a line where the run is within the first 8 of its queue: at 9 nothing,
