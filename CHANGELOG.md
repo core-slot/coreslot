@@ -8,6 +8,11 @@ current and the CLI surface.
 
 ## Unreleased
 
+### Added
+
+- `status --json` reports `mem.admits_mib`, the largest need a new request would be admitted with
+  now: 0 while a ticket waits, a quiet hold is live or the memory level holds starts.
+
 ## v0.18.2 (2026-12-10)
 
 A fix to staging on the peer pool, found by running 0.18.1 between two machines.

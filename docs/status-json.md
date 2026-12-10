@@ -112,6 +112,10 @@ admission keeps free), less what each live hold reserves and its run has not use
 than the headroom, with no hold live too when the headroom is below the reserve. `free_mib` is the
 same room clamped at 0. A reader of
 telemetry's `waiting` line sees that line clamp its own `room_mib` at 0.
+`admits_mib` is the largest need a new request, a container request excepted, would be admitted
+with now: the room clamped at 0, and 0 while a live ticket waits in the queue, a quiet hold is
+live, or a hold is live and a sample of the last 6 s is at `yellow` or above. With no hold live the
+head starts whatever its need, so coreslot may admit more.
 
 | key | type | meaning |
 |---|---|---|
@@ -122,6 +126,7 @@ telemetry's `waiting` line sees that line clamp its own `room_mib` at 0.
 | `reserve_pct` | int | the reserve `coreslot memory` set on this machine, 0 to 100; 0 by default |
 | `headroom_mib` | int | the headroom admission read |
 | `room_mib` | int | `headroom_mib` less `reserve_mib` less the holds' unused needs; may be below 0 |
+| `admits_mib` | int | the largest need a new request is admitted with now, never below 0; see above |
 | `outside_mib` | int | the memory in use outside coreslot: `machine_mib` less `headroom_mib` less the live holds' footprints, never below 0 |
 | `outside_pct` | int | `outside_mib` as a whole percent of `machine_mib`, rounded down |
 
