@@ -153,9 +153,10 @@ pub fn predict(w_here: Option<Duration>, peers: &[(String, Option<u64>)]) -> Opt
 }
 
 /// Whether a peer's `ready` that the run has not taken is worth a stage there: the confirm test
-/// declines it now.
+/// declines it now and would grant it later at this wait here. One it grants is not: the run goes
+/// there and `go` prepares; nor one it never grants at this wait: the run starts here.
 pub fn stages_on(a: &Ask) -> bool {
-    !confirm(a)
+    !confirm(a) && due(a).is_some()
 }
 
 /// What a run's offers keep when its pool is rebuilt after a requeue.
