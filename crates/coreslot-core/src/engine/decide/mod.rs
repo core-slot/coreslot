@@ -16,6 +16,7 @@ use crate::engine::gate::Gate;
 use crate::engine::report::{Snapshot, TicketView, WaitReason};
 use crate::engine::reserve::expected_wait;
 use crate::spec::{HostNs, MonoNs, Request, TicketId, WallNs};
+use crate::watch::Level;
 
 use history::key;
 pub use history::{History, STALL_AFTER_NS};
@@ -204,6 +205,21 @@ pub fn held_back(snap: &Snapshot, req: &Request) -> Option<WaitReason> {
         false => room.is_some_and(|room| over(req.need.0, room)),
     };
     short.then_some(WaitReason::RoomShort)
+}
+
+/// The largest need a request arriving now, not a container request, would be admitted with on
+/// `snap`: the room, never below 0, and 0 while a live ticket waits ahead of it (a peer's proxy
+/// too), a quiet hold is live (step 1c), or a hold is live and a fresh sample's level holds every
+/// start (`gate::machine_gate`). `None` with the room unknown. With no hold live the idle rule
+/// starts the head whatever its need, so this may be less than an admission takes.
+pub fn admits(snap: &Snapshot) -> Option<i64> {
+    let room = snap.mem.as_ref()?.room?;
+    let w = &snap.watch;
+    let level = w.fresh && matches!(w.level, Level::Yellow | Level::Red | Level::Floor);
+    let held = (snap.tickets.iter().any(|t| t.position != 0))
+        || snap.holds.iter().any(|v| v.quiet)
+        || (level && !snap.live.is_empty());
+    Some(if held { 0 } else { room.max(0) })
 }
 
 /// Steps 1c to 6a of an admission attempt on `snap`.

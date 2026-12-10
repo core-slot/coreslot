@@ -83,7 +83,7 @@ degraded.reason string  degraded.first_ns int  degraded.count int  degraded.malf
 section object  section.holder object|null  section.holder.pid int
 section.holder.held_for_s number  mem object|null  mem.reserved_mib int  mem.free_mib int
 mem.machine_mib int  mem.reserve_mib int  mem.reserve_pct int  mem.headroom_mib int
-mem.room_mib int  mem.outside_mib int  mem.outside_pct int  watch object
+mem.room_mib int  mem.admits_mib int  mem.outside_mib int  mem.outside_pct int  watch object
 watch.level string  watch.protecting bool  watch.reason string  watch.next_victim string
 watch.learning int  watch.mode string  watch.mode_source string  watch.mode_until_ns int
 holds array  holds[] object  holds[].name string  holds[].id string  holds[].label string
@@ -367,7 +367,8 @@ fn an_unreadable_entry_is_the_systems_error() {
 
 /// With a live hold, `mem` carries the reserve as set and what everything outside coreslot uses:
 /// the machine less the headroom and the holds' footprints. Mutation: leave the footprints out of
-/// `outside`, and `outside_mib` is off by the first hold's 1.5 GiB.
+/// `outside`, and `outside_mib` is off by the first hold's 1.5 GiB. A room below 0 admits nothing:
+/// report it unclamped, and `admits_mib` is below 0.
 #[test]
 fn status_json_reserve_and_outside() {
     let s = Scratch::new("outside");
@@ -382,6 +383,7 @@ fn status_json_reserve_and_outside() {
     let total = n("machine_mib");
     let outside = total.saturating_sub(n("headroom_mib") + 1536);
     let got = ["reserve_pct", "reserve_mib", "outside_mib", "outside_pct"].map(n);
+    assert_eq!(n("admits_mib"), 0, "{doc}");
     assert_eq!(
         got,
         [25, total / 4, outside, outside * 100 / total],

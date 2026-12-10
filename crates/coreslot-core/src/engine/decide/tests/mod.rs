@@ -2,6 +2,7 @@
 #![allow(clippy::unwrap_used)]
 
 mod admit;
+mod admits;
 mod election;
 mod order;
 mod outofturn;

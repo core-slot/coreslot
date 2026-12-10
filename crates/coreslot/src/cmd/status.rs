@@ -5,7 +5,7 @@
 use std::time::Duration;
 
 use coreslot_core::config::{self, Mode, Paths};
-use coreslot_core::engine::decide::Clock;
+use coreslot_core::engine::decide::{Clock, admits};
 use coreslot_core::engine::report::{
     HoldView, SectionInfo, SentRun, Snapshot, TicketView, WatchView, format_pair, format_size,
     mem_view,
@@ -455,6 +455,7 @@ struct MemDoc {
     reserve_pct: u8,
     headroom_mib: u64,
     room_mib: i64,
+    admits_mib: i64,
     outside_mib: u64,
     outside_pct: u64,
 }
@@ -614,6 +615,7 @@ fn document(v: &View) -> Doc<'_> {
             reserve_pct: m.reserve_pct,
             headroom_mib: headroom.0,
             room_mib: room,
+            admits_mib: admits(s).unwrap_or(0),
             outside_mib: m.outside.map_or(0, |o| o.0),
             outside_pct: m.outside_pct().unwrap_or(0),
         })
