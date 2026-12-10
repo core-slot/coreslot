@@ -198,6 +198,20 @@ impl Home {
         std::fs::read_to_string(self.shim.join(format!("{host}.{n}.{what}"))).unwrap_or_default()
     }
 
+    /// How many of `host`'s sessions were stages: their request says `"stage":true`, in this
+    /// shim's `req` record or in the `stdin` of a shim that records it whole, a pack's bytes after.
+    pub fn stages(&self, host: &str) -> usize {
+        let has = |n, what| {
+            let (bytes, said) = (
+                std::fs::read(self.shim.join(format!("{host}.{n}.{what}"))),
+                b"\"stage\":true",
+            );
+            bytes.is_ok_and(|b| b.windows(said.len()).any(|w| w == said))
+        };
+        let stage = |n| has(n, "req") || has(n, "stdin");
+        (0..self.sessions(Some(host))).filter(|&n| stage(n)).count()
+    }
+
     /// The record `what` of `host`'s first session, once it has one; the test fails after the
     /// bound.
     pub fn first(&self, host: &str, what: &str) -> String {

@@ -152,6 +152,13 @@ pub fn predict(w_here: Option<Duration>, peers: &[(String, Option<u64>)]) -> Opt
     w_here.is_none_or(here).then_some(name.as_str())
 }
 
+/// Whether a peer's `ready` that the run has not taken is worth a stage there: the confirm test
+/// declines it now and would grant it later at this wait here. One it grants is not: the run goes
+/// there and `go` prepares; nor one it never grants at this wait: the run starts here.
+pub fn stages_on(a: &Ask) -> bool {
+    !confirm(a) && due(a).is_some()
+}
+
 /// What a run's offers keep when its pool is rebuilt after a requeue.
 #[derive(Default)]
 pub struct Kept {
@@ -506,17 +513,48 @@ impl<'a> Pool<'a> {
         }
     }
 
-    /// The predicted taker among the peers where the run waits, when it is one this run has not
-    /// staged and whose offer did not say `prepared`: once per peer per run.
+    /// The predicted taker among the peers that said `queued`, or `ready` where the confirm test
+    /// declines it (a wait of 0 there), when its offer said the run is not `prepared` there and
+    /// this run has not staged it: once per peer per run. A `ready` that passes is not staged: the
+    /// run goes there and `go` prepares.
     pub fn stage_due(&mut self) -> Option<&str> {
-        let waiting = self.sessions.iter().filter(|(_, s)| s.queued);
-        let peers: Vec<_> = waiting.map(|(n, s)| (n.clone(), s.exp_s)).collect();
+        let peers: Vec<_> = (self.sessions.iter())
+            .filter_map(|(n, s)| match &s.ready {
+                Some(ready) => self
+                    .ask(ready)
+                    .filter(stages_on)
+                    .map(|_| (n.clone(), Some(0))),
+                None => s.queued.then(|| (n.clone(), s.exp_s)),
+            })
+            .collect();
         let (host, s) = self.sessions.get_key_value(predict(self.w_here, &peers)?)?;
         if s.prepared || self.kept.staged.contains_key(host) {
             return None;
         }
         self.kept.staged.insert(host.clone(), None);
         Some(host)
+    }
+
+    /// What the confirm test weighs for the peer's `ready`, once the run has an arrival here.
+    fn ask(&self, ready: &PeerEvent) -> Option<Ask> {
+        let PeerEvent::Ready {
+            d_s,
+            prepared,
+            forced,
+        } = *ready
+        else {
+            return None;
+        };
+        let waited = RealClock.now().wall.0.saturating_sub(self.first_arrival?.0);
+        Some(Ask {
+            w_here: self.w_here,
+            waited: Duration::from_nanos(u64::try_from(waited).unwrap_or(0)),
+            d_here: self.d_here,
+            d_there: d_s,
+            has_prepare: self.offer.prepare.is_some(),
+            prepared,
+            forced,
+        })
     }
 
     /// Starts `coreslot pool-stage` for the peer `name` in the run's directory: on its stdin the
@@ -614,24 +652,7 @@ impl Around for Pool<'_> {
         let ready = self.sessions.iter().find(|(_, s)| s.ready.is_some());
         let host = ready?.0.clone();
         let mut session = self.sessions.remove(&host)?;
-        let Some(PeerEvent::Ready {
-            d_s,
-            prepared,
-            forced,
-        }) = session.ready.take()
-        else {
-            return None;
-        };
-        let waited = RealClock.now().wall.0.saturating_sub(first_arrival.0);
-        let ask = Ask {
-            w_here: self.w_here,
-            waited: Duration::from_nanos(u64::try_from(waited).unwrap_or(0)),
-            d_here: self.d_here,
-            d_there: d_s,
-            has_prepare: self.offer.prepare.is_some(),
-            prepared,
-            forced,
-        };
+        let ask = self.ask(&session.ready.take()?)?;
         if !confirm(&ask) {
             if let Some(due) = due(&ask) {
                 let at = Instant::now() + due.saturating_sub(ask.waited);
@@ -760,6 +781,54 @@ mod tests {
 
     /// An ask, not forced and with nothing waited, for every combination of a wait here, the two
     /// run times and the two `prepare` flags.
+    /// Which `ready` a run stages on, with a `prepare` still to run there: one the confirm test
+    /// declines now and would grant later at this wait here. Mutations: stage on every declined
+    /// `ready`, and the short known wait here, which the run starts here, stages a peer it never
+    /// takes; stage on a `ready` that passes, and the granted rows stage a peer `go` prepares.
+    #[test]
+    fn stages_on_table() {
+        let s = |n| Some(Duration::from_secs(n));
+        let ask = |w_here, waited, forced| Ask {
+            w_here,
+            waited: Duration::from_secs(waited),
+            d_here: None,
+            d_there: None,
+            has_prepare: true,
+            prepared: false,
+            forced,
+        };
+        let rows = [
+            (
+                "no wait known here, early: declined now, granted at 181 s",
+                ask(None, 1, false),
+                true,
+            ),
+            (
+                "a short wait known here: never granted at it, the run starts here",
+                ask(s(10), 1, false),
+                false,
+            ),
+            (
+                "a granted ready is not staged: past the bar",
+                ask(None, 200, false),
+                false,
+            ),
+            (
+                "a granted ready is not staged: a long wait known here",
+                ask(s(600), 1, false),
+                false,
+            ),
+            (
+                "a granted ready is not staged: forced",
+                ask(None, 1, true),
+                false,
+            ),
+        ];
+        for (name, a, want) in rows {
+            assert_eq!(stages_on(&a), want, "{name}");
+        }
+    }
+
     fn grid(waits: &[Option<u64>], secs: &[Option<u64>]) -> Vec<Ask> {
         let mut asks = Vec::new();
         for &w in waits {

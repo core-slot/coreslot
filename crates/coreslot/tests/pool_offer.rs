@@ -247,9 +247,10 @@ fn ssh_env_is_cleared() {
     assert!(argv.contains("pool-serve"), "{argv}");
 }
 
-/// A `ready` that fails the confirm test (the run arrived 1 s ago) closes its session, and the
-/// next waiting line offers the run to that peer again. Mutation: decline the peer for the run,
-/// and the next line opens no session.
+/// A `ready` that fails the confirm test (the run arrived 1 s ago) closes its session, the run is
+/// staged there once, since the peer said it is not `prepared`, and the next waiting line offers
+/// the run to that peer again. Mutation: decline the peer for the run, and the next line opens no
+/// session.
 #[test]
 fn declined_ready_reoffered_later() {
     let h = Home::new("declined", ALPHA, ANYWHERE, true);
@@ -258,7 +259,12 @@ fn declined_ready_reoffered_later() {
     until("the declined session's end", || h.ended("alpha", 0));
     assert_eq!(lines(&run), 1, "{}", run.stderr());
     let err = settled(&run, 2);
-    assert_eq!(h.sessions(Some("alpha")), 2, "{err}");
+    let stages = h.stages("alpha");
+    assert_eq!(
+        (h.sessions(Some("alpha")) - stages, stages),
+        (2, 1),
+        "{err}"
+    );
 }
 
 /// A peer whose proxy was cancelled there is not offered the run again, and the run still ends,
