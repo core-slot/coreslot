@@ -35,7 +35,7 @@ brew install core-slot/tap/coreslot
 Without Homebrew, on macOS (Apple silicon):
 
 ```sh
-curl -fsSL https://github.com/core-slot/coreslot/releases/download/v0.18.2/coreslot_0.18.2_darwin_arm64.tar.gz | tar -xzf - coreslot
+curl -fsSL https://github.com/core-slot/coreslot/releases/download/v0.19.0/coreslot_0.19.0_darwin_arm64.tar.gz | tar -xzf - coreslot
 sudo install -d /usr/local/bin && sudo install coreslot /usr/local/bin/   # or any directory on your PATH
 ```
 
