@@ -8,10 +8,17 @@ current and the CLI surface.
 
 ## Unreleased
 
+## v0.19.0 (2026-12-10)
+
+`status --json` says how much memory a new request would be admitted with now, for a tool that
+starts work on the machine.
+
 ### Added
 
-- `status --json` reports `mem.admits_mib`, the largest need a new request would be admitted with
-  now: 0 while a ticket waits, a quiet hold is live or the memory level holds starts.
+- `status --json` reports `mem.admits_mib`, the largest need a new request, a container request
+  excepted, would be admitted with now: the room, never below 0, and 0 while a ticket waits, while a
+  quiet hold is live, or while a hold is live and the watchdog's level in a sample of the last 6 s is
+  `yellow` or above.
 
 ## v0.18.2 (2026-12-10)
 
