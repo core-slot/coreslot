@@ -780,6 +780,54 @@ mod tests {
 
     /// An ask, not forced and with nothing waited, for every combination of a wait here, the two
     /// run times and the two `prepare` flags.
+    /// Which `ready` a run stages on, with a `prepare` still to run there: one the confirm test
+    /// declines now and would grant later at this wait here. Mutations: stage on every declined
+    /// `ready`, and the short known wait here, which the run starts here, stages a peer it never
+    /// takes; stage on a `ready` that passes, and the granted rows stage a peer `go` prepares.
+    #[test]
+    fn stages_on_table() {
+        let s = |n| Some(Duration::from_secs(n));
+        let ask = |w_here, waited, forced| Ask {
+            w_here,
+            waited: Duration::from_secs(waited),
+            d_here: None,
+            d_there: None,
+            has_prepare: true,
+            prepared: false,
+            forced,
+        };
+        let rows = [
+            (
+                "no wait known here, early: declined now, granted at 181 s",
+                ask(None, 1, false),
+                true,
+            ),
+            (
+                "a short wait known here: never granted at it, the run starts here",
+                ask(s(10), 1, false),
+                false,
+            ),
+            (
+                "a granted ready is not staged: past the bar",
+                ask(None, 200, false),
+                false,
+            ),
+            (
+                "a granted ready is not staged: a long wait known here",
+                ask(s(600), 1, false),
+                false,
+            ),
+            (
+                "a granted ready is not staged: forced",
+                ask(None, 1, true),
+                false,
+            ),
+        ];
+        for (name, a, want) in rows {
+            assert_eq!(stages_on(&a), want, "{name}");
+        }
+    }
+
     fn grid(waits: &[Option<u64>], secs: &[Option<u64>]) -> Vec<Ask> {
         let mut asks = Vec::new();
         for &w in waits {
