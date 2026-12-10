@@ -8,12 +8,17 @@ current and the CLI surface.
 
 ## Unreleased
 
+## v0.18.2 (2026-12-10)
+
+A fix to staging on the peer pool, found by running 0.18.1 between two machines.
+
 ### Fixed
 
 - A run is staged on another machine the first time that machine says it is not prepared for it,
-  whether it queues the run or is ready for it before a send would pay; once per machine per run.
-  In 0.18.1 a machine with room for the run was never staged: the run waited about three minutes
-  for a send that allows two for `prepare`, then ran `prepare` there itself.
+  whether it queues the run or, with no wait for the run known here, is ready for it before a send
+  would pay; once per machine per run. In 0.18.1 a machine with room for the run was never staged:
+  the run waited about three minutes for a send that allows two for `prepare`, then ran `prepare`
+  there itself.
 
 ## v0.18.1 (2026-12-09)
 
