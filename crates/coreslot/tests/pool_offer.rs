@@ -259,8 +259,7 @@ fn declined_ready_reoffered_later() {
     until("the declined session's end", || h.ended("alpha", 0));
     assert_eq!(lines(&run), 1, "{}", run.stderr());
     let err = settled(&run, 2);
-    let stage = |n| h.record("alpha", n, "req").contains("\"stage\":true");
-    let stages = (0..h.sessions(Some("alpha"))).filter(|&n| stage(n)).count();
+    let stages = h.stages("alpha");
     assert_eq!(
         (h.sessions(Some("alpha")) - stages, stages),
         (2, 1),

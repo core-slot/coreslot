@@ -152,6 +152,12 @@ pub fn predict(w_here: Option<Duration>, peers: &[(String, Option<u64>)]) -> Opt
     w_here.is_none_or(here).then_some(name.as_str())
 }
 
+/// Whether a peer's `ready` that the run has not taken is worth a stage there: the confirm test
+/// declines it now.
+pub fn stages_on(a: &Ask) -> bool {
+    !confirm(a)
+}
+
 /// What a run's offers keep when its pool is rebuilt after a requeue.
 #[derive(Default)]
 pub struct Kept {
@@ -515,7 +521,7 @@ impl<'a> Pool<'a> {
             .filter_map(|(n, s)| match &s.ready {
                 Some(ready) => self
                     .ask(ready)
-                    .filter(|ask| !confirm(ask))
+                    .filter(stages_on)
                     .map(|_| (n.clone(), Some(0))),
                 None => s.queued.then(|| (n.clone(), s.exp_s)),
             })

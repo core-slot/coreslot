@@ -84,13 +84,6 @@ fn gos(h: &Home) -> usize {
         .sum()
 }
 
-/// How many sessions were stages: their request says `"stage":true`.
-fn stages(h: &Home) -> usize {
-    (0..h.sessions(Some("alpha")))
-        .filter(|&n| read(h, n).contains("\"stage\":true"))
-        .count()
-}
-
 /// The id of the peer's ticket of `label`, when it has one.
 fn ticket(peer: &Scratch, label: &str) -> Option<String> {
     let out = peer.command().args(["status", "--json"]).output().unwrap();
@@ -361,7 +354,7 @@ fn staged_run_skips_prepare_end_to_end() {
     drop(held);
     assert_eq!(run.exited(BOUND), Some(0), "{}", run.stderr());
     assert_eq!((h.marker("prepared").1, h.marker("ran").1), (1, 1));
-    assert_eq!(stages(&h), 1);
+    assert_eq!(h.stages("alpha"), 1);
 }
 
 /// A peer with room says `ready` with a `prepare` still to run there, 11 s before the confirm
@@ -394,7 +387,7 @@ fn ready_peer_staged_and_sent_prepared() {
     let log = std::fs::read_to_string(peer.state().join("log/runs.jsonl")).unwrap_or_default();
     assert!(log.contains("\"label\":\"t:prepare\""), "{log}");
     assert_eq!((h.marker("prepared").1, h.marker("ran").1), (1, 1));
-    assert_eq!(stages(&h), 1);
+    assert_eq!(h.stages("alpha"), 1);
 }
 
 /// The home's `status` as text, and the `sent` of its document.
